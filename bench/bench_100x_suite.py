@@ -458,7 +458,7 @@ def main() -> None:
     ]
 
     args.report_out.parent.mkdir(parents=True, exist_ok=True)
-    args.report_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    args.report_out.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
     print(f"\nWrote {args.report_out} and {json_out}")
 
 

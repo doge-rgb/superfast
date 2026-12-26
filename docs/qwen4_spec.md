@@ -276,16 +276,17 @@ Given $x = x_{\text{mixed}} \in \mathbb{R}^{B \times T \times 2048}$:
 
 Drafts `block_size - 1 = 7` speculative tokens in a **single parallel forward pass** of an 8-token block (`block_size = 8`) through a 5-layer dense model (`753.7 MiB` BF16):
 
-1. **Target Feature Capture & Projection (`stream_mean` across the 4 Hyper-Connection Streams)**:
-   - **CRITICAL (`qwen4_exp_text` ground truth, verified in `tests/golden/layer_trace_4bit.{bin,json}`)**: During every target forward pass (prefill and verify), at the **completed output** (after MLP hyper-connection residual injection) of 0-indexed layers **`target_layer_ids = [19, 23, 27, 31, 35]`** (layers 20, 24, 28, 32, 36 — five `full_attention` layers), take the **unweighted arithmetic mean across the 4 hyper-connection streams** (do **NOT** use `attn_hyper_connection` `mixed` or the final layer-39 `hyper_connection_mixer`!):
-     $$h^{(L)}[b, s, d] = \frac{1}{4} \sum_{k=0}^{3} H_{\text{out}}^{(L)}[b, s, k \cdot 2048 + d] \in \mathbb{R}^{B \times S \times 2048}$$
+1. **Target feature capture and projection**
+   - For `qwen4_moe_text`, each zero-based tap $L \in \{19,23,27,31,35\}$ identifies a completed target layer. Feed its output through the **next** layer's attention hyper-connection and capture the BF16 mixed input to attention. This includes the learned gates and normalization.
+     $$h^{(L)} = \operatorname{AttnHC}_{L+1}(H_{\text{out}}^{(L)}).\text{mixed} \in \mathbb{R}^{B \times S \times 2048}$$
+   - The same feature is available in the HC up-projection epilogue during prefill, single-token decode and multi-row verification. During speculative verification only accepted rows enter the draft context. The older `qwen4_exp_text` stream-mean trace still serves as a standalone candidate-selector fixture.
    - Concatenate the 5 captures for committed tokens: $c_{\text{raw}} = [h^{(19)}, h^{(23)}, h^{(27)}, h^{(31)}, h^{(35)}] \in \mathbb{R}^{B \times S \times 10240}$.
    - Project once:
      $$h_{\text{ctx}} = \text{hidden\_norm}(c_{\text{raw}} W_{\text{fc}}^\top) \in \mathbb{R}^{B \times S \times 2048}$$
      (`fc.weight: [2048, 10240]`, 1-centered `hidden_norm.weight: [2048]`). Keep at most the newest `sliding_window - 1 = 2047` context tokens in a ring buffer per layer.
 
 2. **Draft Input Block (`L = 8`)**:
-   - Construct input IDs `[anchor_token, 248077, 248077, 248077, 248077, 248077, 248077, 248077]` where `anchor_token` is the newest committed target token and `248077` is `<|MASK|>`.
+   - Construct input IDs `[anchor_token, 248077, 248077, 248077, 248077, 248077, 248077, 248077]` where `anchor_token` is the newest emitted token, pending target verification at position $p_{\text{blk}}$ and `248077` is `<|MASK|>`.
    - Embed using **target model's `embed_tokens`**: $h^{(0)} = \text{embed\_tokens}(\text{block\_ids}) \in \mathbb{R}^{B \times 8 \times 2048}$.
 
 3. **5 `DFlash2DecoderLayer`s (`layers.0..4`) with `GroupedDynamicCausalConv`**:
@@ -321,4 +322,5 @@ Drafts `block_size - 1 = 7` speculative tokens in a **single parallel forward pa
      $$\text{score}(c_{p, k}) = \text{float}(\ell_{p, c_{p, k}}) + \sum_{r=0}^{255} \text{float}(\text{pred\_cb}[\text{prev\_tok}, r]) \cdot \text{float}(z_{p, r}) \cdot \text{float}(\text{succ\_cb}[c_{p, k}, r])$$
      (`predecessor_codebook: BF16 [248320, 256]`, `successor_codebook: BF16 [248320, 256]`).
      - Greedy (`temperature = 0`): $\hat{k} = \arg\max_{k \in 0..15} \text{score}(c_{p, k})$; set $\text{draft}_p = c_{p, \hat{k}}$ and $\text{prev\_tok} = \text{draft}_p$.
-     - Target verification then runs a **single 8-token forward pass** on `[anchor_token, draft_0, ..., draft_6]`!
+   - For greedy requests, the drafter can score just IDs `0..98303` and `248000..248319` when the last 32 tokens are in those ranges. The selector sees the original token IDs, including EOS and tool markers. A recent token outside those ranges or a sampled request in the draft batch selects the full head. Set `SF_DFLASH_FULL_HEAD=1` to benchmark full-vocabulary drafting.
+   - The scheduler estimates how many tokens each prefix will yield from cumulative selector probabilities. It divides by the measured cost of drafting and verifying those rows, then chooses the prefix with the highest expected throughput. Sustained losses trigger a cooldown. The target always verifies against the full vocabulary, confirms each match and supplies the next anchor.

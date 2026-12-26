@@ -70,7 +70,7 @@ typedef struct sf_init_cfg_t {
     uint32_t    max_radix_checkpoints;  // offset 16: max cached GDN+conv prefix snapshots (default 128 -> ~3.8 GiB BF16)
     uint32_t    spec_mode;              // offset 20: SF_SPEC_* (default SF_SPEC_DFLASH2_TREE)
     uint32_t    max_verify_rows_c1;     // offset 24: max speculative/copy verify rows at C=1 (default 32)
-    uint32_t    prefill_chunk_size;     // offset 28: tokens per prefill chunk (default 4096)
+    uint32_t    prefill_chunk_size;     // offset 28: 64..16384, 0 = auto (16384 at >=512 GiB, else 4096)
     const char* model_path;             // offset 32: path to `.sfpack` file OR HF/MLX safetensors model directory
     const char* draft_model_path;       // offset 40: optional path to DFlash2 `.sfpack` or safetensors directory
     const char* tokenizer_path;         // offset 48: optional path to `tiktoken.model` / `tokenizer.json` (NULL = auto from model_path)

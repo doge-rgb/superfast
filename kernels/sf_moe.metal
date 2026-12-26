@@ -1062,6 +1062,39 @@ kernel void sf_moe_shared_expert(
 // 5. Zero-Indirect Static-Grid MoE Fast-Path (`M = 1..8`, 3 Static Dispatches!)
 // ============================================================================
 
+// Direct BF16 experts use aligned vectors of eight BF16 values. The
+// adjacent columns share the activation load, as do the gate and up
+// projections. Keep the scalar GEMV's FP32 reduction order.
+SF_INLINE float sf_moe_dot4_bf16(float4 x, float4 w) {
+    return fma(x.x, w.x, fma(x.y, w.y, fma(x.z, w.z, x.w * w.w)));
+}
+
+template <uint K, bool GateUp>
+SF_INLINE float4 sf_moe_bf16_columns(
+    device const bfloat* x, device const uchar* weights, uint row, uint lane
+) {
+    constexpr uint stride = K / 8u;
+    device const uint4* xs = reinterpret_cast<device const uint4*>(x);
+    device const uint4* w = reinterpret_cast<device const uint4*>(weights) + row * stride;
+    float4 acc(0.0f);
+    #pragma unroll 2
+    for (uint k = lane; k < stride; k += 32u) {
+        const uint4 u = xs[k];
+        const float4 a = float4(as_type<bfloat4>(u.xy));
+        const float4 b = float4(as_type<bfloat4>(u.zw));
+        #pragma unroll
+        for (uint j = 0; j < (GateUp ? 4u : 2u); ++j) {
+            const uint offset = (j & 1u) + (j >> 1u) * 512u;
+            const uint4 v = w[offset * stride + k];
+            acc[j] += sf_moe_dot4_bf16(a, float4(as_type<bfloat4>(v.xy)))
+                    + sf_moe_dot4_bf16(b, float4(as_type<bfloat4>(v.zw)));
+        }
+    }
+    #pragma unroll
+    for (uint j = 0; j < (GateUp ? 4u : 2u); ++j) acc[j] = simd_sum(acc[j]);
+    return acc;
+}
+
 // Helper: 1-simdgroup 4-row simultaneous dot (`gate_d0, gate_d1, up_d0, up_d1`) reading `x` ONCE!
 SF_INLINE void sf_moe_dot4_gate_up_single_x(
     device const bfloat* x_row,
@@ -1079,6 +1112,12 @@ SF_INLINE void sf_moe_dot4_gate_up_single_x(
     thread float& out_u0,
     thread float& out_u1
 ) {
+    if (quant_bits == 16u && K == 2048u && has_d1 && u0_row == g0_row + 512ul) {
+        const float4 v = sf_moe_bf16_columns<2048, true>(x_row, w_rm, uint(g0_row), lane);
+        out_g0 = v.x; out_g1 = v.y;
+        out_u0 = v.z; out_u1 = v.w;
+        return;
+    }
     float ag0 = 0.0f, ag1 = 0.0f, au0 = 0.0f, au1 = 0.0f;
 
     if (quant_bits == 4u) {
@@ -1184,7 +1223,9 @@ SF_INLINE void sf_moe_dot4_gate_up_single_x(
     out_u1 = has_d1 ? simd_sum(au1) : 0.0f;
 }
 
-// Helper: 1-simdgroup 2-row (`n0, n1`) simultaneous dot reading `mid_row [inter]` ONCE!
+// A Q4 dot must round identically in the runtime-size and fixed-size
+// paths. Prevent fast math from regrouping its 16 products or partial
+// sums, while retaining the explicit fma calls below.
 SF_INLINE void sf_moe_dot2_down_single_x(
     device const bfloat* mid_row,
     device const uchar* w_rm,
@@ -1198,6 +1239,12 @@ SF_INLINE void sf_moe_dot2_down_single_x(
     thread float& out0,
     thread float& out1
 ) {
+    #pragma clang fp reassociate(off) contract(off)
+    if (quant_bits == 16u && K == 512u && has_n1) {
+        const float4 v = sf_moe_bf16_columns<512, false>(mid_row, w_rm, uint(n0_row), lane);
+        out0 = v.x; out1 = v.y;
+        return;
+    }
     float a0 = 0.0f, a1 = 0.0f;
     if (quant_bits == 4u) {
         const ulong u32_per_row = ulong(K >> 3);
@@ -1451,6 +1498,16 @@ kernel void sf_moe_router_topk_only(
                        topk_ids + row * K_top, topk_weights + row * K_top);
 }
 
+// Sweep a small panel of output columns across the batch before
+// advancing to the next panel. Shared and repeated routed experts can
+// service the next token from cache regardless of their top-K rank.
+template <uint Width, uint Panel>
+SF_INLINE uint2 sf_moe_panel(uint2 tg, uint rows) {
+    const uint tile = (tg.y * Width + tg.x) / Panel;
+    const uint col = tile / rows;
+    return uint2(col * Panel + tg.x % Panel, tile - col * rows);
+}
+
 kernel void sf_moe_direct_up_all9(
     device const bfloat*           x              [[buffer(0)]],
     device const uchar*            experts_gu_rm  [[buffer(1)]],
@@ -1465,10 +1522,12 @@ kernel void sf_moe_direct_up_all9(
     device float*                  sh_scale_out   [[buffer(10)]],
     constant SfMoeParams&          mp             [[buffer(11)]],
     constant SfSharedExpertParams& sp             [[buffer(12)]],
-    uint2                          tg_id          [[threadgroup_position_in_grid]],
+    uint2                          physical       [[threadgroup_position_in_grid]],
     uint                           sg_id          [[simdgroup_index_in_threadgroup]],
     uint                           lane           [[thread_index_in_simdgroup]]
 ) {
+    const uint2 tg_id = (mp.inter_size == 512u && mp.M >= 4u)
+        ? sf_moe_panel<64, 4>(physical, mp.M * 9u) : physical;
     const uint hidden   = (mp.hidden_size != 0u) ? mp.hidden_size : 2048u;
     const uint inter    = (mp.inter_size != 0u) ? mp.inter_size : 512u;
     const uint d0       = tg_id.x * 8u + sg_id * 2u;
@@ -1545,6 +1604,7 @@ kernel void sf_moe_direct_down_all9(
     uint                           sg_id         [[simdgroup_index_in_threadgroup]],
     uint                           lane          [[thread_index_in_simdgroup]]
 ) {
+    #pragma clang fp reassociate(off) contract(off)
     const uint hidden = (mp.hidden_size != 0u) ? mp.hidden_size : 2048u;
     const uint inter  = (mp.inter_size != 0u) ? mp.inter_size : 512u;
     const uint n0     = tg_id.x * 8u + sg_id * 2u;
@@ -1615,10 +1675,11 @@ kernel void sf_moe_q4_up_select(
     constant SfSharedExpertParams& sp             [[buffer(12)]],
     device const float*            logits         [[buffer(13)]],
     device float*                  topk_weights   [[buffer(14)]],
-    uint2                          tg             [[threadgroup_position_in_grid]],
+    uint2                          physical       [[threadgroup_position_in_grid]],
     uint                           sg             [[simdgroup_index_in_threadgroup]],
     uint                           lane           [[thread_index_in_simdgroup]]
 ) {
+    const uint2 tg = mp.M < 4u ? physical : sf_moe_panel<64, 4>(physical, mp.M * 9u);
     threadgroup uint selected;
     const uint slot = tg.y;
     const bool routed = slot < mp.M * 8u;
@@ -1675,10 +1736,13 @@ kernel void sf_moe_q4_down_all9(
     device const uchar*   sh_down_rm    [[buffer(7)]],
     device const bfloat2* sh_down_sb    [[buffer(8)]],
     device bfloat*        moe_out       [[buffer(9)]],
-    uint2                 tg            [[threadgroup_position_in_grid]],
+    constant SfMoeParams& mp            [[buffer(10)]],
+    uint2                 physical      [[threadgroup_position_in_grid]],
     uint                  sg            [[simdgroup_index_in_threadgroup]],
     uint                  lane          [[thread_index_in_simdgroup]]
 ) {
+    #pragma clang fp reassociate(off) contract(off)
+    const uint2 tg = mp.M < 4u ? physical : sf_moe_panel<256, 16>(physical, mp.M);
     const uint n = tg.x * 8u + sg * 2u;
     const uint m = tg.y;
     float d0, d1;
@@ -1699,5 +1763,61 @@ kernel void sf_moe_q4_down_all9(
     if (lane == 0u) {
         moe_out[m * 2048u + n] = bfloat(total0);
         moe_out[m * 2048u + n + 1u] = bfloat(total1);
+    }
+}
+
+// One SIMD group per expert, two output columns per threadgroup.
+// Grid = (1024, M, 1), 288 threads/TG. All nine weight streams can be
+// in flight together even at M=1. Only partials touch threadgroup memory,
+// preserving the shared-first, ascending-slot accumulation order.
+kernel void sf_moe_down_parallel9(
+    device const bfloat*  routed_mid    [[buffer(0)]],
+    device const bfloat*  shared_mid    [[buffer(1)]],
+    device const float*   sh_scale      [[buffer(2)]],
+    device const uint*    topk_ids      [[buffer(3)]],
+    device const float*   topk_weights  [[buffer(4)]],
+    device const uchar*   experts_dn_rm [[buffer(5)]],
+    device const bfloat2* experts_dn_sb [[buffer(6)]],
+    device const uchar*   sh_down_rm    [[buffer(7)]],
+    device const bfloat2* sh_down_sb    [[buffer(8)]],
+    device bfloat2*       moe_out       [[buffer(9)]],
+    constant SfMoeParams& mp            [[buffer(10)]],
+    constant SfSharedExpertParams& sp   [[buffer(11)]],
+    uint2                 physical      [[threadgroup_position_in_grid]],
+    uint                  sg            [[simdgroup_index_in_threadgroup]],
+    uint                  lane          [[thread_index_in_simdgroup]]
+) {
+    #pragma clang fp reassociate(off) contract(off)
+    const uint2 tg = mp.M < 4u ? physical : sf_moe_panel<1024, 32>(physical, mp.M);
+    threadgroup float2 contributions[9];
+    const bool routed = sg < 8u;
+    const uint row = tg.y;
+    const uint slot = row * 8u + sg;
+    const uint n = tg.x * 2u + (routed ? topk_ids[slot] * 2048u : 0u);
+    const uint bits = routed ? (mp.expert_bits & 0xffu) : sp.mlp_bits;
+    device const bfloat* x = routed ? routed_mid + slot * 512u : shared_mid + row * 512u;
+    device const uchar* weights = routed ? experts_dn_rm : sh_down_rm;
+    float2 value;
+    if (bits == 16u) {
+        value = sf_moe_bf16_columns<512, false>(x, weights, n, lane).xy;
+    } else {
+        float a, b;
+        sf_moe_dot2_down_single_x(x, weights, routed ? experts_dn_sb : sh_down_sb,
+                                   n, true, 512u, 4u, 64u, lane, a, b);
+        value = float2(a, b);
+    }
+    if (lane == 0u) {
+        const float scale = routed ? topk_weights[slot] : sh_scale[row];
+        const float2 weighted = float2(bfloat2(value)) * scale;
+        contributions[sg] = routed ? float2(bfloat2(weighted)) : weighted;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        // The reference projects and adds one expert at a time. Keep
+        // that order even when fast math is enabled for this library.
+        float2 total = contributions[8];
+        #pragma clang loop unroll(disable)
+        for (uint i = 0; i < 8u; ++i) total += contributions[i];
+        moe_out[row * 1024u + tg.x] = bfloat2(total);
     }
 }

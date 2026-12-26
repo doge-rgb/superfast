@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace sf {
@@ -114,18 +115,20 @@ kernel void sf_rt_hc_down_epilogue(
     }
 }
 
-// Exact BF16-faithful HC 4-stream up-gate + mix epilogue (`M > 16`)
+// HC 4-stream up-gate + mix epilogue. The draft consumes this same BF16
+// attention input, interleaved by tap for the context projection.
 kernel void sf_rt_hc_up_epilogue(
     const device bfloat* U        [[buffer(0)]],
     const device float*  up_f32   [[buffer(1)]],
     device bfloat*       mixed    [[buffer(2)]],
-    constant uint&       M        [[buffer(3)]],
+    constant SfHcParams& p        [[buffer(3)]],
+    device bfloat*       taps     [[buffer(4)]],
     uint2                tg_pos   [[threadgroup_position_in_grid]],
     uint                 tid      [[thread_index_in_threadgroup]]
 ) {
     const uint d = tg_pos.x * 256u + tid;
     const uint m = tg_pos.y;
-    if (d >= 2048u || m >= M) return;
+    if (d >= 2048u || m >= p.M) return;
 
     float sum_mixed = 0.0f;
     const ulong base = ulong(m) * 8192ul;
@@ -135,7 +138,10 @@ kernel void sf_rt_hc_up_epilogue(
         const float u_v  = float(U[idx]);
         sum_mixed = fma(g_up, u_v, sum_mixed);
     }
-    mixed[ulong(m) * 2048ul + d] = bfloat(0.25f * sum_mixed);
+    const bfloat value = bfloat(0.25f * sum_mixed);
+    mixed[ulong(m) * 2048ul + d] = value;
+    if (p.capture_slot < 5u)
+        taps[(ulong(m) * 5ul + p.capture_slot) * 2048ul + d] = value;
 }
 
 // Exact BF16-faithful Shared Expert SwiGLU + scalar sigmoid gate (`M > 16`)
@@ -1285,6 +1291,7 @@ kernel void sf_rt_hc_up_m1_to_3(
     device bfloat*              mixed_out [[buffer(4)]],
     constant SfHcParams&        p         [[buffer(5)]],
     constant SfRtHcWeightMeta&  wm        [[buffer(6)]],
+    device bfloat*              taps      [[buffer(7)]],
     uint2                       tg_id     [[threadgroup_position_in_grid]],
     uint                        sg_id     [[simdgroup_index_in_threadgroup]],
     uint                        lane      [[thread_index_in_simdgroup]]
@@ -1377,8 +1384,15 @@ kernel void sf_rt_hc_up_m1_to_3(
     }
 
     if (lane == 0u) {
-        mixed_out[ulong(row) * 2048ul + d0]      = bfloat(0.25f * mix0);
-        mixed_out[ulong(row) * 2048ul + d0 + 1u] = bfloat(0.25f * mix1);
+        const bfloat a = bfloat(0.25f * mix0);
+        const bfloat b = bfloat(0.25f * mix1);
+        mixed_out[ulong(row) * 2048ul + d0]      = a;
+        mixed_out[ulong(row) * 2048ul + d0 + 1u] = b;
+        if (p.capture_slot < 5u) {
+            const ulong base = (ulong(row) * 5ul + p.capture_slot) * 2048ul + d0;
+            taps[base] = a;
+            taps[base + 1ul] = b;
+        }
     }
 }
 
@@ -1918,7 +1932,7 @@ kernel void sf_rt_sh_down_fast(
 
 // ============================================================================
 // Phase 3 Fast-Path Helper Kernels:
-//   1. `sf_rt_hc_inject_norm_down_m1`: Fuses post-branch `hc_inject_add` (+ tap)
+//   1. `sf_rt_hc_inject_norm_down_m1`: Fuses post-branch `hc_inject_add`
 //      with next sublayer's `hc_norm_8192 + W_down + W_inj` via race-free ping-pong
 //      `H_in -> H_out` & `prev_inj -> next_inj` (`-78` dispatches/token @ M=1!)
 //   2. `sf_rt_moe_topk_parallel`: 0-barrier warp-shuffle Top-8 softmax (`8` rows/TG)
@@ -1926,7 +1940,7 @@ kernel void sf_rt_sh_down_fast(
 // ============================================================================
 struct SfRtHcFusedM1Params {
     uint  next_has_inject;
-    uint  prev_capture_slot;
+    uint  reserved;
     float eps;
     uint  pad0;
 };
@@ -1934,12 +1948,12 @@ struct SfRtHcFusedM1Params {
 // Four SIMD groups each normalize one stream. The register-resident residual
 // feeds both the output and two projected rows. Only the stream sums need
 // to cross a threadgroup barrier.
-kernel void sf_hc_inject_down_q4_g64(
+template <bool BF16>
+kernel void sf_hc_inject_down_split(
     device const bfloat4* h_in      [[buffer(0)]],
     device const bfloat4* branch    [[buffer(1)]],
     device const float*   prev_inj  [[buffer(2)]],
     device bfloat4*       h_out     [[buffer(3)]],
-    device bfloat4*       tap       [[buffer(4)]],
     device const bfloat4* norm      [[buffer(5)]],
     device bfloat4*       u_out     [[buffer(6)]],
     device const uint*    w_down    [[buffer(7)]],
@@ -1958,7 +1972,7 @@ kernel void sf_hc_inject_down_q4_g64(
     const uint first = group * rows;
     const bool down = first < 256u;
     const uint row = down ? first : first - 256u;
-    device const uint* weights = (down ? w_down : w_inj) + row * 1024u;
+    device const uint* weights = (down ? w_down : w_inj) + row * (BF16 ? 4096u : 1024u);
     device const bfloat2* scales = (down ? sb_down : sb_inj) + row * 128u;
     const float alpha = prev_inj[stream];
     bfloat4 h[16];
@@ -1991,6 +2005,11 @@ kernel void sf_hc_inject_down_q4_g64(
         const float sum = dot(x+y, float4(1.0f));
         #pragma unroll
         for (uint r = 0u; r < rows; ++r) {
+            if (BF16) {
+                const device bfloat4* w = reinterpret_cast<device const bfloat4*>(weights) + r * 2048u + i;
+                acc[r] += dot(x, float4(w[0])) + dot(y, float4(w[1]));
+                continue;
+            }
             const uint q = weights[r * 1024u + (i >> 1)];
             const float2 sb = float2(scales[r * 128u + (i >> 4)]);
             const uint4 shift = uint4(0,4,8,12);
@@ -2011,23 +2030,26 @@ kernel void sf_hc_inject_down_q4_g64(
         if (down) m_out[row + lane] = bfloat(sf_silu(v));
         else inj_out[row + lane] = float(bfloat(2.0f * sf_sigmoid(v)));
     }
-    if (fp.prev_capture_slot < 5u && group < 4u) {
-        const uint d = group * 128u + stream * 32u + lane;
-        const float4 x = float4(branch[d]);
-        const float4 a = float4(bfloat4(fma(x, float4(prev_inj[0]), float4(h_in[d]))));
-        const float4 b = float4(bfloat4(fma(x, float4(prev_inj[1]), float4(h_in[d+512u]))));
-        const float4 c = float4(bfloat4(fma(x, float4(prev_inj[2]), float4(h_in[d+1024u]))));
-        const float4 e = float4(bfloat4(fma(x, float4(prev_inj[3]), float4(h_in[d+1536u]))));
-        tap[fp.prev_capture_slot * 512u + d] = bfloat4(0.25f * ((a+b) + (c+e)));
-    }
 }
+
+template [[host_name("sf_hc_inject_down_bf16")]]
+kernel void sf_hc_inject_down_split<true>(
+    device const bfloat4*, device const bfloat4*, device const float*, device bfloat4*,
+    device const bfloat4*, device bfloat4*, device const uint*, device const bfloat2*,
+    device const uint*, device const bfloat2*, device bfloat*, device float*,
+    constant SfRtHcFusedM1Params&, uint, uint, uint);
+template [[host_name("sf_hc_inject_down_q4")]]
+kernel void sf_hc_inject_down_split<false>(
+    device const bfloat4*, device const bfloat4*, device const float*, device bfloat4*,
+    device const bfloat4*, device bfloat4*, device const uint*, device const bfloat2*,
+    device const uint*, device const bfloat2*, device bfloat*, device float*,
+    constant SfRtHcFusedM1Params&, uint, uint, uint);
 
 kernel void sf_rt_hc_inject_norm_down_m1(
     device const bfloat*           H_in      [[buffer(0)]],
     device const bfloat*           branch_in [[buffer(1)]],
     device const float*            prev_inj  [[buffer(2)]],
     device bfloat*                 H_out     [[buffer(3)]],
-    device bfloat*                 tap_out   [[buffer(4)]],
     device const bfloat*           norm_w    [[buffer(5)]],
     device bfloat*                 U_out     [[buffer(6)]],
     device const uchar*            w_down    [[buffer(7)]],
@@ -2067,7 +2089,7 @@ kernel void sf_rt_hc_inject_norm_down_m1(
     if (lane == 0u) sm_inv_rms[sg_id] = rsqrt(sq * (1.0f / 2048.0f) + fp.eps);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // TGs 0..7 materialize `H_out [1, 8192]` & `U_out [1, 8192]`; TGs 0..1 also write optional DFlash2 tap!
+    // TGs 0..7 materialize `H_out [1, 8192]` & `U_out [1, 8192]`.
     if (tg_id.x < 8u) {
         const uint  tid  = sg_id * 32u + lane;
         const uint  off  = (tg_id.x * 128u + tid) * 8u;
@@ -2105,19 +2127,6 @@ kernel void sf_rt_hc_inject_norm_down_m1(
                            sf_apply_rmsnorm_zero_centered(nh1.y, w1.y, invr),
                            sf_apply_rmsnorm_zero_centered(nh1.z, w1.z, invr),
                            sf_apply_rmsnorm_zero_centered(nh1.w, w1.w, invr));
-
-        if (fp.prev_capture_slot < 5u && tg_id.x < 2u) {
-            const float a0 = prev_inj[0], a1 = prev_inj[1], a2 = prev_inj[2], a3 = prev_inj[3];
-            device bfloat* t_dst = tap_out + fp.prev_capture_slot * 2048u + d;
-            for (uint j = 0u; j < 8u; ++j) {
-                const float bv = float(branch_in[d + j]);
-                const float s0 = float(bfloat(fma(bv, a0, float(H_in[0u * 2048u + d + j]))));
-                const float s1 = float(bfloat(fma(bv, a1, float(H_in[1u * 2048u + d + j]))));
-                const float s2 = float(bfloat(fma(bv, a2, float(H_in[2u * 2048u + d + j]))));
-                const float s3 = float(bfloat(fma(bv, a3, float(H_in[3u * 2048u + d + j]))));
-                t_dst[j] = bfloat(0.25f * ((s0 + s1) + (s2 + s3)));
-            }
-        }
     }
 
     const bool is_down = (tg_id.x < 32u);
@@ -3327,11 +3336,16 @@ struct SfRuntime::PipelineCache {
     SfBufferSlice dummy_buf;
 
     // `kernels/sf_qmm.metal` + runtime QMM PSOs
+    PsoRef qmm_decode_gemv         = nil;
+    PsoRef qmm_verify_splitk       = nil;
+    PsoRef moe_down_parallel9      = nil;
+    PsoRef qmm_router_2048         = nil;
     PsoRef qmm_rowmajor_m1        = nil;
     PsoRef qmm_rowmajor_q4_g64    = nil;
     PsoRef qmm_rowmajor           = nil;
     PsoRef ple_value_q4          = nil;
     PsoRef qmm_regdirect_64       = nil;
+    PsoRef qmm_tiled_prefill_q4 = nil, qmm_tiled_prefill_bf16 = nil;
     PsoRef qmm_tiled_prefill      = nil;
     PsoRef embed_lookup_4s        = nil;
     PsoRef lm_head_logits         = nil;
@@ -3347,8 +3361,9 @@ struct SfRuntime::PipelineCache {
     PsoRef hc_norm_8192           = nil;
     PsoRef hc_norm_down_m1        = nil;
     PsoRef hc_inject_norm_down_m1 = nil;
-    PsoRef hc_inject_down_q4_g64 = nil;
-    PsoRef hc_down_split_q4_g64   = nil;
+    PsoRef hc_inject_down_bf16   = nil;
+    PsoRef hc_inject_down_q4     = nil;
+    PsoRef hc_down_split   = nil;
     PsoRef hc_down_silu_inj       = nil;
     PsoRef hc_up_m1_to_3          = nil;
     PsoRef hc_up_gate_mix         = nil;
@@ -3389,6 +3404,7 @@ struct SfRuntime::PipelineCache {
     PsoRef rt_gdn_verify_fast     = nil;
     PsoRef gdn_commit             = nil;
     PsoRef gdn_prefill_chunk      = nil;
+    PsoRef gdn_prefill_norm       = nil;
     PsoRef rt_gdn_conv_contig     = nil;
     PsoRef rt_hc_down_epilogue    = nil;
     PsoRef rt_hc_up_epilogue      = nil;
@@ -3673,11 +3689,17 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
         return pso;
     };
 
+    pc.qmm_decode_gemv         = fetch("sf_qmm_decode_gemv", true);
+    pc.qmm_verify_splitk       = fetch("sf_qmm_verify_splitk", true);
+    pc.moe_down_parallel9      = fetch("sf_moe_down_parallel9", true);
+    pc.qmm_router_2048         = fetch("sf_qmm_router_2048", true);
     pc.qmm_rowmajor_m1        = fetch("sf_rt_qmm_rowmajor_m1",        true);
     pc.qmm_rowmajor_q4_g64    = fetch("sf_qmm_rowmajor_gemv_q4_g64", true);
     pc.qmm_rowmajor           = fetch("sf_qmm_rowmajor_gemv",         true);
     pc.ple_value_q4           = fetch("sf_rt_ple_value_q4",           true);
     pc.qmm_regdirect_64       = fetch("sf_qmm_g15d_regdirect",        true);
+    pc.qmm_tiled_prefill_q4   = fetch("sf_qmm_tiled_prefill_q4", true);
+    pc.qmm_tiled_prefill_bf16 = fetch("sf_qmm_tiled_prefill_bf16", true);
     pc.qmm_tiled_prefill      = fetch("sf_qmm_tiled_prefill",         true);
     pc.embed_lookup_4s        = fetch("sf_embed_lookup_4stream",      true);
     pc.lm_head_logits         = fetch("sf_lm_head_logits",            true);
@@ -3692,8 +3714,9 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.hc_norm_8192           = fetch("sf_hc_norm_8192",              true);
     pc.hc_norm_down_m1        = fetch("sf_rt_hc_norm_down_m1",        true);
     pc.hc_inject_norm_down_m1 = fetch("sf_rt_hc_inject_norm_down_m1", true);
-    pc.hc_inject_down_q4_g64 = fetch("sf_hc_inject_down_q4_g64", true);
-    pc.hc_down_split_q4_g64   = fetch("sf_hc_down_split_q4_g64",      true);
+    pc.hc_inject_down_bf16    = fetch("sf_hc_inject_down_bf16", true);
+    pc.hc_inject_down_q4      = fetch("sf_hc_inject_down_q4", true);
+    pc.hc_down_split   = fetch("sf_hc_down_split",      true);
     pc.hc_down_silu_inj       = fetch("sf_rt_hc_down_fast",           true);
     pc.hc_up_m1_to_3          = fetch("sf_rt_hc_up_m1_to_3",          true);
     pc.hc_up_gate_mix         = fetch("sf_rt_hc_up_fast",             true);
@@ -3732,6 +3755,7 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.rt_gdn_verify_fast     = fetch("sf_rt_gdn_verify_fast",      true);
     pc.gdn_commit             = fetch("sf_gdn_commit",              true);
     pc.gdn_prefill_chunk      = fetch("sf_gdn_prefill_chunk",       true);
+    pc.gdn_prefill_norm       = fetch("sf_gdn_prefill_norm",        true);
     pc.rt_gdn_conv_contig     = fetch("sf_rt_gdn_conv_contig",      true);
     pc.rt_hc_down_epilogue    = fetch("sf_rt_hc_down_epilogue",     true);
     pc.rt_hc_up_epilogue      = fetch("sf_rt_hc_up_epilogue",       true);
@@ -3984,14 +4008,33 @@ static void encode_qmm_impl(
     // The g15d kernel consumes swizzled Q4/Q8 and canonical BF16. Small
     // projections (HC injection and the shared gate) have no swizzled tiles.
     const bool can_mma = (K % 32u) == 0u && (N % 8u) == 0u;
-    const bool use_regdirect = M > kQmmRowMajorMaxDecodeM && M <= kQmmRegDirectMaxM &&
+    // 64x64 tiles underfill the device when projecting down to 256 columns.
+    const bool narrow = N == 256u && (M <= 768u || (K == 8192u && w.quant_bits == 4u));
+    const bool use_regdirect = M > kQmmRowMajorMaxDecodeM && (M <= kQmmRegDirectMaxM || narrow) &&
                                can_mma && (w.has_swizzle() || w.quant_bits == 16u);
+    const bool aligned = (p.ld_x % 8u) == 0u;
+    const bool q4 = w.quant_bits == 4u && w.group_size == 64u;
+    const bool router = M <= 16u && K == 2048u && N <= 512u && aligned &&
+        (w.quant_bits == 16u || (w.quant_bits == 8u && (w.group_size == 64u || w.group_size == 128u)));
+    const bool split_k = (M >= 5u || (M == 4u && K == 256u)) && M <= 16u && aligned && can_mma &&
+        (w.quant_bits == 16u || (q4 && K % 64u == 0u && w.has_swizzle()));
     MTLSize grid;
-    if (M == 1u && p.ld_x == K) {
+    if (router) {
+        [enc setComputePipelineState:pc.qmm_router_2048];
+        grid = MTLSizeMake(N, M, 1);
+    } else if (M <= 4u && aligned && K % 512u == 0u && N % 4u == 0u &&
+               ((q4 && M <= 2u) || w.quant_bits == 16u)) {
+        [enc setComputePipelineState:pc.qmm_decode_gemv];
+        grid = MTLSizeMake(N / 4u, 1, 1);
+    } else if (split_k) {
+        [enc setComputePipelineState:pc.qmm_verify_splitk];
+        grid = MTLSizeMake(N / 8u, 1, 1);
+    } else if (M == 1u && p.ld_x == K) {
         [enc setComputePipelineState:pc.qmm_rowmajor_m1];
         grid = MTLSizeMake((N + 7u) / 8u, 1, 1);
-    } else if (M > kQmmRegDirectMaxM && N >= 16u && (K % 32u) == 0u) {
-        [enc setComputePipelineState:pc.qmm_tiled_prefill];
+    } else if (!use_regdirect && M > kQmmRegDirectMaxM && N >= 16u && (K % 32u) == 0u) {
+        [enc setComputePipelineState:q4 ? pc.qmm_tiled_prefill_q4 :
+            (w.quant_bits == 16u ? pc.qmm_tiled_prefill_bf16 : pc.qmm_tiled_prefill)];
         grid = MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1);
     } else if (use_regdirect) {
         [enc setComputePipelineState:pc.qmm_regdirect_64];
@@ -4004,7 +4047,7 @@ static void encode_qmm_impl(
         [enc setComputePipelineState:pc.qmm_rowmajor];
         grid = MTLSizeMake((N + 7u) / 8u, (M + 7u) / 8u, 1);
     }
-    const auto& matrix = (use_regdirect && w.quant_bits != 16u) ? w.swizzled : w.data;
+    const auto& matrix = (!router && (split_k || use_regdirect) && w.quant_bits != 16u) ? w.swizzled : w.data;
     bind_buf(enc, x_slice, pc.dummy_buf, 0);
     bind_buf(enc, matrix,  pc.dummy_buf, 1);
     bind_buf(enc, w.sb,    pc.dummy_buf, 2);
@@ -4013,6 +4056,8 @@ static void encode_qmm_impl(
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+// Qwen4 MoE tap i is the next attention mix, after the residual write,
+// group norm and learned HC gates. The older Exp variant used a stream mean.
 template <typename PC>
 static void encode_hc_pre_impl(
     id<MTLComputeCommandEncoder> enc,
@@ -4023,9 +4068,10 @@ static void encode_hc_pre_impl(
     const SfBufferSlice& mixed_out,
     const SfBufferSlice& inj_out,
     uint32_t M,
-    bool has_inject
+    bool has_inject,
+    uint32_t capture_slot = 0xFFFFFFFFu
 ) {
-    SfHcParams hp{M, has_inject ? 1u : 0u, kRmsNormEps, 0xFFFFFFFFu};
+    SfHcParams hp{M, has_inject ? 1u : 0u, kRmsNormEps, capture_slot};
     SfHcWeightMetaHost wm{
         hc_w.down.quant_bits,
         hc_w.down.group_size,
@@ -4033,7 +4079,8 @@ static void encode_hc_pre_impl(
         hc_w.up.group_size
     };
 
-    const bool split_down = wm.down_bits == 4u && wm.down_gs == 64u && M <= kQmmRegDirectMaxM;
+    const bool split_down = ((wm.down_bits == 4u && wm.down_gs == 64u) || wm.down_bits == 16u) &&
+                            M <= kQmmRegDirectMaxM;
     const bool tiled_down = !split_down && M >= 48u;
     if (M == 1u) {
         // Single-token decode fast path: 2 dispatches total (fused `norm + down + inj`, then register-resident `K=256` `up + mix`)!
@@ -4077,7 +4124,7 @@ static void encode_hc_pre_impl(
             [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             // Small batches use a fused down + injection, then the regular up dispatch.
-            [enc setComputePipelineState:split_down ? pc.hc_down_split_q4_g64 : pc.hc_down_silu_inj];
+            [enc setComputePipelineState:split_down ? pc.hc_down_split : pc.hc_down_silu_inj];
             bind_buf(enc, sc.H_alt,          pc.dummy_buf, 0);
             bind_buf(enc, hc_w.down.data,    pc.dummy_buf, 1);
             bind_buf(enc, hc_w.down.sb,      pc.dummy_buf, 2);
@@ -4104,6 +4151,7 @@ static void encode_hc_pre_impl(
         bind_buf(enc, mixed_out,         pc.dummy_buf, 4);
         [enc setBytes:&hp length:sizeof(hp) atIndex:5];
         [enc setBytes:&wm length:sizeof(wm) atIndex:6];
+        bind_buf(enc, sc.dflash_taps,    pc.dummy_buf, 7);
         [enc dispatchThreadgroups:MTLSizeMake(256, M, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
@@ -4113,7 +4161,8 @@ static void encode_hc_pre_impl(
         bind_buf(enc, sc.H_alt,        pc.dummy_buf, 0);
         bind_buf(enc, sc.moe_down_tmp, pc.dummy_buf, 1);
         bind_buf(enc, mixed_out,       pc.dummy_buf, 2);
-        [enc setBytes:&M length:sizeof(M) atIndex:3];
+        [enc setBytes:&hp length:sizeof(hp) atIndex:3];
+        bind_buf(enc, sc.dflash_taps,  pc.dummy_buf, 4);
         [enc dispatchThreadgroups:MTLSizeMake(8, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 }
@@ -4139,7 +4188,7 @@ static void encode_hc_post_impl(
     [enc dispatchThreadgroups:MTLSizeMake(8, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-// M == 1 fused `hc_inject_add (+ optional DFlash2 tap)` + next sublayer's `hc_norm + W_down + W_inj` + `W_up + mix`
+// M == 1 fused `hc_inject_add` + next sublayer's `hc_norm + W_down + W_inj` + `W_up + mix` (optional DFlash2 capture)
 // Reduces 2 dispatches (`hc_inject` + `hc_norm_down`) -> 1 dispatch (`-78` dispatches/token @ M=1!)
 template <typename PC>
 static void encode_hc_fused_step_m1(
@@ -4159,10 +4208,10 @@ static void encode_hc_fused_step_m1(
 ) {
     struct FusedCfg {
         uint32_t next_has_inject;
-        uint32_t prev_capture_slot;
+        uint32_t reserved;
         float    eps;
         uint32_t pad0;
-    } fp{next_has_inject ? 1u : 0u, prev_capture_slot, kRmsNormEps, 0u};
+    } fp{next_has_inject ? 1u : 0u, 0u, kRmsNormEps, 0u};
 
     SfHcWeightMetaHost wm{
         next_hc_w.down.quant_bits,
@@ -4171,13 +4220,13 @@ static void encode_hc_fused_step_m1(
         next_hc_w.up.group_size
     };
 
-    const bool split_streams = wm.down_bits == 4u && wm.down_gs == 64u;
-    [enc setComputePipelineState:split_streams ? pc.hc_inject_down_q4_g64 : pc.hc_inject_norm_down_m1];
+    const bool split_streams = (wm.down_bits == 4u && wm.down_gs == 64u) || wm.down_bits == 16u;
+    [enc setComputePipelineState:wm.down_bits == 16u ? pc.hc_inject_down_bf16 :
+        (split_streams ? pc.hc_inject_down_q4 : pc.hc_inject_norm_down_m1)];
     bind_buf(enc, H_in,                pc.dummy_buf, 0);
     bind_buf(enc, branch_in,           pc.dummy_buf, 1);
     bind_buf(enc, prev_inj,            pc.dummy_buf, 2);
     bind_buf(enc, H_out,               pc.dummy_buf, 3);
-    bind_buf(enc, tap_slice,           pc.dummy_buf, 4);
     bind_buf(enc, next_hc_w.norm.data, pc.dummy_buf, 5);
     bind_buf(enc, sc.H_alt,            pc.dummy_buf, 6);
     bind_buf(enc, next_hc_w.down.data, pc.dummy_buf, 7);
@@ -4193,7 +4242,7 @@ static void encode_hc_fused_step_m1(
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     buffer_barrier(enc);
-    SfHcParams hp{1u, next_has_inject ? 1u : 0u, kRmsNormEps, 0xFFFFFFFFu};
+    SfHcParams hp{1u, next_has_inject ? 1u : 0u, kRmsNormEps, prev_capture_slot};
     [enc setComputePipelineState:pc.hc_up_m1_to_3];
     bind_buf(enc, sc.H_alt,          pc.dummy_buf, 0);
     bind_buf(enc, sc.hc_lowrank_tmp, pc.dummy_buf, 1);
@@ -4202,6 +4251,7 @@ static void encode_hc_fused_step_m1(
     bind_buf(enc, next_mixed_out,    pc.dummy_buf, 4);
     [enc setBytes:&hp length:sizeof(hp) atIndex:5];
     [enc setBytes:&wm length:sizeof(wm) atIndex:6];
+    bind_buf(enc, tap_slice,         pc.dummy_buf, 7);
     [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
@@ -4310,7 +4360,8 @@ static void encode_gdn_layer_impl(
     bool is_prefill_chunk,
     int32_t prefill_slot_id,
     bool in_place_mode0,
-    bool use_fast_gdn_24 = false
+    bool use_fast_gdn_24 = false,
+    int32_t verify_chain_slot = -1
 ) {
     // Select per-GDN-layer verify buffers when `mode == 1` (speculative verify) so `sf_gdn_commit`
     // has all 30 layers' `k_norm`, `v_prep`, `g`, `beta`, `qkv_raw` preserved without recompute!
@@ -4408,15 +4459,20 @@ static void encode_gdn_layer_impl(
         [enc setBytes:&ccfg length:sizeof(ccfg) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+    }
+
+    // A single linear proposal can reuse the tiled recurrence without
+    // overwriting persistent state. Branches need ancestor-specific deltas.
+    if (is_prefill_chunk || verify_chain_slot >= 0) {
         SfGdnParams gp_pf{
             M,
             1u,
             static_cast<uint32_t>(gdn_ord),
-            3u,
+            is_prefill_chunk ? 3u : 1u,
             kRmsNormEps,
             ld_qkv,
             ld_z,
-            static_cast<uint32_t>(prefill_slot_id)
+            static_cast<uint32_t>(is_prefill_chunk ? prefill_slot_id : verify_chain_slot)
         };
         [enc setComputePipelineState:pc.gdn_prefill_chunk];
         bind_buf(enc, sc.gdn_q_norm,   pc.dummy_buf, 0);
@@ -4424,12 +4480,20 @@ static void encode_gdn_layer_impl(
         bind_buf(enc, v_buf,           pc.dummy_buf, 2);
         bind_buf(enc, g_buf,           pc.dummy_buf, 3);
         bind_buf(enc, b_buf,           pc.dummy_buf, 4);
+        bind_buf(enc, sb.gdn_state,    pc.dummy_buf, 7);
+        // The routed output buffer is idle here and holds 8192 floats per token.
+        bind_buf(enc, sc.moe_down_tmp, pc.dummy_buf, 8);
+        [enc setBytes:&gp_pf length:sizeof(gp_pf) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        buffer_barrier(enc);
+        [enc setComputePipelineState:pc.gdn_prefill_norm];
+        bind_buf(enc, sc.moe_down_tmp, pc.dummy_buf, 0);
         bind_buf(enc, z_s,             pc.dummy_buf, 5);
         bind_buf(enc, gdn_w.norm.data, pc.dummy_buf, 6);
-        bind_buf(enc, sb.gdn_state,    pc.dummy_buf, 7);
         bind_buf(enc, gdn_mid_4096,    pc.dummy_buf, 8);
         [enc setBytes:&gp_pf length:sizeof(gp_pf) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(4, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else {
         SfGdnParams gp_ver{
             M,
@@ -4555,7 +4619,9 @@ static void encode_qsa_layer_impl(
 
     SfBufferSlice sdpa_out = sc.gdn_conv_out.subslice(0ULL, uint64_t(M) * kQsaOutDim * 2ULL);
 
-    if (is_prefill_chunk && M >= 32u) {
+    // Small prompts have too few query tiles for the four-row attention grid.
+    // Keep the decode path and its FP32 probabilities for short dense prefixes.
+    if (is_prefill_chunk && M >= 32u && max_seq_pos >= 128) {
         uint32_t pool_cfg_pf[4] = {sb.layout.qsa_layers, sb.layout.max_pages_per_slot, 1u, need_sparse ? 2u : 0u};
         [enc setComputePipelineState:pc.qsa_attn_prefill];
         bind_buf(enc, q_out_s,           pc.dummy_buf, 0);
@@ -4568,7 +4634,7 @@ static void encode_qsa_layer_impl(
         bind_buf(enc, sdpa_out,          pc.dummy_buf, 7);
         [enc setBytes:&qp length:sizeof(qp) atIndex:8];
         [enc setBytes:pool_cfg_pf length:sizeof(pool_cfg_pf) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(2, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(2, (M + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         const uint32_t eff_attended = static_cast<uint32_t>(std::min<int32_t>(max_seq_pos + 1, 2052));
         uint32_t num_splits = 1u;
@@ -4701,7 +4767,10 @@ static void encode_moe_layer_impl(
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         buffer_barrier(enc);
-        [enc setComputePipelineState:q4_decode ? pc.moe_q4_down_all9 : pc.moe_direct_down_all9];
+        const bool parallel_down = (q4_decode && M == 1u) ||
+            (moe_w.experts_down.quant_bits == 16u && moe_w.shared_down.quant_bits == 16u);
+        [enc setComputePipelineState:parallel_down ? pc.moe_down_parallel9 :
+            (q4_decode ? pc.moe_q4_down_all9 : pc.moe_direct_down_all9)];
         bind_buf(enc, sc.moe_swiglu_mid,       pc.dummy_buf, 0);
         bind_buf(enc, sc.shared_swiglu_mid,    pc.dummy_buf, 1);
         bind_buf(enc, sc.shared_gate_scalar,   pc.dummy_buf, 2);
@@ -4714,8 +4783,8 @@ static void encode_moe_layer_impl(
         bind_buf(enc, out_slice,               pc.dummy_buf, 9);
         [enc setBytes:&mp_exp length:sizeof(mp_exp) atIndex:10];
         [enc setBytes:&sp length:sizeof(sp) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake((static_cast<uint32_t>(kHiddenSize) + 7u) / 8u, M, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(parallel_down ? 1024u : 256u, M, 1)
+            threadsPerThreadgroup:MTLSizeMake(parallel_down ? 288u : 128u, 1, 1)];
         return;
     }
 
@@ -5266,7 +5335,9 @@ bool SfRuntime::run_prefill_chunk(
 
             // Attention Sublayer
             buffer_barrier(enc);
-            encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.attn_hc, sc.x_mixed, sc.hc_inj_w, M, true);
+            const uint32_t attn_tap = df_n_ctx > 0u
+                ? static_cast<uint32_t>(dflash_tap_ordinal(l - 1)) : 0xFFFFFFFFu;
+            encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.attn_hc, sc.x_mixed, sc.hc_inj_w, M, true, attn_tap);
             if (lw.is_full_attn) {
                 buffer_barrier(enc);
                 encode_qsa_layer_impl(
@@ -5284,20 +5355,13 @@ bool SfRuntime::run_prefill_chunk(
             buffer_barrier(enc);
             encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M, 0xFFFFFFFFu);
 
-            // Sparse MoE + Shared Expert Sublayer (+ fused DFlash2 `stream_mean` tap capture!)
+            // Sparse MoE + Shared Expert Sublayer
             buffer_barrier(enc);
             encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.mlp_hc, sc.x_mixed, sc.hc_inj_w, M, true);
             buffer_barrier(enc);
             encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, lw.moe, sc.branch_out, M);
-            const uint32_t tap_slot = (df_n_ctx > 0u && lw.dflash_tap_ord >= 0)
-                                          ? static_cast<uint32_t>(lw.dflash_tap_ord)
-                                          : 0xFFFFFFFFu;
             buffer_barrier(enc);
-            encode_hc_post_impl(
-                enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w,
-                (tap_slot < 5u) ? sc.dflash_taps : pc.dummy_buf,
-                M, tap_slot
-            );
+            encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M);
         }
 
         // 3. Project & write DFlash2 sliding-2048 context KV for prompt tail tokens
@@ -5444,6 +5508,7 @@ bool SfRuntime::run_verify_forward(
         bool     any_gpu_gumbel      = false;
         bool     all_inplace_mode0   = true;
         bool     any_dflash_active   = false;
+        bool     single_chain = tasks.size() == 1u;
         std::vector<std::pair<int32_t, int32_t>> all_cows;
 
         const uint32_t num_seqs = static_cast<uint32_t>(tasks.size());
@@ -5477,6 +5542,7 @@ bool SfRuntime::run_verify_forward(
 
             for (uint32_t ni = 0; ni < m_slot; ++ni) {
                 const auto& nd = t.plan.nodes[ni];
+                if (nd.parent != static_cast<int32_t>(ni) - 1) single_chain = false;
                 const uint32_t r = row_off + ni;
                 int32_t p1 = 0, p2 = 0;
                 t.plan.ple_history_for_node(static_cast<int32_t>(ni), p1, p2);
@@ -5623,7 +5689,9 @@ bool SfRuntime::run_verify_forward(
 
                 // Attention Sublayer
                 buffer_barrier(enc);
-                encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.attn_hc, sc.x_mixed, sc.hc_inj_w, total_M, true);
+                const uint32_t attn_tap = any_dflash_active
+                    ? static_cast<uint32_t>(dflash_tap_ordinal(l - 1)) : 0xFFFFFFFFu;
+                encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.attn_hc, sc.x_mixed, sc.hc_inj_w, total_M, true, attn_tap);
                 if (lw.is_full_attn) {
                     buffer_barrier(enc);
                     encode_qsa_layer_impl(
@@ -5636,26 +5704,20 @@ bool SfRuntime::run_verify_forward(
                         enc, pc, sc, sb, lw.gdn, lw.gdn_ord, sc.x_mixed, sc.row_meta, sc.commit_slot_ids, sc.branch_out,
                         total_M, num_seqs, /*is_prefill_chunk=*/false, -1,
                         /*in_place_mode0=*/all_inplace_mode0,
-                        /*use_fast_gdn_24=*/(max_slot_m <= 24u)
+                        /*use_fast_gdn_24=*/(max_slot_m <= 24u),
+                        single_chain && !all_inplace_mode0 ? act_slots[0] : -1
                     );
                 }
                 buffer_barrier(enc);
                 encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, total_M, 0xFFFFFFFFu);
 
-                // MoE + Shared Expert Sublayer (+ fused DFlash2 `stream_mean` tap capture!)
+                // MoE + Shared Expert Sublayer
                 buffer_barrier(enc);
                 encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.mlp_hc, sc.x_mixed, sc.hc_inj_w, total_M, true);
                 buffer_barrier(enc);
                 encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, lw.moe, sc.branch_out, total_M);
-                const uint32_t tap_slot = (any_dflash_active && lw.dflash_tap_ord >= 0)
-                                              ? static_cast<uint32_t>(lw.dflash_tap_ord)
-                                              : 0xFFFFFFFFu;
                 buffer_barrier(enc);
-                encode_hc_post_impl(
-                    enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w,
-                    (tap_slot < 5u) ? sc.dflash_taps : pc.dummy_buf,
-                    total_M, tap_slot
-                );
+                encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, total_M);
             }
 
             // 3. Final Readout Mixer (`total_M == 1u` already ran `final_hc` fused with Layer 39!)
@@ -5866,48 +5928,31 @@ bool SfRuntime::commit_and_draft_batch(
         // A. Commit Accepted Speculative Path (`GDN S` + `GDN conv` + `PLE conv` + `QSA branch KV` + `DFlash2 ctx`)
         // --------------------------------------------------------------------
         if (num_commit_seqs > 0u) {
-            const uint64_t vm = static_cast<uint64_t>(sc.max_verify_m);
-
-            // 1. 30-layer `sf_gdn_commit` (< 5 us/layer across all active slots!)
+            // The layer slabs are independent. Commit all 30 in one grid,
+            // including packs that mix fused and separate input projections.
+            static_assert(kNumLinearAttnLayers <= 31);
+            uint32_t unfused = 0;
             for (int l = 0; l < kNumLayers; ++l) {
                 const auto& lw = weights_.layers[static_cast<size_t>(l)];
-                if (lw.is_full_attn) continue;
-                const uint64_t ord_u64 = static_cast<uint64_t>(lw.gdn_ord);
-                const uint32_t ld_qkv  = lw.gdn.fused_in_proj.valid()
-                                             ? static_cast<uint32_t>(kGdnFusedInDim)
-                                             : static_cast<uint32_t>(kGdnQkvDim);
-
-                SfBufferSlice qkv_s = sc.gdn_verify_qkv.subslice(ord_u64 * vm * kGdnFusedInDim * 2ULL, vm * kGdnFusedInDim * 2ULL);
-                SfBufferSlice k_s   = sc.gdn_verify_k.subslice(ord_u64 * vm * kGdnKeyDim * 2ULL, vm * kGdnKeyDim * 2ULL);
-                SfBufferSlice v_s   = sc.gdn_verify_v.subslice(ord_u64 * vm * kGdnValDim * 2ULL, vm * kGdnValDim * 2ULL);
-                SfBufferSlice g_s   = sc.gdn_verify_g.subslice(ord_u64 * vm * kGdnValHeads * sizeof(float), vm * kGdnValHeads * sizeof(float));
-                SfBufferSlice b_s   = sc.gdn_verify_beta.subslice(ord_u64 * vm * kGdnValHeads * sizeof(float), vm * kGdnValHeads * sizeof(float));
-
-                SfGdnParams gp_cm{
-                    sc.max_verify_m,
-                    num_commit_seqs,
-                    static_cast<uint32_t>(lw.gdn_ord),
-                    2u,
-                    kRmsNormEps,
-                    ld_qkv,
-                    64u, // acc_stride = 64
-                    0u
-                };
-                [enc setComputePipelineState:pc.gdn_commit];
-                bind_buf(enc, k_s,                   pc.dummy_buf, 0);
-                bind_buf(enc, v_s,                   pc.dummy_buf, 1);
-                bind_buf(enc, g_s,                   pc.dummy_buf, 2);
-                bind_buf(enc, b_s,                   pc.dummy_buf, 3);
-                bind_buf(enc, qkv_s,                 pc.dummy_buf, 4);
-                bind_buf(enc, sc.commit_slot_ids,    pc.dummy_buf, 5);
-                bind_buf(enc, sc.commit_global_rows, pc.dummy_buf, 6);
-                bind_buf(enc, sc.commit_counts,      pc.dummy_buf, 7);
-                bind_buf(enc, sb.gdn_state,          pc.dummy_buf, 8);
-                bind_buf(enc, sb.gdn_conv,           pc.dummy_buf, 9);
-                [enc setBytes:&gp_cm length:sizeof(gp_cm) atIndex:10];
-                [enc dispatchThreadgroups:MTLSizeMake(129, num_commit_seqs, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (!lw.is_full_attn && !lw.gdn.fused_in_proj.valid())
+                    unfused |= 1u << lw.gdn_ord;
             }
+            SfGdnParams gp_cm{sc.max_verify_m, num_commit_seqs, 0u, 2u, kRmsNormEps,
+                              kGdnFusedInDim, 64u, 0x80000000u | unfused};
+            [enc setComputePipelineState:pc.gdn_commit];
+            bind_buf(enc, sc.gdn_verify_k,       pc.dummy_buf, 0);
+            bind_buf(enc, sc.gdn_verify_v,       pc.dummy_buf, 1);
+            bind_buf(enc, sc.gdn_verify_g,       pc.dummy_buf, 2);
+            bind_buf(enc, sc.gdn_verify_beta,    pc.dummy_buf, 3);
+            bind_buf(enc, sc.gdn_verify_qkv,     pc.dummy_buf, 4);
+            bind_buf(enc, sc.commit_slot_ids,    pc.dummy_buf, 5);
+            bind_buf(enc, sc.commit_global_rows, pc.dummy_buf, 6);
+            bind_buf(enc, sc.commit_counts,      pc.dummy_buf, 7);
+            bind_buf(enc, sb.gdn_state,          pc.dummy_buf, 8);
+            bind_buf(enc, sb.gdn_conv,           pc.dummy_buf, 9);
+            [enc setBytes:&gp_cm length:sizeof(gp_cm) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(129, num_commit_seqs, kNumLinearAttnLayers)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             // 2. Layer-1 `sf_ple_commit` (updates 9-token dilated conv ring along accepted global rows)
             for (uint32_t idx = 0; idx < num_commit_seqs; ++idx) {
@@ -6195,14 +6240,39 @@ bool SfRuntime::commit_and_draft_batch(
                 }
             }
 
-            // B7 >= 7. Keep unperturbed logits for greedy CandidateSelector
-            // rows in mixed batches. Sampled rows read only greedy_out_ids.
-            encode_lm_head_impl(enc, pc, sc, sc.dflash_blk_norm, weights_.lm_head,
-                                B7, /*need_full_logits=*/!any_df_gumbel,
-                                /*need_top16=*/false, any_df_gumbel);
+            // Only the greedy drafter may skip head rows. Keep the full
+            // logits for all sampled/mixed batches and for the target.
+            static const bool full_head = std::getenv("SF_DFLASH_FULL_HEAD") != nullptr;
+            const bool compact = !full_head && !any_df_gumbel &&
+                std::all_of(dflash_draft_indices.begin(), dflash_draft_indices.end(), [&](size_t ci) {
+                    return spec::draft_head_covers_recent(commits[ci].slot->tokens);
+                });
+            const uint32_t scored = compact ? spec::kDraftHeadRows : uint32_t(kVocabSize);
+            if (compact) {
+                // The packed and row-major weights and corresponding scales
+                // can all be sliced at these 64-row boundaries without copies.
+                auto project_range = [&](uint32_t first, uint32_t rows, uint32_t col) {
+                    SfWeightTensor head = weights_.lm_head;
+                    head.shape[0] = rows;
+                    for (auto* slice : {&head.data, &head.sb, &head.swizzled}) {
+                        if (!slice->valid()) continue;
+                        const uint64_t stride = slice->nbytes / kVocabSize;
+                        *slice = slice->subslice(stride * first, stride * rows);
+                    }
+                    const uint64_t offset = uint64_t(col) * sizeof(float);
+                    const auto out = sc.logits_f32.subslice(offset, sc.logits_f32.nbytes - offset);
+                    encode_qmm_impl(enc, pc, sc.dflash_blk_norm, head, out, B7, kQmmFlagOutF32, 0, scored);
+                };
+                project_range(0, spec::kDraftCommonRows, 0);
+                project_range(spec::kDraftTailStart, kVocabSize - spec::kDraftTailStart, spec::kDraftCommonRows);
+            } else {
+                encode_lm_head_impl(enc, pc, sc, sc.dflash_blk_norm, weights_.lm_head,
+                                    B7, /*need_full_logits=*/!any_df_gumbel,
+                                    /*need_top16=*/false, any_df_gumbel);
+            }
             if (any_selector) {
                 encode_qmm_impl(enc, pc, sc.dflash_blk_norm, weights_.dflash.cand_hproj, sc.dflash_cand_hproj, B7);
-                uint32_t topk_cfg[2] = {B7, static_cast<uint32_t>(kVocabSize)};
+                uint32_t topk_cfg[4] = {B7, scored, compact ? spec::kDraftCommonRows : scored, kVocabSize};
                 [enc setComputePipelineState:pc.dflash_extract_top16];
                 bind_buf(enc, sc.logits_f32,          pc.dummy_buf, 0);
                 bind_buf(enc, sc.dflash_top16_ids,    pc.dummy_buf, 1);
@@ -6269,7 +6339,8 @@ bool SfRuntime::commit_and_draft_batch(
                 }
                 prop.primary_chain.assign(prim_ptr + b * 7u, prim_ptr + b * 7u + 7u);
 
-                // Compute calibrated unary top-1 probabilities & cumulative survival probabilities
+                // Match the confidence to the token actually proposed by
+                // the selector, including its predecessor-dependent bias.
                 float cum = 1.0f;
                 float sum_p = 0.0f;
                 for (uint32_t p = 0; p < 7u; ++p) {
@@ -6298,7 +6369,7 @@ bool SfRuntime::commit_and_draft_batch(
                         if (row_i[k] == prop.primary_chain[p]) ewin = e;
                     }
                     const float wp = (esum > 0.0f) ? (ewin / esum) : u_prob;
-                    cum *= u_prob;
+                    cum *= wp;
                     prop.survival_probs[p] = cum;
                     sum_p += wp;
                 }

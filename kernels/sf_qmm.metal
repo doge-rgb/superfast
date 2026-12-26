@@ -36,7 +36,8 @@
 //    - `[[buffer(3)]]` `device uchar*         y_raw`  `bfloat [M, ld_y]` (or `float [M, ld_y]` if `flags & 0x4`)
 //    - `[[buffer(4)]]` `constant SfQmmParams& p`
 //
-// 3) `sf_qmm_tiled_prefill` (Optimal for `M > 256`; `BM=64, BN=64, BK=32` @ 22.5 TFLOPS!)
+// 3) `sf_qmm_tiled_prefill` (BM=64, BN=64, BK=32). The _q4 and _bf16
+//    variants require K divisible by 32. The Q4 path uses groups of 64.
 //    - Grid: `( (N + 63) / 64, (M + 63) / 64, 1 )`, Threads/TG: `(128, 1, 1)` (4 SGs)
 //    - `[[buffer(0)]]` `device const bfloat*  x`      `[M, ld_x]`
 //    - `[[buffer(1)]]` `device const uchar*   w_rm`   Row-Major `data_offset`
@@ -498,6 +499,259 @@ kernel void sf_qmm_rowmajor_gemv(
     }
 }
 
+// Dense decode (M = 1..4). One output column per SIMD group doubles
+// parallelism on the smaller projections. The host passes N % 4 == 0,
+// K % 512 == 0 and ld_x % 8 == 0. Each uint4 holds eight BF16 elements.
+SF_INLINE float sf_qmm_dot4(float4 a, float4 b) {
+    return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w)));
+}
+
+template <uint Rows>
+SF_INLINE void sf_qmm_decode_rows(
+    device const uint4* x, device const uint* w, device const bfloat2* sb,
+    device uchar* y, constant SfQmmParams& p, uint n, uint lane
+) {
+    float acc[Rows] = {};
+    const uint width = p.K >> 3;
+    const uint stride = p.ld_x >> 3;
+    if (p.quant_bits == 16u) {
+        device const uint4* row = reinterpret_cast<device const uint4*>(w) + n * width;
+        #pragma unroll 2
+        for (uint k = lane; k < width; k += 32u) {
+            const uint4 v = row[k];
+            const float4 lo = float4(as_type<bfloat4>(v.xy));
+            const float4 hi = float4(as_type<bfloat4>(v.zw));
+            #pragma unroll
+            for (uint r = 0; r < Rows; ++r) {
+                const uint4 u = x[r * stride + k];
+                acc[r] += sf_qmm_dot4(float4(as_type<bfloat4>(u.xy)), lo)
+                        + sf_qmm_dot4(float4(as_type<bfloat4>(u.zw)), hi);
+            }
+        }
+    } else {
+        // Q4_G64. Match the decode dot's 16 elements per lane for M=1,
+        // and the multi-row GEMV's eight for other row counts.
+        constexpr uint words = Rows == 1 ? 2 : 1;
+        for (uint k = lane * words; k < width; k += 32u * words) {
+            const uint index = n * width + k;
+            const float2 s = float2(sb[index >> 3]);
+            float qsum[Rows] = {}, xsum[Rows] = {};
+            #pragma unroll
+            for (uint i = 0; i < words; ++i) {
+                const uint q = w[index + i];
+                const uint4 shift = uint4(0, 4, 8, 12);
+                const float4 lo = float4((uint4(q) >> shift) & 15u);
+                const float4 hi = float4((uint4(q >> 16) >> shift) & 15u);
+                #pragma unroll
+                for (uint r = 0; r < Rows; ++r) {
+                    const uint4 u = x[r * stride + k + i];
+                    const float4 a = float4(as_type<bfloat4>(u.xy));
+                    const float4 b = float4(as_type<bfloat4>(u.zw));
+                    qsum[r] = (qsum[r] + sf_qmm_dot4(a, lo)) + sf_qmm_dot4(b, hi);
+                    if (Rows == 1) {
+                        xsum[r] += (a.x + a.y) + (a.z + a.w);
+                        xsum[r] += (b.x + b.y) + (b.z + b.w);
+                    } else {
+                        xsum[r] += dot(a + b, float4(1.0f));
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint r = 0; r < Rows; ++r)
+                acc[r] = fma(qsum[r], s.x, fma(xsum[r], s.y, acc[r]));
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+        const float sum = simd_sum(acc[r]);
+        if (lane == 0u) sf_qmm_write_elem(y, r * p.ld_y + n, sum, p.flags);
+    }
+}
+
+kernel void sf_qmm_decode_gemv(
+    device const uint4*   x  [[buffer(0)]],
+    device const uint*    w  [[buffer(1)]],
+    device const bfloat2* sb [[buffer(2)]],
+    device uchar*         y  [[buffer(3)]],
+    constant SfQmmParams& p  [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint n = tg * 4u + sg;
+    switch (p.M) {
+        case 1: sf_qmm_decode_rows<1>(x, w, sb, y, p, n, lane); break;
+        case 2: sf_qmm_decode_rows<2>(x, w, sb, y, p, n, lane); break;
+        case 3: sf_qmm_decode_rows<3>(x, w, sb, y, p, n, lane); break;
+        case 4: sf_qmm_decode_rows<4>(x, w, sb, y, p, n, lane); break;
+    }
+}
+
+// Narrow Q8 and BF16 projections, notably the 256-expert router. Instead
+// of 32 threadgroups for a whole batch, split each 2048-element dot over
+// four SIMD groups. The final group recombines the eight K slices in
+// GEMV order before simd_sum to preserve BF16 rounding at router ties.
+kernel void sf_qmm_router_2048(
+    device const uint4*   x  [[buffer(0)]],
+    device const uint2*   w  [[buffer(1)]],
+    device const bfloat2* sb [[buffer(2)]],
+    device uchar*         y  [[buffer(3)]],
+    constant SfQmmParams& p  [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float4 terms[256];
+    const uint n = tg.x, row = tg.y;
+    const bool bf16 = p.quant_bits == 16u;
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i) {
+        const uint k = tid + i * 128u;
+        const uint index = n * 256u + k;
+        const uint4 u = x[row * (p.ld_x >> 3) + k];
+        const float4 a = float4(as_type<bfloat4>(u.xy));
+        const float4 b = float4(as_type<bfloat4>(u.zw));
+        if (bf16) {
+            const uint4 v = reinterpret_cast<device const uint4*>(w)[index];
+            terms[k].x = sf_qmm_dot4(a, float4(as_type<bfloat4>(v.xy)))
+                       + sf_qmm_dot4(b, float4(as_type<bfloat4>(v.zw)));
+        } else {
+            const uint2 q = w[index];
+            const uint4 shift = uint4(0, 8, 16, 24);
+            const float4 lo = float4((uint4(q.x) >> shift) & 255u);
+            const float4 hi = float4((uint4(q.y) >> shift) & 255u);
+            const float qs = sf_qmm_dot4(a, lo) + sf_qmm_dot4(b, hi);
+            const float xs = ((a.x + a.y) + (a.z + a.w)) + ((b.x + b.y) + (b.z + b.w));
+            terms[k] = float4(qs, xs, float2(sb[index >> (p.group_size == 64u ? 3u : 4u)]));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint k = 0; k < 256u; k += 32u) {
+            if (bf16) {
+                acc += terms[lane + k].x;
+            } else {
+                const float4 t = terms[lane + k];
+                acc = fma(t.x, t.z, fma(t.y, t.w, acc));
+            }
+        }
+        const float total = simd_sum(acc);
+        if (lane == 0u) sf_qmm_write_elem(y, row * p.ld_y + n, total, p.flags);
+    }
+}
+
+// Verify (M = 5..16). Four SIMD groups split the K reduction within
+// one 8-column tile. Each weight is loaded once for all active rows.
+// Only the partial sums cross SIMD groups, through one barrier.
+template <uint Tiles>
+SF_INLINE void sf_qmm_verify_tiles(
+    device const bfloat* x, device const uint* w, device const bfloat2* sb,
+    device uchar* y, constant SfQmmParams& p, threadgroup float2* partial,
+    uint strip, uint sg, uint lane
+) {
+    const uint n = strip * 8u + sf_g15d_col0(lane);
+    const uint m = sf_g15d_row(lane);
+    uint xi[Tiles];
+    float2 sum[Tiles] = {};
+    #pragma unroll
+    for (uint r = 0; r < Tiles; ++r) {
+        // Padded rows reuse a valid row for uniform SIMD participation.
+        xi[r] = min(m + 8u * r, p.M - 1u) * p.ld_x + sf_g15d_col0(lane);
+    }
+    if (p.quant_bits == 16u) {
+        device const bfloat* wt = reinterpret_cast<device const bfloat*>(w) + strip * 8u * p.K;
+        simdgroup_matrix<float, 8, 8> acc[Tiles];
+        #pragma unroll
+        for (uint r = 0; r < Tiles; ++r)
+            acc[r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint k = sg * 32u; k < p.K; k += 128u) {
+            #pragma unroll
+            for (uint t = 0; t < 32u; t += 8u) {
+                simdgroup_matrix<bfloat, 8, 8> b;
+                simdgroup_load(b, wt + k + t, p.K, ulong2(0), true);
+                #pragma unroll
+                for (uint r = 0; r < Tiles; ++r) {
+                    simdgroup_matrix<bfloat, 8, 8> a;
+                    const bfloat2 u = *reinterpret_cast<device const bfloat2*>(x + xi[r] + k + t);
+                    a.thread_elements()[0] = u.x;
+                    a.thread_elements()[1] = u.y;
+                    simdgroup_multiply_accumulate(acc[r], a, b, acc[r]);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < Tiles; ++r)
+            sum[r] = float2(acc[r].thread_elements()[0], acc[r].thread_elements()[1]);
+    } else {
+        // Swizzled Q4_G64. Multiply the exact integer nibbles, then
+        // apply the full affine transform in FP32 once per 64 K entries.
+        // This avoids an extra BF16 round of each dequantized weight.
+        const uint groups = p.K >> 6;
+        for (uint g = sg; g < groups; g += 4u) {
+            device const uint* packed = w + (strip * groups + g) * 64u + lane;
+            const float2 s0 = float2(sb[n * groups + g]);
+            const float2 s1 = float2(sb[(n + 1u) * groups + g]);
+            simdgroup_matrix<float, 8, 8> qsum[Tiles];
+            float xsum[Tiles] = {};
+            #pragma unroll
+            for (uint r = 0; r < Tiles; ++r)
+                qsum[r] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma unroll
+            for (uint t = 0; t < 8u; ++t) {
+                const uint q = packed[(t >> 2) * 32u] >> ((t & 3u) * 8u);
+                simdgroup_matrix<bfloat, 8, 8> b;
+                b.thread_elements()[0] = bfloat(q & 15u);
+                b.thread_elements()[1] = bfloat((q >> 4) & 15u);
+                #pragma unroll
+                for (uint r = 0; r < Tiles; ++r) {
+                    simdgroup_matrix<bfloat, 8, 8> a;
+                    const bfloat2 u = *reinterpret_cast<device const bfloat2*>(x + xi[r] + g * 64u + t * 8u);
+                    a.thread_elements()[0] = u.x;
+                    a.thread_elements()[1] = u.y;
+                    xsum[r] += float(u.x) + float(u.y);
+                    simdgroup_multiply_accumulate(qsum[r], a, b, qsum[r]);
+                }
+            }
+            #pragma unroll
+            for (uint r = 0; r < Tiles; ++r) {
+                const float sx = sf_g15d_reduce_cols(xsum[r]);
+                const float2 sq(qsum[r].thread_elements()[0], qsum[r].thread_elements()[1]);
+                sum[r] = fma(sq, float2(s0.x, s1.x), fma(float2(sx), float2(s0.y, s1.y), sum[r]));
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < Tiles; ++r)
+        partial[r * 128u + sg * 32u + lane] = sum[r];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < Tiles && m + sg * 8u < p.M) {
+        threadgroup float2* base = partial + sg * 128u + lane;
+        const float2 total = (base[0] + base[32]) + (base[64] + base[96]);
+        const uint i = (m + sg * 8u) * p.ld_y + n;
+        sf_qmm_write_elem(y, i, total.x, p.flags);
+        sf_qmm_write_elem(y, i + 1u, total.y, p.flags);
+    }
+}
+
+kernel void sf_qmm_verify_splitk(
+    device const bfloat*  x  [[buffer(0)]],
+    device const uint*    w  [[buffer(1)]],
+    device const bfloat2* sb [[buffer(2)]],
+    device uchar*         y  [[buffer(3)]],
+    constant SfQmmParams& p  [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float2 partial[256];
+    if (p.M <= 8u)
+        sf_qmm_verify_tiles<1>(x, w, sb, y, p, partial, tg, sg, lane);
+    else
+        sf_qmm_verify_tiles<2>(x, w, sb, y, p, partial, tg, sg, lane);
+}
+
 // Four rows per SIMD group, one output column. The static block size avoids
 // the register pressure of keeping two columns x eight rows live. Q4_G64,
 // N divisible by 4, K divisible by 64, contiguous 4-element activation loads.
@@ -834,7 +1088,8 @@ kernel void sf_qmm_g15d_regdirect(
 // 3. Regime C (`M > 256` Long-Context Prefill):
 //    Row-Major `BM=64, BN=64, BK=32` Tiled `simdgroup_matrix` (`9 KiB` smem -> 22.55 TFLOPS!)
 // ============================================================================
-kernel void sf_qmm_tiled_prefill(
+template <uint Bits>
+kernel void sf_qmm_prefill_impl(
     device const bfloat*  x      [[buffer(0)]],
     device const uchar*   w_rm   [[buffer(1)]],
     device const bfloat2* sb     [[buffer(2)]],
@@ -868,7 +1123,7 @@ kernel void sf_qmm_tiled_prefill(
     const uint r_base = tid >> 2;        // 0..31
     const uint c_off  = (tid & 3u) * 8u; // 0, 8, 16, 24
 
-    const uint group_size = max(1u, p.group_size); // BF16 has no groups.
+    const uint group_size = Bits == 4 ? 64u : max(1u, p.group_size); // BF16 has no groups.
     const uint group_shift = 31u - clz(group_size);
     const ulong grp_per_row = sf_qmm_group_index(p.K, group_size, group_shift);
 
@@ -892,11 +1147,11 @@ kernel void sf_qmm_tiled_prefill(
             const ulong gn = (half_r == 0u) ? n0 : n1;
             threadgroup bfloat4* dst_x = reinterpret_cast<threadgroup bfloat4*>(sm_x + rl * 36u + c_off);
             threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(sm_w + rl * 36u + c_off);
-            if (gk + 8u <= p.K) {
+            if (Bits != 0 || gk + 8u <= p.K) {
                 device const bfloat4* src_x = reinterpret_cast<device const bfloat4*>(x + offset + gk);
                 dst_x[0] = src_x[0];
                 dst_x[1] = src_x[1];
-                if (p.quant_bits == 4u) {
+                if ((Bits == 0 ? p.quant_bits : Bits) == 4u) {
                     const ulong u32_per_row = ulong(p.K >> 3);
                     const uint pk = reinterpret_cast<device const uint*>(w_rm)[gn * u32_per_row + (gk >> 3)];
                     const bfloat2 sbv = sb[gn * grp_per_row + group];
@@ -909,7 +1164,7 @@ kernel void sf_qmm_tiled_prefill(
                                      bfloat(fma(float((pk >> 20) & 0xFu), sc, bi)),
                                      bfloat(fma(float((pk >> 24) & 0xFu), sc, bi)),
                                      bfloat(fma(float((pk >> 28) & 0xFu), sc, bi)));
-                } else if (p.quant_bits == 8u) {
+                } else if ((Bits == 0 ? p.quant_bits : Bits) == 8u) {
                     const ulong u32_per_row = ulong(p.K >> 2);
                     const uint2 pk = *reinterpret_cast<device const uint2*>(
                         reinterpret_cast<device const uint*>(w_rm) + gn * u32_per_row + (gk >> 2));
@@ -973,6 +1228,18 @@ kernel void sf_qmm_tiled_prefill(
         }
     }
 }
+
+template [[host_name("sf_qmm_tiled_prefill")]]
+kernel void sf_qmm_prefill_impl<0>(device const bfloat*, device const uchar*,
+    device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint, uint);
+
+template [[host_name("sf_qmm_tiled_prefill_q4")]]
+kernel void sf_qmm_prefill_impl<4>(device const bfloat*, device const uchar*,
+    device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint, uint);
+
+template [[host_name("sf_qmm_tiled_prefill_bf16")]]
+kernel void sf_qmm_prefill_impl<16>(device const bfloat*, device const uchar*,
+    device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint, uint);
 
 // ============================================================================
 // 4. Token Embedding Lookup & 4-Stream / 1-Stream Tiler (`sf_embed_lookup_4stream`)

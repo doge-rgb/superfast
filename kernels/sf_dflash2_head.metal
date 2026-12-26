@@ -136,7 +136,7 @@
 //      [[buffer(0)]]  const device float*   logits_in      [N_rows, vocab_size]
 //      [[buffer(1)]]  device int32_t*       top16_ids_out  [N_rows, 16]
 //      [[buffer(2)]]  device float*         top16_vals_out [N_rows, 16]
-//      [[buffer(3)]]  constant uint2&       topk_cfg       ({N_rows, vocab_size})
+//      [[buffer(3)]]  constant uint4&       topk_cfg       ({N_rows, scored_rows, prefix_rows, vocab_size})
 //
 //    `sf_dflash_candidate_select`: Traces BOTH the primary 7-token Markov path AND top-8
 //    topological secondary branching tree nodes (`SpecTreePlan`-ready!) using:
@@ -581,7 +581,8 @@ kernel void sf_dflash_attn_block8(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 3) Parallel 4-SIMD-group online softmax over newest `min(p_blk, 2047)` context keys + `0..t` block keys
+    // 3) Sliding attention ends at this query's position, p_blk + t.
+    // Its t+1 causal block keys count toward the 2048-key window.
     const uint d0 = simd_lid * 4u; // 4 contiguous dims per lane (32 * 4 = 128)
     const float4 q_vec = float4(tg_q_full[d0], tg_q_full[d0 + 1u], tg_q_full[d0 + 2u], tg_q_full[d0 + 3u]);
 
@@ -589,7 +590,7 @@ kernel void sf_dflash_attn_block8(
     float  m_max = -INFINITY;
     float  l_sum = 0.0f;
 
-    const uint keep_ctx  = uint(min(p_blk, 2047)); // sliding_window - 1 = 2047
+    const uint keep_ctx  = min(uint(p_blk), 2047u - t);
     const uint ctx_start = uint(p_blk) - keep_ctx;
     const ulong ctx_layer_base = (ulong(slot_id) * 5ul + ulong(params.layer_idx)) * (2048ul * 2ul * 128ul)
                                + ulong(kvh) * 128ul + ulong(d0);
@@ -684,7 +685,7 @@ kernel void sf_dflash_extract_top16(
     const device float* logits_in      [[buffer(0)]],
     device int32_t*     top16_ids_out  [[buffer(1)]],
     device float*       top16_vals_out [[buffer(2)]],
-    constant uint2&     topk_cfg       [[buffer(3)]],
+    constant uint4&     topk_cfg       [[buffer(3)]],
     uint3               tg_pos         [[threadgroup_position_in_grid]],
     uint                tid            [[thread_index_in_threadgroup]],
     uint                simd_gid       [[simdgroup_index_in_threadgroup]],
@@ -784,7 +785,11 @@ kernel void sf_dflash_extract_top16(
     }
 
     if (tid < 16u) {
-        top16_ids_out[ulong(row) * 16ul + ulong(tid)]  = tg_i[tid];
+        // The compact projection concatenates two ascending ID ranges.
+        // Restore the original IDs before reading the selector codebooks.
+        const uint idx = uint(tg_i[tid]);
+        const uint id = idx < topk_cfg.z ? idx : idx + (topk_cfg.w - vocab);
+        top16_ids_out[ulong(row) * 16ul + ulong(tid)]  = int32_t(id);
         top16_vals_out[ulong(row) * 16ul + ulong(tid)] = tg_v[tid];
     }
 }

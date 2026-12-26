@@ -754,18 +754,24 @@ void run_gdn_tests(KernelPipelines& kp) {
         [enc setBytes:&pp          length:sizeof(pp) atIndex:13];
         [enc dispatchThreadgroups:MTLSizeMake(64, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+        id<MTLBuffer> b_gdn_tmp = kp.alloc_buf(size_t(L) * 4096 * sizeof(float));
         [enc setComputePipelineState:kp.pso["sf_gdn_prefill_chunk"]];
         [enc setBuffer:b_qn         offset:0          atIndex:0];
         [enc setBuffer:b_kn         offset:0          atIndex:1];
         [enc setBuffer:b_vp         offset:0          atIndex:2];
         [enc setBuffer:b_g          offset:0          atIndex:3];
         [enc setBuffer:b_beta       offset:0          atIndex:4];
+        [enc setBuffer:b_state_pool offset:0          atIndex:7];
+        [enc setBuffer:b_gdn_tmp    offset:0          atIndex:8];
+        [enc setBytes:&pp           length:sizeof(pp) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:kp.pso["sf_gdn_prefill_norm"]];
+        [enc setBuffer:b_gdn_tmp    offset:0          atIndex:0];
         [enc setBuffer:b_z          offset:0          atIndex:5];
         [enc setBuffer:b_norm_w     offset:0          atIndex:6];
-        [enc setBuffer:b_state_pool offset:0          atIndex:7];
         [enc setBuffer:b_out        offset:0          atIndex:8];
         [enc setBytes:&pp           length:sizeof(pp) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(4, L, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         [enc endEncoding];
         [cb commit];
@@ -803,6 +809,7 @@ void run_gdn_tests(KernelPipelines& kp) {
         id<MTLBuffer> bb_beta = kp.alloc_buf(size_t(L_bench) * 32 * 4);
         id<MTLBuffer> bb_out  = kp.alloc_buf(size_t(L_bench) * 4096 * 2);
 
+        id<MTLBuffer> bb_gdn_tmp = kp.alloc_buf(size_t(L_bench) * 4096 * sizeof(float));
         SfGdnParams bp = pp;
         bp.M = L_bench;
 
@@ -833,12 +840,17 @@ void run_gdn_tests(KernelPipelines& kp) {
             [benc setBuffer:bb_vp       offset:0          atIndex:2];
             [benc setBuffer:bb_g        offset:0          atIndex:3];
             [benc setBuffer:bb_beta     offset:0          atIndex:4];
+            [benc setBuffer:b_state_pool offset:0         atIndex:7];
+            [benc setBuffer:bb_gdn_tmp  offset:0          atIndex:8];
+            [benc setBytes:&bp          length:sizeof(bp) atIndex:9];
+            [benc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [benc setComputePipelineState:kp.pso["sf_gdn_prefill_norm"]];
+            [benc setBuffer:bb_gdn_tmp  offset:0          atIndex:0];
             [benc setBuffer:bb_z        offset:0          atIndex:5];
             [benc setBuffer:b_norm_w    offset:0          atIndex:6];
-            [benc setBuffer:b_state_pool offset:0         atIndex:7];
             [benc setBuffer:bb_out      offset:0          atIndex:8];
             [benc setBytes:&bp          length:sizeof(bp) atIndex:9];
-            [benc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            [benc dispatchThreadgroups:MTLSizeMake(4, L_bench, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
         [benc endEncoding];
         [bcb commit];
@@ -1082,7 +1094,7 @@ void run_qsa_tests(KernelPipelines& kp) {
         [enc setBuffer:b_out     offset:0             atIndex:7];
         [enc setBytes:&qp        length:sizeof(qp)    atIndex:8];
         [enc setBytes:pcfg       length:sizeof(pcfg)  atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(2, L_short, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(2, (L_short + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [enc endEncoding];
         [cb commit];
@@ -1215,7 +1227,7 @@ void run_qsa_tests(KernelPipelines& kp) {
             [enc setBuffer:b_out_pref  offset:0                             atIndex:7];
             [enc setBytes:&qp          length:sizeof(qp)                    atIndex:8];
             [enc setBytes:pcfg_sparse1 length:sizeof(pcfg_sparse1)          atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake(2, M_tail, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(2, (M_tail + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             // Sparse Decode/Tree (1-split)
             [enc setComputePipelineState:kp.pso["sf_qsa_attn_decode_tree"]];
@@ -1294,6 +1306,60 @@ void run_qsa_tests(KernelPipelines& kp) {
         SF_CHECK(exact_blk_matches == int(M_tail * 512), "QSA Top-512 block mismatch (%d != %u)", exact_blk_matches, M_tail * 512);
         SF_CHECK(d_pref.ok(1e-3f, 2u) && d_dec1.ok() && d_dec8.ok(),
                  "QSA sparse attn error out of tolerance");
+    }
+
+    // Tied scores span three full 512-block chunks and one partial chunk.
+    // The lowest logical block ID must win each tie, including at the cut.
+    {
+        constexpr uint32_t blocks = 1541u;
+        constexpr uint32_t pages = (blocks + 15u) / 16u;
+        std::vector<int32_t> map(pages);
+        for (uint32_t i = 0; i < pages; ++i) map[i] = int32_t(pages - i - 1u);
+        std::vector<uint16_t> query(512), index(pages * 16u * 128u);
+        query[0] = f32_to_bf16(1.0f);
+        std::vector<int32_t> expected(blocks);
+        for (uint32_t i = 0; i < blocks; ++i) {
+            const uint32_t physical = uint32_t(map[i / 16u]) * 16u + i % 16u;
+            index[physical * 128u] = f32_to_bf16(float(i % 13u));
+            expected[i] = int32_t(i);
+        }
+        std::stable_sort(expected.begin(), expected.end(),
+                         [](int32_t a, int32_t b) { return a % 13 > b % 13; });
+        SfTokenRowMeta meta{};
+        meta.seq_pos = int32_t(blocks * 4u);
+        meta.parent_row = -1;
+        SfQsaParams select = qp;
+        select.M = 1u;
+        select.layer_ord = 0u;
+        const uint32_t cfg[4] = {1u, pages, 0u, 0u};
+        id<MTLBuffer> q = kp.alloc_buf(query.size() * 2u, query.data());
+        id<MTLBuffer> k = kp.alloc_buf(index.size() * 2u, index.data());
+        id<MTLBuffer> rows = kp.alloc_buf(sizeof(meta), &meta);
+        id<MTLBuffer> table = kp.alloc_buf(map.size() * sizeof(int32_t), map.data());
+        for (uint32_t budget : {512u, 64u}) {
+            select.topk_blocks = budget;
+            id<MTLBuffer> ids = kp.alloc_buf(budget * sizeof(int32_t));
+            id<MTLCommandBuffer> cb = [kp.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:kp.pso["sf_qsa_select_blocks"]];
+            [enc setBuffer:q offset:0 atIndex:0];
+            [enc setBuffer:k offset:0 atIndex:1];
+            [enc setBuffer:rows offset:0 atIndex:2];
+            [enc setBuffer:table offset:0 atIndex:3];
+            [enc setBuffer:ids offset:0 atIndex:4];
+            [enc setBytes:&select length:sizeof(select) atIndex:5];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            std::vector<int32_t> chosen(expected.begin(), expected.begin() + budget);
+            std::sort(chosen.begin(), chosen.end());
+            const auto* actual = static_cast<const int32_t*>([ids contents]);
+            SF_CHECK(std::equal(chosen.begin(), chosen.end(), actual),
+                     "QSA multi-chunk tie ordering mismatch at budget=%u", budget);
+        }
+        std::printf("  [PASS] QSA multi-chunk selection (1541 blocks, ties at K=512 and K=64)\n");
     }
 
     // --- 2C: Multi-Branch 64-Bit `tree_mask_lo/hi` Speculative Tree Verify + `sf_qsa_commit_tree` ---
@@ -1711,7 +1777,7 @@ void run_dflash2_tests(KernelPipelines& kp) {
         id<MTLBuffer> b_swig    = kp.alloc_buf(8 * 6144 * 2);
 
         const int32_t act_slot = 0;
-        const int32_t ctx_len  = int32_t(N_ctx); // 2100 -> attends newest 2047 tokens [53..2099]!
+        const int32_t ctx_len  = int32_t(N_ctx); // Query t attends [53+t .. 2100+t].
         id<MTLBuffer> b_aslot  = kp.alloc_buf(4, &act_slot);
         id<MTLBuffer> b_clen   = kp.alloc_buf(4, &ctx_len);
 
@@ -1840,9 +1906,12 @@ void run_dflash2_tests(KernelPipelines& kp) {
                 const int kvh = qh / 8;
                 const float* qv = &ref_bq[(t * 16 + qh) * 128];
                 const size_t n_keys = keep_c + size_t(t + 1);
-                std::vector<float> sc(n_keys);
+                // Reference mask on absolute positions. Each new causal
+                // block key displaces one of the oldest context keys.
+                std::vector<float> sc(n_keys, -INFINITY);
                 float mx = -INFINITY;
                 for (uint32_t c = 0; c < keep_c; ++c) {
+                    if (c_start + c + 2048u <= N_ctx + uint32_t(t)) continue;
                     const float* kv = &ref_ck[(c * 2 + kvh) * 128];
                     float dot = 0.0f;
                     for (int d = 0; d < 128; ++d) dot += qv[d] * kv[d];
@@ -1931,8 +2000,8 @@ void run_dflash2_tests(KernelPipelines& kp) {
         uint16_t* pcb_ptr = static_cast<uint16_t*>([b_pred_cb contents]);
         uint16_t* scb_ptr = static_cast<uint16_t*>([b_succ_cb contents]);
 
-        const uint32_t topk_cfg[2] = {N_r, vocab};
-        {
+        auto extract = [&](uint32_t rows, uint32_t width, uint32_t prefix) {
+            const uint32_t topk_cfg[4] = {rows, width, prefix, vocab};
             id<MTLCommandBuffer> cb = [kp.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:kp.pso["sf_dflash_extract_top16"]];
@@ -1940,14 +2009,34 @@ void run_dflash2_tests(KernelPipelines& kp) {
             [enc setBuffer:b_t16_i  offset:0                atIndex:1];
             [enc setBuffer:b_t16_v  offset:0                atIndex:2];
             [enc setBytes:topk_cfg  length:sizeof(topk_cfg) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(N_r, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-        }
+        };
 
         const int32_t* got_ids  = static_cast<const int32_t*>([b_t16_i contents]);
         const float*   got_vals = static_cast<const float*>([b_t16_v contents]);
+
+        // Compact projection has a shorter stride. Tied winners span
+        // the BPE prefix, the chat marker tail and the last vocabulary ID.
+        constexpr uint32_t prefix = sf::spec::kDraftCommonRows;
+        constexpr uint32_t width = sf::spec::kDraftHeadRows;
+        auto* compact = static_cast<float*>([b_logits contents]);
+        for (uint32_t row = 0; row < 2; ++row) {
+            float* out = compact + row * width;
+            out[prefix - 1] = out[prefix] = out[width - 1] = 100.0f;
+            out[prefix + sf::kTokImEnd - sf::spec::kDraftTailStart] = 110.0f + row;
+        }
+        extract(2, width, prefix);
+        for (uint32_t row = 0; row < 2; ++row) {
+            const auto* ids = got_ids + row * 16;
+            SF_CHECK(got_vals[row * 16] == 110.0f + row && ids[0] == sf::kTokImEnd &&
+                     ids[1] == int32_t(prefix - 1) && ids[2] == int32_t(sf::spec::kDraftTailStart) &&
+                     ids[3] == sf::kVocabSize - 1, "Compact draft vocabulary remap failed on row %u", row);
+        }
+        std::memcpy(compact, logits.data(), 2 * width * sizeof(float));
+        extract(N_r, vocab, vocab);
 
         for (uint32_t r = 0; r < N_r; ++r) {
             std::vector<int32_t> ord(vocab);
@@ -2382,18 +2471,24 @@ void run_golden_trace_checks(KernelPipelines& kp) {
             [enc setBytes:&gp      length:sizeof(gp)          atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake(64, 38, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+            id<MTLBuffer> bg_gdn_tmp = kp.alloc_buf(size_t(38) * 4096 * sizeof(float));
             [enc setComputePipelineState:kp.pso["sf_gdn_prefill_chunk"]];
             [enc setBuffer:bg_qn    offset:0                   atIndex:0];
             [enc setBuffer:bg_kn    offset:0                   atIndex:1];
             [enc setBuffer:bg_vp    offset:0                   atIndex:2];
             [enc setBuffer:bg_g     offset:0                   atIndex:3];
             [enc setBuffer:bg_beta  offset:0                   atIndex:4];
+            [enc setBuffer:bg_state offset:0                   atIndex:7];
+            [enc setBuffer:bg_gdn_tmp offset:0                 atIndex:8];
+            [enc setBytes:&gp       length:sizeof(gp)          atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:kp.pso["sf_gdn_prefill_norm"]];
+            [enc setBuffer:bg_gdn_tmp offset:0                 atIndex:0];
             [enc setBuffer:bg_z     offset:0                   atIndex:5];
             [enc setBuffer:b_pack   offset:d_norm->data_offset atIndex:6];
-            [enc setBuffer:bg_state offset:0                   atIndex:7];
             [enc setBuffer:bg_out   offset:0                   atIndex:8];
             [enc setBytes:&gp       length:sizeof(gp)          atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(4, 38, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -2556,7 +2651,8 @@ int main() {
             "sf_gdn_prep",
             "sf_gdn_verify_step",
             "sf_gdn_commit",
-            "sf_gdn_prefill_chunk"
+            "sf_gdn_prefill_chunk",
+            "sf_gdn_prefill_norm"
         }, /*fast_math=*/true);
 
         kp.compile_file("kernels/sf_qsa_attn.metal", common_src, {
@@ -2584,8 +2680,8 @@ int main() {
 
         const double compile_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t0).count();
-        std::printf("[OK] Compiled all 21 MSL 4.1 [[kernel]] pipelines (MTLLanguageVersion4_1 + MTLMathModeFast) in %.1f ms\n",
-                    compile_ms);
+        std::printf("[OK] Compiled all %zu MSL 4.1 [[kernel]] pipelines (MTLLanguageVersion4_1 + MTLMathModeFast) in %.1f ms\n",
+                    kp.pso.size(), compile_ms);
 
         run_gdn_tests(kp);
         run_qsa_tests(kp);

@@ -991,7 +991,7 @@ int main(int argc, char** argv) {
         cfg.max_radix_checkpoints = 128;
         cfg.spec_mode = spec_mode;
         cfg.max_verify_rows_c1 = max_verify_rows;
-        cfg.prefill_chunk_size = 4096;
+        cfg.prefill_chunk_size = 0;  // Use the same device default as the HTTP server.
         cfg.model_path = model_path.c_str();
         cfg.draft_model_path = draft_path.empty() ? nullptr : draft_path.c_str();
         cfg.tokenizer_path = nullptr;
@@ -1132,9 +1132,8 @@ int main(int argc, char** argv) {
             double story_tok_per_step = last_story.steps ? (double(last_story.emitted_tokens) / last_story.steps) : 0.0;
             std::cout << "  C1 Prose (Mars 256 tok)       : median " << std::setw(7) << story_med
                       << " tok/s | TTFT " << std::setw(6) << story_ttft_med << " ms | "
-                      << story_tok_per_step << " tok/step ("
-                      << (story_med / 143.5) << "x vs oMLX-4b-df2, "
-                      << (story_med / 71.3) << "x vs oMLX-bf16-df2)\n";
+                      << story_tok_per_step << " tok/step [dflash=" << last_story.dflash_accepted
+                      << ", sam=" << last_story.sam_accepted << ", copy=" << last_story.copy_accepted << "]\n";
 
             auto code_toks = encode_user_prompt(api, engine, kCodeRenamePrompt, 0);
             std::vector<double> code_tps, code_ttft;
@@ -1151,9 +1150,7 @@ int main(int argc, char** argv) {
             std::cout << "  C1 Code Rename (parse_record) : median " << std::setw(7) << code_med
                       << " tok/s | TTFT " << std::setw(6) << code_ttft_med << " ms | "
                       << code_tok_per_step << " tok/step [dflash=" << last_code.dflash_accepted
-                      << ", sam=" << last_code.sam_accepted << ", copy=" << last_code.copy_accepted << "] ("
-                      << (code_med / 394.0) << "x vs oMLX-4b-df2, "
-                      << (code_med / 150.7) << "x vs oMLX-bf16-df2)\n";
+                      << ", sam=" << last_code.sam_accepted << ", copy=" << last_code.copy_accepted << "]\n";
 
             std::string refactor_prompt =
                 std::string("Rename `max_active_slots` to `max_concurrent_slots` and `kv_pool_capacity` to "
@@ -1173,9 +1170,15 @@ int main(int argc, char** argv) {
                         << "    \"prose_median_tps\": " << story_med << ",\n"
                         << "    \"prose_ttft_ms\": " << story_ttft_med << ",\n"
                         << "    \"prose_tok_per_step\": " << story_tok_per_step << ",\n"
+                        << "    \"prose_last_dflash_accepted\": " << last_story.dflash_accepted << ",\n"
+                        << "    \"prose_last_sam_accepted\": " << last_story.sam_accepted << ",\n"
+                        << "    \"prose_last_copy_accepted\": " << last_story.copy_accepted << ",\n"
                         << "    \"code_median_tps\": " << code_med << ",\n"
                         << "    \"code_ttft_ms\": " << code_ttft_med << ",\n"
                         << "    \"code_tok_per_step\": " << code_tok_per_step << ",\n"
+                        << "    \"code_last_dflash_accepted\": " << last_code.dflash_accepted << ",\n"
+                        << "    \"code_last_sam_accepted\": " << last_code.sam_accepted << ",\n"
+                        << "    \"code_last_copy_accepted\": " << last_code.copy_accepted << ",\n"
                         << "    \"refactor_tps\": " << ref_no_hint.decode_tps << ",\n"
                         << "    \"refactor_predicted_output_tps\": " << ref_hint.decode_tps << "\n  }";
         }

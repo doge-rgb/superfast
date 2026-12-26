@@ -28,6 +28,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/sysctl.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -36,6 +37,17 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+// Larger prompt tiles amortize expert grouping and avoid partial tiles.
+// Keep the smaller scratch footprint unless the machine has the memory
+// capacity used for the large-chunk benchmarks.
+uint32_t default_prefill_chunk_size() {
+    uint64_t bytes = 0;
+    size_t size = sizeof(bytes);
+    const bool large = sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) == 0 &&
+                       bytes >= (512ULL << 30);
+    return large ? 16384u : 4096u;
+}
 
 // Classify fixed syntax/keyword literals across the 248,320 Qwen4 vocabulary once
 // at engine init (~1.5 ms) so `SkeletonSamIndex` maps user identifiers as variables
@@ -295,12 +307,9 @@ struct sf_engine_t {
         const int32_t tree_cap = std::min(max_nodes, 12);
         int32_t keep_dflash = static_cast<int32_t>(draft.primary_chain.size());
         if (draft.source == sf::spec::kDraftDFlash2) {
-            keep_dflash = std::min(keep_dflash, gate.depth);
-            if (sl.sample_params.temperature <= 0.0f && gate.verify_row_ms > 0.0) {
-                const auto rows = sf::spec::dinkelbach_select_c1_rows(
-                    draft.survival_probs.data(), keep_dflash, 1.0 / gate.single_ms, gate.verify_row_ms);
-                keep_dflash = std::min(keep_dflash, std::max(2, rows - 1));
-            }
+            keep_dflash = gate.select_depth(
+                sl.sample_params.temperature <= 0.0f ? draft.survival_probs.data() : nullptr,
+                std::min(keep_dflash, chain_cap - 1));
         }
         std::vector<int32_t> depth_to_node;
         depth_to_node.reserve(static_cast<size_t>(keep_dflash + 1));
@@ -319,7 +328,7 @@ struct sf_engine_t {
         // Attach top-confidence `CandidateSelector` forks (`M <= 12`, verified via 0-spill `sf_rt_gdn_verify_fast`!)
         // Sparse selection uses the linear history to rank completed blocks.
         // A fork can finish a different block, so use a chain across that boundary.
-        if (smode == SF_SPEC_DFLASH2_TREE && is_sole_active_stream && gate.depth >= 5 &&
+        if (smode == SF_SPEC_DFLASH2_TREE && is_sole_active_stream && keep_dflash >= 5 &&
             out_plan.base_pos + tree_cap <= sf::kQsaDenseBypassMaxTokens) {
             for (const auto& br : ext.cached_draft.alt_branches) {
                 if (static_cast<int32_t>(out_plan.nodes.size()) >= tree_cap) break;
@@ -334,7 +343,7 @@ struct sf_engine_t {
             }
         }
         // Append non-branching tail extension from Recycler at the primary leaf if budget remains!
-        if (allow_sam_copy && gate.depth >= 5 && cur > 0 && static_cast<int32_t>(out_plan.nodes.size()) < chain_cap) {
+        if (allow_sam_copy && keep_dflash >= 5 && cur > 0 && static_cast<int32_t>(out_plan.nodes.size()) < chain_cap) {
             const int32_t leaf_tok  = out_plan.nodes[static_cast<size_t>(cur)].token_id;
             const int32_t prev_tok  = (out_plan.nodes[static_cast<size_t>(cur)].parent >= 0)
                                           ? out_plan.nodes[static_cast<size_t>(out_plan.nodes[static_cast<size_t>(cur)].parent)].token_id
@@ -376,8 +385,8 @@ sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine)
                                       ? std::clamp<uint32_t>(cfg->max_verify_rows_c1, 1u, sf::kMaxTreeVerifyRows)
                                       : 32u;
     eng->cfg.prefill_chunk_size = cfg->prefill_chunk_size
-                                      ? std::clamp<uint32_t>(cfg->prefill_chunk_size, 64u, 8192u)
-                                      : 4096u;
+                                      ? std::clamp<uint32_t>(cfg->prefill_chunk_size, 64u, 16384u)
+                                      : default_prefill_chunk_size();
 
     eng->model_path_str = cfg->model_path;
     eng->draft_path_str = (cfg->draft_model_path && cfg->draft_model_path[0] != '\0')
@@ -1297,6 +1306,22 @@ sf_status_t sf_engine_step(
 
     // 2e. Commit only speculative batches, optionally preparing the next draft.
     if (!commits.empty()) {
+        // All streams pay for the second dispatch. If one stream has backed
+        // off, don't let another keep adding verification rows while that
+        // stream can only make one token of progress. CPU chains and MTP
+        // retain their own scheduling and all accepted rows still commit.
+        if (!is_c1 && use_gpu_drafter) {
+            const auto drafting_df = [](const sf::SfSlotCommitTask& ct) {
+                return ct.run_drafter && (ct.draft_mode == SF_SPEC_DFLASH2 ||
+                                         ct.draft_mode == SF_SPEC_DFLASH2_TREE);
+            };
+            if (commits.size() != decode_slots.size() ||
+                !std::all_of(commits.begin(), commits.end(), drafting_df)) {
+                for (auto& ct : commits) {
+                    if (drafting_df(ct)) ct.run_drafter = false;
+                }
+            }
+        }
         const auto draft_start = StepClock::now();
         std::vector<sf::SfSlotDraftProposal> drafts;
         double draft_ms = 0.0;

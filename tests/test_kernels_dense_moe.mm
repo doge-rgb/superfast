@@ -229,6 +229,8 @@ int main() {
             id<MTLComputePipelineState> psoQ4G64 = getPSO(libQmm, "sf_qmm_rowmajor_gemv_q4_g64");
             id<MTLComputePipelineState> psoReg   = getPSO(libQmm, "sf_qmm_g15d_regdirect");
             id<MTLComputePipelineState> psoTile  = getPSO(libQmm, "sf_qmm_tiled_prefill");
+            auto psoTileQ4 = getPSO(libQmm, "sf_qmm_tiled_prefill_q4");
+            auto psoTileBF16 = getPSO(libQmm, "sf_qmm_tiled_prefill_bf16");
             id<MTLComputePipelineState> psoEmb   = getPSO(libQmm, "sf_embed_lookup_4stream");
             id<MTLComputePipelineState> psoLmLog = getPSO(libQmm, "sf_lm_head_logits");
             id<MTLComputePipelineState> psoLmS1  = getPSO(libQmm, "sf_lm_head_greedy_stage1");
@@ -293,7 +295,10 @@ int main() {
                         [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 15) / 16, 1)
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
-                        [enc setComputePipelineState:psoTile];
+                        auto tile = psoTile;
+                        if (extra && md.bits == 4 && md.gs == 64) tile = psoTileQ4;
+                        if (extra && md.bits == 16) tile = psoTileBF16;
+                        [enc setComputePipelineState:tile];
                         [enc setBuffer:bX offset:0 atIndex:0];
                         [enc setBuffer:bWrm offset:0 atIndex:1];
                         [enc setBuffer:bSB offset:0 atIndex:2];
@@ -327,6 +332,76 @@ int main() {
                 }
             }
             std::printf("[PASS] QMM including Q4_G64 GEMV at M=2..8, register-direct at M=9..256 and tiled tails at M=257,260 across five formats\n");
+
+            // Small-row projections use FP32 affine weights. Check against
+            // the unrounded CPU oracle, including non-contiguous rows.
+            {
+                SplitMix64 local_rng(0x4445434f4445ULL);
+                auto decode = getPSO(libQmm, "sf_qmm_decode_gemv");
+                auto verify = getPSO(libQmm, "sf_qmm_verify_splitk");
+                auto router = getPSO(libQmm, "sf_qmm_router_2048");
+                auto check = [&](id<MTLComputePipelineState> pso, const QuantMatrix& w,
+                                 uint32_t rows) {
+                    const uint32_t ldx = w.K + 8u, ldy = w.N + 3u;
+                    const uint32_t flags = rows % 2u ? 7u : 4u;
+                    SfQmmParams params{rows, w.K, w.N, w.gs, w.bits, flags, ldx, ldy};
+                    std::vector<uint16_t> x(rows * ldx);
+                    for (auto& v : x) v = f32_to_bf16(local_rng.uniform(-0.5f, 0.5f));
+                    std::vector<float> y(rows * ldy, 0.25f);
+                    auto bx = mkBuf(x.data(), x.size() * sizeof(uint16_t));
+                    auto by = mkBuf(y.data(), y.size() * sizeof(float));
+                    auto bw = pso == verify ? mkBuf(w.swiz_ptr(), w.swiz_bytes())
+                                            : mkBuf(w.rm_ptr(), w.rm_bytes());
+                    auto bs = w.bits == 16u ? mkBuf(nullptr, 16)
+                        : mkBuf(w.sb_bf16.data(), w.sb_bf16.size() * sizeof(uint16_t));
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pso];
+                    [enc setBuffer:bx offset:0 atIndex:0];
+                    [enc setBuffer:bw offset:0 atIndex:1];
+                    [enc setBuffer:bs offset:0 atIndex:2];
+                    [enc setBuffer:by offset:0 atIndex:3];
+                    [enc setBytes:&params length:sizeof(params) atIndex:4];
+                    MTLSize grid = pso == router ? MTLSizeMake(w.N, rows, 1)
+                        : MTLSizeMake(w.N / (pso == verify ? 8u : 4u), 1, 1);
+                    [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    assert(cb.status == MTLCommandBufferStatusCompleted);
+                    const auto* out = static_cast<const float*>(by.contents);
+                    for (uint32_t m = 0; m < rows; ++m) {
+                        for (uint32_t n = 0; n < w.N; ++n) {
+                            double acc = 0;
+                            for (uint32_t k = 0; k < w.K; ++k) {
+                                acc += double(bf16_to_f32(x[m * ldx + k])) * w.w_f32[n * w.K + k];
+                            }
+                            float expected = float(acc);
+                            if (flags & 1u) expected += y[m * ldy + n];
+                            if (flags & 2u) expected = cpu_silu(expected);
+                            assert(std::fabs(out[m * ldy + n] - expected) < 2.0e-4f);
+                        }
+                        for (uint32_t n = w.N; n < ldy; ++n)
+                            assert(out[m * ldy + n] == y[m * ldy + n]);
+                    }
+                };
+                for (const auto& md : modes) {
+                    if (md.gs == 32u) continue;
+                    QuantMatrix w;
+                    w.init(24, 2048, md.bits, md.gs, local_rng);
+                    if (md.bits != 4u) {
+                        for (uint32_t m : {1u, 8u, 16u}) check(router, w, m);
+                    }
+                    if (md.bits != 8u) {
+                        for (uint32_t m = 1; m <= 16; ++m)
+                            check(m <= 4u ? decode : verify, w, m);
+                        w.init(24, md.bits == 4u ? 320u : 288u, md.bits, md.gs, local_rng);
+                        check(verify, w, 7);
+                        check(verify, w, 11);
+                    }
+                }
+                std::printf("[PASS] Strided BF16/Q4 decode and split-K verify M=1..16, BF16/Q8 router\n");
+            }
 
             // Test sf_embed_lookup_4stream (4-stream 8192 & 1-stream 2048)
             {
@@ -1079,6 +1154,83 @@ int main() {
             std::printf("[PASS] sf_moe zero-sync indirect pipeline (active_experts=%u, max_bucket=%u [g15d+dot mixed!], max_rel_err=%.3e)\n",
                         ind1[3], ind1[7], max_moe_err);
             assert(max_moe_err < 1.5e-2f);
+        }
+
+        // One-hot BF16 columns produce an exact CPU oracle for every
+        // gate/up and down projection, including the shared expert.
+        {
+            constexpr uint32_t rows = 5, hidden = 2048, inter = 512;
+            SfMoeParams mp{rows, 8, 8, hidden, inter, 0, 16, 16};
+            SfSharedExpertParamsHost sp{rows, hidden, inter, 16, 0, 16, 0, 8};
+            auto matrix = [&](uint32_t n, uint32_t k) {
+                auto buf = mkBuf(nullptr, size_t(9) * n * k * 2);
+                std::memset(buf.contents, 0, buf.length);
+                auto* data = static_cast<uint16_t*>(buf.contents);
+                for (uint32_t e = 0; e < 9; ++e) {
+                    for (uint32_t j = 0; j < n; ++j) {
+                        uint32_t col = (j * 131u + e * 27u) % k;
+                        data[(e * n + j) * k + col] = f32_to_bf16(1.0f);
+                    }
+                }
+                return buf;
+            };
+            auto gate_up = matrix(2 * inter, hidden);
+            auto down = matrix(hidden, inter);
+            auto zero = mkBuf(nullptr, hidden * 2);
+            std::memset(zero.contents, 0, zero.length);
+            uint16_t x[rows * hidden];
+            uint32_t ids[rows * 8];
+            float weights[rows * 8];
+            for (uint32_t i = 0; i < rows * hidden; ++i)
+                x[i] = f32_to_bf16(float(1u + i % 7u) / 16.0f);
+            for (uint32_t i = 0; i < rows * 8; ++i) {
+                ids[i] = (i * 5u + i / 8u) % 8u;
+                weights[i] = float(i % 8u + 1u) / 32.0f;
+            }
+            auto bx = mkBuf(x, sizeof(x));
+            auto bi = mkBuf(ids, sizeof(ids));
+            auto bw = mkBuf(weights, sizeof(weights));
+            auto mid = mkBuf(nullptr, rows * 8 * inter * 2);
+            auto shared = mkBuf(nullptr, rows * inter * 2);
+            auto scale = mkBuf(nullptr, rows * 4);
+            auto y = mkBuf(nullptr, rows * hidden * 2);
+            auto cb = [queue commandBuffer];
+            auto enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:getPSO(libMoe, "sf_moe_direct_up_all9")];
+            id<MTLBuffer> gu[] = {bx, gate_up, zero, bi, gate_up, zero, zero, zero, mid, shared, scale};
+            for (uint32_t i = 0; i < 11; ++i)
+                [enc setBuffer:gu[i] offset:(i == 4 ? 8 * 2 * inter * hidden * 2 : 0) atIndex:i];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:11];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:12];
+            [enc dispatchThreadgroups:MTLSizeMake(64, 9 * rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:getPSO(libMoe, "sf_moe_down_parallel9")];
+            id<MTLBuffer> dn[] = {mid, shared, scale, bi, bw, down, zero, down, zero, y};
+            for (uint32_t i = 0; i < 10; ++i)
+                [enc setBuffer:dn[i] offset:(i == 7 ? 8 * hidden * inter * 2 : 0) atIndex:i];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:10];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(1024, rows, 1) threadsPerThreadgroup:MTLSizeMake(288, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+            const auto* got = static_cast<const uint16_t*>(y.contents);
+            for (uint32_t m = 0; m < rows; ++m) {
+                for (uint32_t n = 0; n < hidden; ++n) {
+                    auto value = [&](uint32_t e) {
+                        const uint32_t j = (n * 131u + e * 27u) % inter;
+                        auto proj = [&](uint32_t d) {
+                            return bf16_to_f32(x[m * hidden + (d * 131u + e * 27u) % hidden]);
+                        };
+                        return bf16_round(bf16_round(cpu_silu(proj(j))) * proj(j + inter));
+                    };
+                    float expected = value(8) * 0.5f;
+                    for (uint32_t slot = m * 8; slot < m * 8 + 8; ++slot)
+                        expected += bf16_round(value(ids[slot]) * weights[slot]);
+                    assert(got[m * hidden + n] == f32_to_bf16(expected));
+                }
+            }
+            std::printf("[PASS] BF16 direct experts and parallel down, all columns exact\n");
         }
 
         // ====================================================================
@@ -2024,7 +2176,23 @@ int main() {
                 [encD setBytes:&mp0 length:sizeof(mp0) atIndex:10];
                 [encD setBytes:&sp0 length:sizeof(sp0) atIndex:11];
                 [encD dispatchThreadgroups:MTLSizeMake(256, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                auto parallel = mkBuf(nullptr, M * 2048 * 2);
+                [encD setComputePipelineState:getPSO(libMoe, "sf_moe_down_parallel9")];
+                [encD setBuffer:parallel offset:0 atIndex:9];
+                [encD dispatchThreadgroups:MTLSizeMake(1024, M, 1) threadsPerThreadgroup:MTLSizeMake(288, 1, 1)];
                 [encD endEncoding]; [cbD commit]; [cbD waitUntilCompleted];
+                assert(cbD.status == MTLCommandBufferStatusCompleted);
+                const auto* ref_down = static_cast<const uint16_t*>(bDMoeO.contents);
+                const auto* parallel_down = static_cast<const uint16_t*>(parallel.contents);
+                for (size_t i = 0; i < M * 2048; ++i) {
+                    if (ref_down[i] != parallel_down[i]) {
+                        std::fprintf(stderr, "Down projection mismatch at row %zu, column %zu "
+                                     "(direct=%04x, parallel=%04x)\n",
+                                     i / 2048, i % 2048, ref_down[i], parallel_down[i]);
+                        break;
+                    }
+                }
+                assert(std::memcmp(bDMoeO.contents, parallel.contents, M * 2048 * 2) == 0);
 
                 // Verify 304/304 top-8 set match AND output cosine vs oMLX Golden 4 + parity vs CSR+Indirect MoE!
                 const uint32_t* d_top = static_cast<const uint32_t*>(bDTopI.contents);

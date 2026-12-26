@@ -18,12 +18,31 @@ void test_throughput_gate() {
     // verify pass alone would appear to beat the baseline.
     gate.draft_ms = 4.0;
     gate.observe_verify(2, 3, 14.0);
-    gate.observe_verify(2, 2, 14.0);
+    assert(gate.should_draft());
+    for (int i = 1; i < 8; ++i) gate.observe_verify(2, 2, 14.0);
     assert(!gate.should_draft() && gate.depth == 2);
-    for (int i = 0; i < 64; ++i) gate.observe_single(8.0);
+    for (int i = 0; i < gate.kInitialBackoff; ++i) gate.observe_single(8.0);
     assert(gate.should_draft());
     gate.observe_verify(3, 2, 12.0);
     assert(gate.should_draft() && gate.depth > 2);
+
+    const float uncertain[] = {0.55f, 0.10f, 0.02f};
+    const float confident[] = {0.91f, 0.86f, 0.73f};
+    assert(gate.select_depth(uncertain, 3) == 1);
+    assert(gate.select_depth(confident, 3) == 3);
+    assert(gate.select_depth(confident, 2) == 2);
+    assert(gate.select_depth(confident, 0) == 0);
+    assert(gate.select_depth(nullptr, 2) == 2);
+
+    // A single miss cannot disable a profitable run, even when the first
+    // trial after warm-up rejects immediately.
+    gate.begin_batch(2);
+    for (int i = 0; i < sf::kDFlashBlockSize; ++i) gate.observe_single(8.0);
+    gate.draft_ms = 3.0;
+    gate.observe_verify(1, 1, 10.0);
+    assert(gate.should_draft());
+    for (int i = 0; i < 20; ++i) gate.observe_verify(2, 1, 10.0);
+    assert(gate.should_draft());
 
     for (uint32_t c : {4u, 8u, 64u}) {
         gate.begin_batch(c);
@@ -32,6 +51,21 @@ void test_throughput_gate() {
     }
     gate.begin_batch(2);
     assert(!gate.should_draft() && gate.single_ms == 0.0);
+}
+
+void test_draft_vocabulary() {
+    using namespace sf::spec;
+    assert(!draft_head_covers_recent({}));
+    assert(!draft_head_covers_recent({-1}));
+    assert(!draft_head_covers_recent({sf::kVocabSize}));
+    assert(!draft_head_covers_recent({kDraftCommonRows}));
+    assert(!draft_head_covers_recent({kDraftTailStart - 1}));
+    std::vector<int32_t> context{0, kDraftCommonRows - 1, kDraftTailStart, sf::kTokImEnd, sf::kVocabSize - 1};
+    assert(draft_head_covers_recent(context));
+    context.push_back(kDraftCommonRows);
+    assert(!draft_head_covers_recent(context));
+    context.insert(context.end(), 64, 17);
+    assert(draft_head_covers_recent(context));
 }
 
 void test_copy_edit() {
@@ -64,6 +98,7 @@ void test_copy_edit() {
 
 int main() {
     test_throughput_gate();
+    test_draft_vocabulary();
     test_copy_edit();
-    std::puts("PASS: speculative throughput gate and verified copy edits");
+    std::puts("PASS: adaptive DFlash2 depth, draft vocabulary and verified copy edits");
 }

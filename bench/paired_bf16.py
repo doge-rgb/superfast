@@ -11,7 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from run_vs_omlx import DEFAULT_DOCS_JSON, GOLDEN_DIR, THINK_OFF, http_get_json, stream_chat_once
+from run_vs_omlx import (DEFAULT_DOCS_JSON, GOLDEN_DIR, THINK_OFF, http_get_json,
+                         speculation_delta, stream_chat_once)
 
 
 def user(text):
@@ -23,7 +24,7 @@ def digest(body):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def benchmark(base, model, tag, extended):
+def benchmark(base, model, tag, extended, metrics=False):
     ids = [m["id"] for m in http_get_json(base, "/v1/models")["data"]]
     if not ids or ids[0] != model:
         raise ValueError(f"Expected primary model {model}, received {ids[:1]}")
@@ -77,9 +78,17 @@ def benchmark(base, model, tag, extended):
 
     request([user("Say hi.")], 8, False)
     for name, count, limit in [("story", 3, 256), ("code", 2, 900)]:
+        if metrics:
+            before = http_get_json(base, "/metrics")
         runs = [request([user(prompts[name])], limit, name == "story") for _ in range(count)]
         median = statistics.median(r["decode_tps"] for r in runs)
         results[name] = dict(median_tps=median, requests=runs)
+        if metrics:
+            delta = speculation_delta(before, http_get_json(base, "/metrics"))
+            if delta["emitted_tokens_total"] != sum(r["completion_tokens"] for r in runs):
+                raise RuntimeError(f"{name} counters do not match request usage: {delta}")
+            results[name]["metrics"] = delta
+            print(f"{name} metrics", delta, flush=True)
         print(f"{name} median {median:.2f} tok/s", [r["completion_tokens"] for r in runs], flush=True)
 
     for n in (1, 2, 4, 8):
@@ -120,8 +129,9 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--tag", required=True, help="Fresh document tag shared by both servers")
     parser.add_argument("--extended", action="store_true", help="Also measure C=16,32,64 at the end")
+    parser.add_argument("--metrics", action="store_true", help="Capture superfast Story and Code counter deltas")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    result = benchmark(args.base_url.rstrip("/"), args.model, args.tag, args.extended)
+    result = benchmark(args.base_url.rstrip("/"), args.model, args.tag, args.extended, args.metrics)
     args.out.write_text(json.dumps(result, indent=2) + "\n")
     print(f"Completed in {result['total_elapsed_s']:.2f} s")

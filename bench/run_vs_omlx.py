@@ -63,6 +63,19 @@ def http_get_json(base: str, path: str, timeout: float = 30.0) -> dict:
         return json.load(resp)
 
 
+def speculation_delta(before: dict, after: dict) -> dict:
+    """Isolate a workload on an otherwise idle superfast server."""
+    keys = ("steps_total", "emitted_tokens_total", "draft_proposed_total", "draft_accepted_total",
+            "dflash_accepted_total", "sam_accepted_total", "copy_accepted_total",
+            "total_prefill_gpu_ms", "total_decode_gpu_ms", "total_draft_gpu_ms")
+    delta = {k: round(after[k] - before[k], 3) for k in keys}
+    accepted = delta["draft_accepted_total"]
+    delta["tokens_per_step"] = delta["emitted_tokens_total"] / max(1, delta["steps_total"])
+    delta["dflash2_accept_share"] = delta["dflash_accepted_total"] / max(1, accepted)
+    delta["accept_rate"] = accepted / max(1, delta["draft_proposed_total"])
+    return delta
+
+
 def http_post_json(base: str, path: str, body: dict, timeout: float = 600.0) -> dict:
     req = urllib.request.Request(
         base.rstrip("/") + path,
@@ -471,7 +484,6 @@ def generate_markdown_report(
     o4n = o_runs.get("4bit_none", {})
     o4m = o_runs.get("4bit_mtp", {})
     o4d = o_runs.get("4bit_dflash2", {})
-    obf = o_runs.get("bf16_dflash2", {})
 
     health = sf_data.get("health", {})
     metrics = sf_data.get("metrics", {})
@@ -491,8 +503,6 @@ def generate_markdown_report(
     code_o4n = (o4n.get("spec_ab") or {}).get("code_median_tps")
     story_o4m = (o4m.get("spec_ab") or {}).get("story_median_tps")
     code_o4m = (o4m.get("spec_ab") or {}).get("code_median_tps")
-    story_obf = (obf.get("spec_ab") or {}).get("story_median_tps")
-    code_obf = (obf.get("spec_ab") or {}).get("code_median_tps")
 
     L: list[str] = [
         "# `superfast` vs `oMLX 0.8.9` End-to-End Benchmark Report",
@@ -508,13 +518,12 @@ def generate_markdown_report(
         "",
         "## 1. Single-Stream Speculative Decoding (`spec_ab.py`)",
         "",
-        "| Engine & Configuration | Prose (`256` tok, `tok/s`) | vs `oMLX 4b-dflash2` | vs `oMLX BF16-dflash2` | Code Edit (`~600` tok, `tok/s`) | vs `oMLX 4b-dflash2` | vs `oMLX BF16-dflash2` |",
-        "|---|---:|---:|---:|---:|---:|---:|",
-        f"| **`superfast` (`{health.get('spec_mode', 'dflash2-tree')}`)** | **{fmt_num(story_sf)}** | {fmt_speedup(story_sf, story_o4d)} | {fmt_speedup(story_sf, story_obf)} | **{fmt_num(code_sf)}** | {fmt_speedup(code_sf, code_o4d)} | {fmt_speedup(code_sf, code_obf)} |",
-        f"| `oMLX 0.8.9` (`4bit` + `dflash2`) | {fmt_num(story_o4d)} | 1.00x | {fmt_speedup(story_o4d, story_obf)} | {fmt_num(code_o4d)} | 1.00x | {fmt_speedup(code_o4d, code_obf)} |",
-        f"| `oMLX 0.8.9` (`4bit` + `mtp`) | {fmt_num(story_o4m)} | {fmt_speedup(story_o4m, story_o4d)} | {fmt_speedup(story_o4m, story_obf)} | {fmt_num(code_o4m)} | {fmt_speedup(code_o4m, code_o4d)} | {fmt_speedup(code_o4m, code_obf)} |",
-        f"| `oMLX 0.8.9` (`4bit` + `none`) | {fmt_num(story_o4n)} | {fmt_speedup(story_o4n, story_o4d)} | {fmt_speedup(story_o4n, story_obf)} | {fmt_num(code_o4n)} | {fmt_speedup(code_o4n, code_o4d)} | {fmt_speedup(code_o4n, code_obf)} |",
-        f"| `oMLX 0.8.9` (`BF16` + `dflash2`) | {fmt_num(story_obf)} | {fmt_speedup(story_obf, story_o4d)} | 1.00x | {fmt_num(code_obf)} | {fmt_speedup(code_obf, code_o4d)} | 1.00x |",
+        "| Engine & Configuration | Prose (`256` tok, `tok/s`) | vs `oMLX 4b-dflash2` | Code Edit (`~600` tok, `tok/s`) | vs `oMLX 4b-dflash2` |",
+        "|---|---:|---:|---:|---:|",
+        f"| **`superfast` (`{health.get('spec_mode', 'dflash2-tree')}`)** | **{fmt_num(story_sf)}** | {fmt_speedup(story_sf, story_o4d)} | **{fmt_num(code_sf)}** | {fmt_speedup(code_sf, code_o4d)} |",
+        f"| `oMLX 0.8.9` (`4bit` + `dflash2`) | {fmt_num(story_o4d)} | 1.00x | {fmt_num(code_o4d)} | 1.00x |",
+        f"| `oMLX 0.8.9` (`4bit` + `mtp`) | {fmt_num(story_o4m)} | {fmt_speedup(story_o4m, story_o4d)} | {fmt_num(code_o4m)} | {fmt_speedup(code_o4m, code_o4d)} |",
+        f"| `oMLX 0.8.9` (`4bit` + `none`) | {fmt_num(story_o4n)} | {fmt_speedup(story_o4n, story_o4d)} | {fmt_num(code_o4n)} | {fmt_speedup(code_o4n, code_o4d)} |",
         "",
     ]
 
@@ -620,7 +629,16 @@ def generate_markdown_report(
             "",
         ]
 
-    md = "\n".join(L) + "\n"
+    if probe := sf_data.get("story_probe"):
+        L += [
+            "## 6. Separate greedy Story probe",
+            "",
+            f"Of {probe['draft_accepted_total']} accepted tokens, {probe['dflash_accepted_total']} came from DFlash2 "
+            f"({probe['dflash2_accept_share']:.1%}). The request emitted {probe['emitted_tokens_total']} tokens "
+            f"in {probe['steps_total']} steps ({probe['tokens_per_step']:.3f} tokens/step).",
+        ]
+
+    md = "\n".join(L).rstrip() + "\n"
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(md, encoding="utf-8")
     return md
@@ -754,6 +772,12 @@ def run_benchmark_against_base(
         (cand_dirs[-1] / "results.json").write_text(
             json.dumps(bench_json, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        summary = cand_dirs[-1] / "summary.md"
+        if summary.exists():
+            # Keep the report in sync with the sanitized server metadata.
+            lines = summary.read_text().splitlines()
+            lines = ["服务：" + str(bench_json["server"]) if line.startswith("服务：") else line for line in lines]
+            summary.write_text("\n".join(lines).rstrip() + "\n")
         data = bench_json["data"]
         for c in concurrency_csv.split(","):
             runs = data["decode"][c.strip()]["rounds"]
@@ -773,6 +797,14 @@ def run_benchmark_against_base(
         # 5. Predicted Outputs A/B + Final `/metrics`
         pred_ab = run_predicted_output_ab(base_url, alias)
         final_metrics = http_get_json(base_url, "/metrics")
+        # Keep this separate probe out of the unmodified benchmark timings.
+        story = json.loads((GOLDEN_DIR / "http_prompts.json").read_text())["story"]
+        probe = stream_chat_once(base_url, dict(
+            model=alias, messages=[{"role": "user", "content": story}], temperature=0,
+            stream=True, stream_options={"include_usage": True}, max_tokens=256,
+            ignore_eos=True, **THINK_OFF))
+        story_metrics = speculation_delta(final_metrics, http_get_json(base_url, "/metrics"))
+        story_metrics.update(temperature=0, decode_tps=probe["decode_tps"])
 
         omlx_baseline = (
             json.loads(omlx_baseline_path.read_text(encoding="utf-8"))
@@ -792,6 +824,7 @@ def run_benchmark_against_base(
             "bench": bench_json,
             "predicted_output_ab": pred_ab,
             "metrics": final_metrics,
+            "story_probe": story_metrics,
         }
         out_json = RESULTS_DIR / f"vs_omlx_{label}.json"
         out_json.write_text(json.dumps(combined, ensure_ascii=False, indent=2), encoding="utf-8")

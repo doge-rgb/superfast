@@ -1,0 +1,60 @@
+Apple M3 Ultra, 512 GiB, macOS 27.3.1, 2026-12-27 (UTC+8)
+Selected command output. Standalone tests use their own prompt lengths and chunk sizes.
+
+make all cli
+otool -L build/libsuperfast.dylib
+build/libsuperfast.dylib:
+	@rpath/libsuperfast.dylib (compatibility version 0.0.0, current version 0.0.0)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 384.7.0)
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.2.9)
+	/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.2.9)
+
+make test
+PASS: adaptive DFlash2 depth, draft vocabulary and verified copy edits
+PASS: 13-token replay, 4 seeded samples, filters, salt, reset, 32/95-token tails
+  PASS: 8/8 ChatML prompt_token_ids match 100.000% bit-exact!
+  PASS: Case 2 (L=2304 > 2051 QSA Top-512) argmax=1510 exact! Cold TTFT=899.47 ms (2562 tok/s) -> Cached TTFT=0.81 ms (2304/2304 cached, 1105x speedup!)
+  PASS: Partial-prefix CoW hit 2240/2304 tokens -> TTFT=72.15 ms vs Cold 873.19 ms (12.1x speedup, 8/8 tokens bit-exact!)
+  PASS: 8/8 validated (5/8 full bit-for-bit token match) under SF_SPEC_NONE (M=1 Baseline) (Aggregate decode: 137.8 tok/s | steps=523 ver=3631.5ms drf=0.0ms acc=0/0 df=0)!
+  PASS: 8/8 validated (5/8 full bit-for-bit token match) under SF_SPEC_MTP (1L MTP + SAM + Copy) (Aggregate decode: 174.1 tok/s | steps=285 ver=2433.4ms drf=447.5ms acc=242/323 df=0)!
+  PASS: 8/8 validated (5/8 full bit-for-bit token match) under SF_SPEC_DFLASH2_TREE (DFlash2 + SAM + Copy) (Aggregate decode: 190.0 tok/s | steps=228 ver=2260.4ms drf=387.9ms acc=299/554 df=289)!
+  PASS: Multi-Tier Speculation (DFlash2 + Baker SAM + CopyDrafter) Code-Edit Speedup = 4.13x (131.6 -> 543.3 tok/s)!
+  PASS: C=8 continuous batch 8/8 validated (526 completion tokens in 2299.3 ms = 228.8 total tok/s)!
+  PASS: temp=1.0 Coupled GPU Gumbel-Max Decode = 326.4 tok/s (2.33x over NONE 140.3 tok/s, draft_acc=73/95 = 76.8%)!
+=== ALL 7/7 E2E SUITES PASSED (emitted=3104, draft_acc=1001/1497 [dflash=350, copy=418, sam=4], radix_hits=2, kv_used=0) ===
+  PASS: 8/8 ChatML prompt_token_ids match 100.000% bit-exact!
+=== [SMOKE] Verifying smoke_math + smoke_paris + smoke_beijing ===
+  [OK] smoke_math       -> "391" (TTFT=89.00 ms)
+  [OK] smoke_paris      -> "Paris" (TTFT=73.15 ms)
+  [OK] smoke_beijing    -> "北京" (TTFT=71.76 ms)
+
+make test-kernels
+[PASS] QMM including Q4_G64 GEMV at M=2..8, register-direct at M=9..256 and tiled tails at M=257,260 across five formats
+[PASS] Strided BF16/Q4 decode and split-K verify M=1..16, BF16/Q8 router
+  [PASS] sf_lm_head_{gumbel_stage1, top16_gumbel_stage1} coupled RNG parity 8/8! M=8 temp=1.0 GPU Gumbel: 2218.1 us (vs ~20,000 us CPU loop!)
+  [PASS] sf_moe_direct_{router_topk_only, up_all9, down_all9} vs oMLX L0: top8_set=304/304 | mlp_cos=0.99998808 | max_diff_vs_indirect=4.883e-04
+ALL DENSE QMM, HYPER-CONNECTION, LAYER-1 PLE & ZERO-SYNC MOE GPU TESTS PASSED 100%!
+  [PASS] Test 1A (4-step Decode mode=0, fused 12352): mae=1.24e-04, max_ulp(>1e-3)=0, S_max_err=3.73e-08, conv_exact=1
+  [PASS] Test 1B (14-node Multi-Branch Tree + Commit): tree_mae=1.01e-04 (ulp=1), commit_S_err=4.47e-08, commit_slc=5.80 us/layer, commit_30L_dram=3.43 us/layer (1222.1 GB/s)
+  [PASS] Test 1C (GDN Prefill L=259 & L=4096): out_mae=4.32e-05 (ulp=0), S_err=1.12e-08 | 1-layer=1283940 tok/s, ALL-30-layers=42798 tok/s (>15,000 target!)
+  [PASS] Test 2A (QSA Dense `simdgroup_matrix` Prefill L=131 across paged KV): mae=8.41e-05, max_abs=1.95e-03 (1 ULP)
+  [PASS] Test 2B (QSA Long L=2306 > 2051 Top-512 + Tail + Split-KV): top512_exact=2048/2048, prefill_mae=1.47e-05 (0 ULP), dec1_mae=9.63e-06 (0 ULP), split8_mae=9.63e-06 (0 ULP)
+  [PASS] Test 2C (QSA 14-Node Multi-Branch 64-Bit Tree Mask across Page Boundary): mae=5.05e-05, max_abs=4.88e-04 (0 ULP)
+  [PASS] Test 3A (MTP Input Fuse full-8192 0-ctr norm + Combine): emb_mae=1.91e-06 (1 ULP), hid8192_mae=2.48e-06 (1 ULP), comb_mae=0.00e+00 (0 ULP)
+  [PASS] Test 3B (DFlash2 Ring-2048 Wrap + 1-ctr Norm + DynConv + Block8 GQA + SwiGLU):
+  [PASS] Test 3C (Extract Top-16 @ 248,320 vocab + CandidateSelector Primary & 16-Node SpecTreePlan): score_err=3.81e-06
+  [PASS] Golden QSA Case 2 (`L=2304`, `pos=2303`, 576 blocks): 512/512 exact block IDs match `layer_trace_4bit.bin`!
+  [PASS] Golden DFlash2 CandidateSelector (`smoke_math` '91<|im_end|>'): 7/7 exact draft IDs [24,16,248046,198,18,24,248046], score_max_err=1.91e-06!
+  [PASS] Golden Layer-0 GDN (`smoke_math` T=38): S_head0_mae=1.12e-05 (cos=0.99999045), out_cos=0.99998413, conv_mae=1.23e-03, S_sum=33.2442 (golden 33.4292)!
+  [PASS] Golden MTP Input Fusion (`c1_mtp_fused_H` full-8192 norm): cosine=1.00000000, mae=4.47e-08!
+ALL SEQUENCE, STATE & DRAFTER MSL 4.1 GPU KERNEL TESTS PASSED (100%)!
+
+cargo test --offline --manifest-path front/Cargo.toml
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+bin/superfast-serve --mock-test
+[mock-test] PASS: ABI layout, UTF-8 multi-step boundary, cached_tokens, ignore_eos, enable_thinking, prediction, OpenAI Chat/Responses, Anthropic Messages, native tool calls/results, and C=64 streaming (2048 tokens)!

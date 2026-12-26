@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 // include/sf_spec.hpp — Lossless Speculative Tree Verification, Philox4x32
-//                       Coupled Gumbel-Max, Dinkelbach Dynamic-K, O(1) Baker
+//                       Coupled Gumbel-Max, adaptive verify depth, O(1) Baker
 //                       Skeleton SAM, and Adaptive Copy Prediction Drafter
 //
 // Adapted from ds41-fast (`ds41_sampler.hpp`, `ds41_spec.hpp`, `ds41_sched.hpp`)
@@ -326,11 +326,7 @@ inline SpecVerifyOutcome verify_exact_tree(
 }
 
 // ============================================================================
-// 3. Dinkelbach Marginal-Utility Dynamic-K & Multi-Stream Confidence Auction
-//    Calibrated to Apple M3 Ultra Q4_G64 Qwen4-35B-A3B physics:
-//      - 1 unique routed expert across 40 layers = 40 * 1.77 MB / 680 GB/s = 0.104 ms!
-//      - Marginal verify row adds ~3.2 unique experts (~0.33 ms) + ~0.04 ms dense delta = ~0.37 ms/row.
-//      - At C1 throughput lambda ~ 0.60 tok/ms (600 tok/s), optimal cutoff is P(accept >= j) > 0.22!
+// 3. Adaptive DFlash2 verification and multi-stream row allocation
 // ============================================================================
 struct ActiveStreamBid {
     uint64_t request_id = 0;
@@ -346,23 +342,21 @@ struct StreamRowAlloc {
     int32_t  rows       = 1;
 };
 
-inline int32_t dinkelbach_select_c1_rows(
-    const float* survival_probs, // P(n >= j | conf) for j = 1..max_draft
-    int32_t max_draft,
-    double running_tok_per_ms = 0.55,
-    double marginal_row_ms    = 0.38
-) noexcept {
-    if (!survival_probs || max_draft <= 0) return 1;
-    const double cutoff = std::clamp(running_tok_per_ms * marginal_row_ms, 0.08, 0.65);
-    int32_t rows = 1;
-    for (int32_t j = 0; j < max_draft; ++j) {
-        if (static_cast<double>(safe_clamp01(survival_probs[j])) > cutoff) {
-            ++rows;
-        } else {
-            break;
-        }
+// Qwen4's common BPE range and its 64-row-aligned tail of chat/tool IDs.
+// Only greedy proposals may use this reduced vocabulary. Verification always
+// sees every token in the target model.
+inline constexpr uint32_t kDraftCommonRows = 96u * 1024u;
+inline constexpr uint32_t kDraftTailStart = kBaseBpeVocabSize & ~63u;
+inline constexpr uint32_t kDraftHeadRows = kDraftCommonRows + kVocabSize - kDraftTailStart;
+
+inline bool draft_head_covers_recent(const std::vector<int32_t>& tokens) noexcept {
+    constexpr size_t history = 32;
+    const size_t start = tokens.size() > history ? tokens.size() - history : 0;
+    for (size_t i = start; i < tokens.size(); ++i) {
+        const auto id = static_cast<uint32_t>(tokens[i]);
+        if (id >= kVocabSize || (id >= kDraftCommonRows && id < kDraftTailStart)) return false;
     }
-    return rows;
+    return !tokens.empty();
 }
 
 // One controller per request. Estimate the cost of one root-only step at
@@ -374,7 +368,8 @@ struct DFlashThroughputGate {
     int32_t probe_steps = 0;
     int32_t depth = 3;
     int32_t cooldown = 0;
-    int32_t backoff = 64;
+    static constexpr int32_t kInitialBackoff = 16;
+    int32_t backoff = kInitialBackoff;
     double single_ms = 0.0;
     double draft_ms = 0.0;
     double verify_row_ms = 0.0;
@@ -401,26 +396,55 @@ struct DFlashThroughputGate {
         if (cooldown > 0) --cooldown;
     }
 
+    // A draft is already available. Compare the expected rates of the
+    // possible prefixes, including the fixed draft and target launch costs.
+    // Most diverse text only pays for one successor. Highly predictable
+    // spans can amortize that cost over the full seven-token block.
+    int32_t select_depth(const float* survival, int32_t available) const noexcept {
+        const int32_t limit = std::min(depth, available);
+        if (limit <= 0) return 0;
+        if (!survival) return limit; // Coupled sampling has no selector scores.
+        if (single_ms <= 0.0) return 1;
+        const double row_ms = verify_row_ms > 0.0 ? verify_row_ms : single_ms * 0.2;
+        double expected = 1.0;
+        double best_rate = 0.0;
+        int32_t best = 1;
+        for (int32_t n = 1; n <= limit; ++n) {
+            expected += safe_clamp01(survival[n - 1]);
+            const double rate = expected / (single_ms + draft_ms + row_ms * n);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best = n;
+            }
+        }
+        return best;
+    }
+
     void observe_verify(int32_t tokens, int32_t proposed, double verify_ms) noexcept {
         if (single_ms <= 0.0 || proposed <= 0 || tokens <= 0) return;
-        const double elapsed_ms = verify_ms + draft_ms;
-        verify_row_ms = std::max(0.0, verify_ms - single_ms) / proposed;
-        weighted_tokens = 0.7 * weighted_tokens + tokens;
-        weighted_ms = 0.7 * weighted_ms + elapsed_ms;
+        const double row_ms = std::max(0.0, verify_ms - single_ms) / proposed;
+        verify_row_ms = verify_row_ms > 0.0 ? 0.8 * verify_row_ms + 0.2 * row_ms : row_ms;
+        weighted_tokens = 0.92 * weighted_tokens + tokens;
+        weighted_ms = 0.92 * weighted_ms + verify_ms + draft_ms;
         ++probe_steps;
-        const double utility = weighted_tokens - weighted_ms / single_ms;
-        if (utility <= 0.0 && (tokens == 1 || probe_steps >= 2)) {
+
+        // A single rejected first position is common even for a profitable
+        // drafter. Let the short probes settle before backing off. Repeated
+        // losses still converge to target-only decode on difficult text.
+        if (probe_steps >= 8 && weighted_tokens * single_ms < 0.97 * weighted_ms) {
             cooldown = backoff;
             backoff = std::min(512, 2 * backoff);
             depth = 2;
             probe_steps = 0;
             weighted_tokens = weighted_ms = 0.0;
-        } else if (tokens > depth) {
-            depth = std::min(kDFlashDraftTokens, depth + 2);
-            backoff = 64;
-        } else if (tokens <= 2) {
-            depth = std::max(2, depth - 1);
+            return;
         }
+        if (probe_steps >= 8 && weighted_tokens * single_ms > weighted_ms)
+            backoff = kInitialBackoff;
+        if (tokens > depth)
+            depth = std::min(kDFlashDraftTokens, depth + 2);
+        else if (tokens <= 2)
+            depth = std::max(2, depth - 1);
     }
 };
 

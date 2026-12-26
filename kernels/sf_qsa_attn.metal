@@ -110,7 +110,7 @@
 //    (8 GQA Q heads x D=256 sharing BK=16 paged KV tiles in SRAM, in-register `sf_g15d_row`
 //    online-softmax rescaling, supporting both `<= 2051` dense causal and `> 2051` QSA top-512
 //    sparse blocks + incomplete tail, plus fused sigmoid output gate -> `[M, 4096]`!).
-//      Grid:        threadgroups = (2, M, 1), threads_per_threadgroup = (128, 1, 1)
+//      Grid:        threadgroups = (2, ceil(M / 4), 1), threads_per_threadgroup = (128, 1, 1)
 //      [[buffer(0)]]  const device bfloat*         q_in            [M, 16, 256]
 //      [[buffer(1)]]  const device bfloat*         q_gate_in       [M, 4096]
 //      [[buffer(2)]]  const device bfloat*         k_pool          [total_pages, qsa_layers, 64, 2, 256]
@@ -526,6 +526,46 @@ SF_INLINE bool sf_qsa_better(float sa, int32_t ia, float sb, int32_t ib) {
     return (sa > sb) || (sa == sb && ia < ib);
 }
 
+// Each lane owns one candidate. Only exchanges across SIMD groups need
+// threadgroup storage. Alternate between two banks so that the next
+// exchange can start as soon as this lane has read its partner.
+SF_INLINE void sf_qsa_merge(
+    thread float& score, thread int32_t& id, uint tid, uint first_stride, bool descending,
+    threadgroup float* scratch_scores, threadgroup int32_t* scratch_ids, thread uint& bank
+) {
+    for (uint j = first_stride; j > 0u; j >>= 1u) {
+        float other;
+        int32_t other_id;
+        if (j >= 32u) {
+            const uint i = bank + tid;
+            scratch_scores[i] = score;
+            scratch_ids[i] = id;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            other = scratch_scores[i ^ j];
+            other_id = scratch_ids[i ^ j];
+            bank ^= 512u;
+        } else {
+            other = simd_shuffle_xor(score, j);
+            other_id = simd_shuffle_xor(id, j);
+        }
+        const bool keep_better = ((tid & j) == 0u) == descending;
+        if (sf_qsa_better(other, other_id, score, id) == keep_better) {
+            score = other;
+            id = other_id;
+        }
+    }
+}
+
+SF_INLINE void sf_qsa_sort512(
+    thread float& score, thread int32_t& id, uint tid, bool descending,
+    threadgroup float* scratch_scores, threadgroup int32_t* scratch_ids, thread uint& bank
+) {
+    for (uint k = 2u; k <= 512u; k <<= 1u) {
+        sf_qsa_merge(score, id, tid, k >> 1u, ((tid & k) == 0u) == descending,
+                     scratch_scores, scratch_ids, bank);
+    }
+}
+
 kernel void sf_qsa_select_blocks(
     const device bfloat*         q_idx_in        [[buffer(0)]],
     const device bfloat*         idx_blk_pool    [[buffer(1)]],
@@ -539,11 +579,8 @@ kernel void sf_qsa_select_blocks(
     uint                         simd_gid        [[simdgroup_index_in_threadgroup]],
     uint                         simd_lid        [[thread_index_in_simdgroup]]
 ) {
-    // Threadgroup SRAM: 2 KiB + 4 KiB + 4 KiB + 64 B = 10.1 KiB (< 32 KiB)
-    threadgroup float   tg_q[4 * 128];
     threadgroup float   tg_s[1024];
     threadgroup int32_t tg_i[1024];
-    threadgroup float   tg_sg_max[16];
 
     const uint m = tg_pos.x;
     if (m >= params.M || tid >= 512u) return;
@@ -567,18 +604,12 @@ kernel void sf_qsa_select_blocks(
         return;
     }
 
-    // Load Q_idx [4, 128] into SRAM as FP32
-    tg_q[tid] = float(q_idx_in[ulong(m) * 512ul + ulong(tid)]);
-    tg_s[tid] = -INFINITY;
-    tg_i[tid] = 0x7FFFFFFF;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Preload Q_idx slices for this lane (`d = simd_lid*4 .. +3`) into registers!
     const uint d0 = simd_lid * 4u;
-    const float4 q0 = float4(tg_q[0u   + d0], tg_q[0u   + d0 + 1u], tg_q[0u   + d0 + 2u], tg_q[0u   + d0 + 3u]);
-    const float4 q1 = float4(tg_q[128u + d0], tg_q[128u + d0 + 1u], tg_q[128u + d0 + 2u], tg_q[128u + d0 + 3u]);
-    const float4 q2 = float4(tg_q[256u + d0], tg_q[256u + d0 + 1u], tg_q[256u + d0 + 2u], tg_q[256u + d0 + 3u]);
-    const float4 q3 = float4(tg_q[384u + d0], tg_q[384u + d0 + 1u], tg_q[384u + d0 + 2u], tg_q[384u + d0 + 3u]);
+    const device bfloat4* query = reinterpret_cast<const device bfloat4*>(q_idx_in + m * 512u + d0);
+    const float4 q0 = float4(query[0]);
+    const float4 q1 = float4(query[32]);
+    const float4 q2 = float4(query[64]);
+    const float4 q3 = float4(query[96]);
 
     const uint num_layers  = max(1u, pool_cfg.x);
     const uint pt_stride   = pool_cfg.y;
@@ -586,93 +617,56 @@ kernel void sf_qsa_select_blocks(
     const uint blks_per_pg = max(1u, page_tokens >> 2); // 16
     const device int32_t* slot_pt = page_table + ulong(uint(meta.slot_id)) * ulong(pt_stride);
 
-    // Stream through all `completed_blks` in chunks of 512 blocks
+    uint bank = 0u;
+    float best = -INFINITY;
+    int32_t winner = 0x7fffffff;
     for (uint blk_base = 0u; blk_base < completed_blks; blk_base += 512u) {
-        // 16 SIMD-groups score 16 blocks per sub-step (32 sub-steps = 512 blocks)
-        for (uint sub = 0u; sub < 512u; sub += 16u) {
-            const uint b = blk_base + sub + simd_gid;
-            float score = -INFINITY;
-            int32_t bid = 0x7FFFFFFF;
-            if (b < completed_blks) {
-                const uint log_pg      = b / blks_per_pg;
-                const uint blk_in_page = b % blks_per_pg;
-                const int32_t phys_pg  = slot_pt[log_pg];
-                if (phys_pg >= 0) {
-                    const device bfloat* kp = idx_blk_pool + sf_qsa_idx_blk_offset(
-                        uint(phys_pg), params.layer_ord, blk_in_page, num_layers, blks_per_pg) + d0;
-                    const float4 kv = float4(float(kp[0]), float(kp[1]), float(kp[2]), float(kp[3]));
-                    const float s0 = simd_sum(dot(q0, kv));
-                    const float s1 = simd_sum(dot(q1, kv));
-                    const float s2 = simd_sum(dot(q2, kv));
-                    const float s3 = simd_sum(dot(q3, kv));
-                    score = (max(0.0f, s0) + max(0.0f, s1) + max(0.0f, s2) + max(0.0f, s3)) * params.idx_scale;
-                    bid   = int32_t(b);
-                }
-            }
-            if (simd_lid == 0u) {
-                tg_s[512u + sub + simd_gid] = score;
-                tg_i[512u + sub + simd_gid] = bid;
+        // 16 groups score one page each round. Each group retains its
+        // 32 scores across its 32 lanes without a shared-memory scatter.
+        float score = -INFINITY;
+        int32_t id = 0x7fffffff;
+        for (uint sub = 0u; sub < 32u; ++sub) {
+            const uint b = blk_base + sub * 16u + simd_gid;
+            if (b >= completed_blks) break;
+            const int32_t phys_pg = slot_pt[b / blks_per_pg];
+            if (phys_pg < 0) continue;
+            const device bfloat* kp = idx_blk_pool + sf_qsa_idx_blk_offset(
+                uint(phys_pg), params.layer_ord, b % blks_per_pg, num_layers, blks_per_pg) + d0;
+            const float4 kv = float4(*reinterpret_cast<const device bfloat4*>(kp));
+            const float s0 = simd_sum(dot(q0, kv));
+            const float s1 = simd_sum(dot(q1, kv));
+            const float s2 = simd_sum(dot(q2, kv));
+            const float s3 = simd_sum(dot(q3, kv));
+            if (simd_lid == sub) {
+                score = (max(0.0f, s0) + max(0.0f, s1) + max(0.0f, s2) + max(0.0f, s3)) * params.idx_scale;
+                id = int32_t(b);
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Fast skip check: if max score in new 512-block chunk cannot beat current 512th best, skip sort!
-        const float my_new = tg_s[512u + tid];
-        const float sg_mx  = simd_max(my_new);
-        if (simd_lid == 0u) tg_sg_max[simd_gid] = sg_mx;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float chunk_max = tg_sg_max[0];
-        for (uint g = 1u; g < 16u; ++g) chunk_max = max(chunk_max, tg_sg_max[g]);
-        if (chunk_max < tg_s[topk - 1u]) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            continue;
-        }
-
-        // Exact 1024-element Bitonic Sort descending by `(score, -block_id)` across 512 threads
-        for (uint k = 2u; k <= 1024u; k <<= 1u) {
-            for (uint j = (k >> 1u); j > 0u; j >>= 1u) {
-                const uint low  = tid & (j - 1u);
-                const uint idx0 = ((tid - low) << 1u) + low;
-                const uint idx1 = idx0 ^ j;
-                const bool desc = ((idx0 & k) == 0u); // top half [0..511] sorted descending!
-
-                const float   s0 = tg_s[idx0], s1 = tg_s[idx1];
-                const int32_t i0 = tg_i[idx0], i1 = tg_i[idx1];
-                const bool zero_better = sf_qsa_better(s0, i0, s1, i1);
-                if (zero_better != desc) {
-                    tg_s[idx0] = s1; tg_i[idx0] = i1;
-                    tg_s[idx1] = s0; tg_i[idx1] = i0;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The running winners are sorted best-first. Sort the next
+        // chunk worst-first, discard the bottom half pairwise, then
+        // perform just the final merge of the surviving bitonic sequence.
+        sf_qsa_sort512(score, id, tid, blk_base == 0u, tg_s, tg_i, bank);
+        if (blk_base == 0u) {
+            best = score;
+            winner = id;
+        } else {
+            if (sf_qsa_better(score, id, best, winner)) {
+                best = score;
+                winner = id;
             }
+            sf_qsa_merge(best, winner, tid, 256u, true, tg_s, tg_i, bank);
         }
     }
 
-    // Sort winning `tg_i[0..511]` in ASCENDING block_id order for coalesced KV reads!
-    for (uint k = 2u; k <= 512u; k <<= 1u) {
-        for (uint j = (k >> 1u); j > 0u; j >>= 1u) {
-            if (tid < 256u) {
-                const uint low  = tid & (j - 1u);
-                const uint idx0 = ((tid - low) << 1u) + low;
-                const uint idx1 = idx0 ^ j;
-                const bool asc  = ((idx0 & k) == 0u);
-
-                const int32_t i0 = tg_i[idx0];
-                const int32_t i1 = tg_i[idx1];
-                if ((i0 > i1) == asc) {
-                    tg_i[idx0] = i1;
-                    tg_i[idx1] = i0;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-
+    // Equal scores make the tie-break key the only sort key. Preserve
+    // the top-K cut before reordering the selected IDs for paged gathers.
+    if (tid >= topk) winner = 0x7fffffff;
+    best = 0.0f;
+    sf_qsa_sort512(best, winner, tid, true, tg_s, tg_i, bank);
     if (tid < topk) {
-        const int32_t chosen = tg_i[tid];
         selected_blocks[ulong(m) * ulong(params.topk_blocks) + ulong(tid)] =
-            (chosen < int32_t(completed_blks)) ? chosen : -1;
+            (winner < int32_t(completed_blks)) ? winner : -1;
     }
 }
 
@@ -941,7 +935,7 @@ kernel void sf_qsa_attn_split_reduce(
 // ============================================================================
 // 4. `sf_qsa_attn_prefill`: Hardware `simdgroup_matrix<bfloat, 8, 8>` Tiled
 //    GQA FlashAttention (8 Q heads/KV head x D=256, BK=16, Dense + QSA Top-512)
-//    Grid: (2, M, 1) threadgroups of (128, 1, 1) threads (4 SIMD-groups/TG)
+//    Grid: (2, ceil(M / 4), 1) threadgroups of 128 threads (4 SIMD groups/TG)
 // ============================================================================
 kernel void sf_qsa_attn_prefill(
     const device bfloat*         q_in            [[buffer(0)]],
@@ -955,199 +949,148 @@ kernel void sf_qsa_attn_prefill(
     constant SfQsaParams&        params          [[buffer(8)]],
     constant uint4&              pool_cfg        [[buffer(9)]],
     uint3                        tg_pos          [[threadgroup_position_in_grid]],
-    uint                         tid             [[thread_index_in_threadgroup]],
     uint                         simd_gid        [[simdgroup_index_in_threadgroup]],
     uint                         simd_lid        [[thread_index_in_simdgroup]]
 ) {
-    // Threadgroup SRAM: 4096 + 8192 + 8192 + 1024 + 256 + 128 = 21,888 B (21.4 KiB < 32 KiB!)
-    threadgroup bfloat  tg_q[8 * 256];
-    threadgroup bfloat  tg_k[16 * 256];
-    threadgroup bfloat  tg_v[16 * 256];
-    threadgroup float   tg_s_part[2 * 8 * 16]; // 2 D-halves x [8, 16]
-    threadgroup bfloat  tg_p[8 * 16];
-    threadgroup float   tg_alpha[8];
-    threadgroup float   tg_m_max[8];
-    threadgroup float   tg_l_sum[8];
-    threadgroup int32_t tg_kpos[16];
-
-    const uint kvh = tg_pos.x; // 0..1
-    const uint m   = tg_pos.y; // 0..M-1
-    if (kvh >= 2u || m >= params.M || tid >= 128u) return;
-
+    // Four SIMD groups each compute one half-key, half-channel score
+    // fragment and retain 64 output channels per head in registers.
+    // Stage K/V with 128-bit vector loads. All groups independently
+    // normalize the same 16 scores, eliminating shared softmax scratch.
+    threadgroup uint4 data_k[16 * 33];
+    threadgroup uint4 data_v[16 * 33];
+    threadgroup float parts[2 * 8 * 16];
+    threadgroup uint valid[16];
+    const uint kvh = tg_pos.x;
+    const uint row = sf_g15d_row(simd_lid);
+    const uint col = sf_g15d_col0(simd_lid);
     const uint num_layers = max(1u, pool_cfg.x);
-    const uint pt_stride  = pool_cfg.y;
-    const uint cfg_flags  = pool_cfg.w;
-    const uint page_toks  = max(1u, params.page_tokens);
+    const uint page_toks = max(1u, params.page_tokens);
+    const uint cfg_flags = pool_cfg.w;
+    const uint tid = simd_gid * 32u + simd_lid;
+    const uint key = tid >> 3;
+    const uint dim = tid & 7u;
+    const uint d_half = (simd_gid & 1u) * 128u;
+    const uint k_half = (simd_gid >> 1) * 8u;
+    const device uint4* keys = reinterpret_cast<const device uint4*>(k_pool);
+    const device uint4* values = reinterpret_cast<const device uint4*>(v_pool);
+    threadgroup bfloat* staged_k = reinterpret_cast<threadgroup bfloat*>(data_k);
+    threadgroup bfloat* staged_v = reinterpret_cast<threadgroup bfloat*>(data_v);
 
-    // Load Q [8, 256] for the 8 GQA query heads `kvh*8 + 0..7` into SRAM
-    const device bfloat* q_base = q_in + (ulong(m) * 16ul + ulong(kvh * 8u)) * 256ul;
-    for (uint idx = tid; idx < 8u * 256u; idx += 128u) {
-        tg_q[idx] = q_base[idx];
-    }
-    if (tid < 8u) {
-        tg_m_max[tid] = -INFINITY;
-        tg_l_sum[tid] = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint m = tg_pos.y * 4u; m < min(params.M, tg_pos.y * 4u + 4u); ++m) {
+        const SfTokenRowMeta meta = row_meta[m];
+        const device int32_t* slot_pt = page_table + ulong(uint(meta.slot_id)) * pool_cfg.y;
+        const uint query_end = uint(max(0, meta.seq_pos + 1));
+        const uint completed = query_end >> 2;
+        const uint budget = max(1u, params.topk_blocks);
+        const bool sparse = ((cfg_flags & 2u) != 0u) && (completed > budget);
+        const uint total = sparse ? budget * 4u + (query_end & 3u) : query_end;
 
-    // Each of the 4 SIMD-groups (`simd_gid = 0..3`) owns 64 output dims (`8` 8x8 FP32 matrix tiles)
-    simdgroup_matrix<float, 8, 8> o_acc[8];
-    for (uint t = 0u; t < 8u; ++t) {
-        o_acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    }
-    const uint my_row = sf_g15d_row(simd_lid); // 0..7 Q-head row owned by this lane!
+        const ulong base = ulong(m) * 4096ul + kvh * 2048u;
+        simdgroup_matrix<bfloat, 8, 8> q[16];
+        simdgroup_matrix<float, 8, 8> acc[8];
+        #pragma unroll
+        for (uint d = 0; d < 16u; ++d)
+            simdgroup_load(q[d], q_in + base + d_half + d * 8u, 256ul);
+        #pragma unroll
+        for (uint d = 0; d < 8u; ++d)
+            acc[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        float max_score = -INFINITY;
+        float sum = 0.0f;
 
-    const SfTokenRowMeta meta = row_meta[m];
-    const device int32_t* slot_pt = page_table + ulong(uint(meta.slot_id)) * ulong(pt_stride);
+        for (uint idx = 0; idx < total; idx += 16u) {
+            const uint logical = idx + key;
+            int pos = int(logical);
+            if (logical >= total) {
+                pos = -1;
+            } else if (sparse && logical < budget * 4u) {
+                const int blk = selected_blocks[ulong(m) * budget + (logical >> 2u)];
+                pos = (blk >= 0 && uint(blk) < completed) ? blk * 4 + int(logical & 3u) : -1;
+            } else if (sparse) {
+                pos = int(completed * 4u + logical - budget * 4u);
+            }
+            const int pg = pos >= 0 ? slot_pt[uint(pos) / page_toks] : -1;
+            const ulong src = sf_qsa_kv_offset(uint(max(0, pg)), params.layer_ord,
+                uint(max(0, pos)) % page_toks, kvh, num_layers, page_toks, 0u, cfg_flags) / 8ul;
+            if (dim == 0u) valid[key] = uint(pg >= 0);
+            #pragma unroll
+            for (uint i = dim; i < 32u; i += 8u) {
+                data_k[key * 33u + i] = pg >= 0 ? keys[src + i] : uint4(0);
+                data_v[key * 33u + i] = pg >= 0 ? values[src + i] : uint4(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint query_end      = uint(max(0, meta.seq_pos + 1));
-    const uint completed_blks = query_end >> 2;
-    const uint topk_blks      = max(1u, params.topk_blocks);
-    const bool use_sparse     = ((cfg_flags & 2u) != 0u) && (completed_blks > topk_blks);
-    const uint tail_start     = completed_blks * 4u;
-    const uint tail_len       = query_end - tail_start;
-    const uint total_keys     = use_sparse ? (topk_blks * 4u + tail_len) : query_end;
-    const uint total_tiles    = (total_keys + 15u) >> 4;
+            simdgroup_matrix<float, 8, 8> s = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma unroll
+            for (uint d = 0; d < 16u; ++d) {
+                simdgroup_matrix<bfloat, 8, 8> kt;
+                simdgroup_load(kt, staged_k + k_half * 264u + d_half + d * 8u, 264u, ulong2(0,0), true);
+                simdgroup_multiply_accumulate(s, q[d], kt, s);
+            }
+            simdgroup_store(s, parts + d_half + k_half, 16u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // `simd_gid` decomposition for Q[8, 256] @ K[16, 256]^T:
-    //   col_half = simd_gid >> 1 (0 -> keys 0..7, 1 -> keys 8..15)
-    //   d_half   = simd_gid & 1u (0 -> dims 0..127, 1 -> dims 128..255)
-    const uint col_half = simd_gid >> 1;
-    const uint d_half   = simd_gid & 1u;
-
-    for (uint tile = 0u; tile < total_tiles; ++tile) {
-        const uint idx0 = tile * 16u;
-        if (tid < 16u) {
-            const uint ltok = idx0 + tid;
-            int32_t kpos = -1;
-            if (ltok < total_keys) {
-                if (!use_sparse) {
-                    kpos = int32_t(ltok);
-                } else if (ltok < topk_blks * 4u) {
-                    const int32_t blk = selected_blocks[ulong(m) * ulong(topk_blks) + ulong(ltok >> 2)];
-                    if (blk >= 0 && uint(blk) < completed_blks) {
-                        kpos = blk * 4 + int32_t(ltok & 3u);
-                    }
-                } else {
-                    kpos = int32_t(tail_start + (ltok - topk_blks * 4u));
+            float scores[2][2];
+            float tile_max = -INFINITY;
+            #pragma unroll
+            for (uint b = 0u; b < 2u; ++b) {
+                #pragma unroll
+                for (uint t = 0u; t < 2u; ++t) {
+                    const uint c = b * 8u + col + t;
+                    const uint i = row * 16u + c;
+                    const float v = (parts[i] + parts[128u + i]) * params.attn_scale;
+                    scores[b][t] = valid[c] ? v : -INFINITY;
+                    tile_max = max(tile_max, scores[b][t]);
                 }
             }
-            tg_kpos[tid] = kpos;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 128 threads load 16 keys x 256 dims = 4096 BF16s (8 threads/key, 32 BF16s/thread)
-        const uint key_i = tid >> 3;         // 0..15
-        const uint dim_i = (tid & 7u) * 32u; // 0..224
-        const int32_t kp = tg_kpos[key_i];
-        if (kp >= 0) {
-            const uint lpg = uint(kp) / page_toks;
-            const uint tip = uint(kp) % page_toks;
-            const int32_t ppg = slot_pt[lpg];
-            const ulong kv_off = sf_qsa_kv_offset(
-                uint(max(0, ppg)), params.layer_ord, tip, kvh, num_layers, page_toks, 0u, cfg_flags) + dim_i;
-            for (uint u = 0u; u < 32u; ++u) {
-                tg_k[key_i * 256u + dim_i + u] = (ppg >= 0) ? k_pool[kv_off + u] : bfloat(0.0f);
-                tg_v[key_i * 256u + dim_i + u] = (ppg >= 0) ? v_pool[kv_off + u] : bfloat(0.0f);
-            }
-        } else {
-            for (uint u = 0u; u < 32u; ++u) {
-                tg_k[key_i * 256u + dim_i + u] = bfloat(0.0f);
-                tg_v[key_i * 256u + dim_i + u] = bfloat(0.0f);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Hardware MMA: S_half [8, 8] = sum_{kd=0..15} Q[:, d_half*128 + kd*8] * K[col_half*8, d_half*128 + kd*8]^T
-        simdgroup_matrix<float, 8, 8> s_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        for (uint kd = 0u; kd < 16u; ++kd) {
-            simdgroup_matrix<bfloat, 8, 8> q_mat;
-            simdgroup_matrix<bfloat, 8, 8> kt_mat;
-            const uint d_off = d_half * 128u + kd * 8u;
-            simdgroup_load(q_mat,  tg_q + d_off,                       256ul);
-            simdgroup_load(kt_mat, tg_k + (col_half * 8u) * 256u + d_off, 256ul, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(s_acc, q_mat, kt_mat, s_acc);
-        }
-        simdgroup_store(s_acc, tg_s_part + d_half * 128u + col_half * 8u, 16ul);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // SIMD-group 0 (`tid < 32`, 4 lanes per Q-head row `r = tid >> 2`) combines D-halves & runs online softmax!
-        if (tid < 32u) {
-            const uint r   = tid >> 2;   // 0..7
-            const uint sub = tid & 3u;   // 0..3 -> 4 cols per lane (`c = sub*4 .. +3`)
-            float s_vals[4];
-            float local_max = -INFINITY;
-            for (uint u = 0u; u < 4u; ++u) {
-                const uint c = sub * 4u + u;
-                if (tg_kpos[c] >= 0) {
-                    const float sc = (tg_s_part[r * 16u + c] + tg_s_part[128u + r * 16u + c]) * params.attn_scale;
-                    s_vals[u] = sc;
-                    local_max = max(local_max, sc);
-                } else {
-                    s_vals[u] = -INFINITY;
+            tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1u));
+            tile_max = max(tile_max, simd_shuffle_xor(tile_max, 8u));
+            const float next_max = max(max_score, tile_max);
+            const float alpha = max_score == -INFINITY ? 0.0f : exp(max_score - next_max);
+            max_score = next_max;
+            simdgroup_matrix<bfloat, 8, 8> prob[2];
+            float ps[2][2];
+            #pragma unroll
+            for (uint b = 0u; b < 2u; ++b) {
+                #pragma unroll
+                for (uint t = 0u; t < 2u; ++t) {
+                    const float sc = scores[b][t];
+                    ps[b][t] = sc > -INFINITY ? exp(sc - next_max) : 0.0f;
+                    prob[b].thread_elements()[t] = bfloat(ps[b][t]);
                 }
             }
-            float row_max = max(local_max, simd_shuffle_xor(local_max, 1u));
-            row_max       = max(row_max,   simd_shuffle_xor(row_max,   2u));
-
-            const float old_max = tg_m_max[r];
-            const float new_max = max(old_max, row_max);
-            const float alpha   = (old_max == -INFINITY) ? 0.0f : exp(old_max - new_max);
-
-            float p_sum = 0.0f;
-            for (uint u = 0u; u < 4u; ++u) {
-                const uint c = sub * 4u + u;
-                const float p = (s_vals[u] > -INFINITY && new_max > -INFINITY) ? exp(s_vals[u] - new_max) : 0.0f;
-                tg_p[r * 16u + c] = bfloat(p);
-                p_sum += p;
+            // Sum consecutive groups of four probabilities in FP32, then
+            // reduce adjacent groups and halves in that order.
+            const bool odd = (simd_lid & 1u) != 0u;
+            const float x = simd_shuffle_xor(odd ? ps[0][0] : ps[1][0], 1u);
+            const float y = simd_shuffle_xor(odd ? ps[0][1] : ps[1][1], 1u);
+            float tile_sum = odd ? ((x + y) + ps[1][0]) + ps[1][1]
+                                 : ((ps[0][0] + ps[0][1]) + x) + y;
+            tile_sum += simd_shuffle_xor(tile_sum, 8u);
+            tile_sum += simd_shuffle_xor(tile_sum, 1u);
+            sum = fma(sum, alpha, tile_sum);
+            #pragma unroll
+            for (uint d = 0; d < 8u; ++d) {
+                acc[d].thread_elements()[0] *= alpha;
+                acc[d].thread_elements()[1] *= alpha;
+                #pragma unroll
+                for (uint b = 0; b < 2u; ++b) {
+                    simdgroup_matrix<bfloat, 8, 8> v;
+                    simdgroup_load(v, staged_v + b * 8u * 264u + simd_gid * 64u + d * 8u, 264u);
+                    simdgroup_multiply_accumulate(acc[d], prob[b], v, acc[d]);
+                }
             }
-            p_sum += simd_shuffle_xor(p_sum, 1u);
-            p_sum += simd_shuffle_xor(p_sum, 2u);
-
-            if (sub == 0u) {
-                tg_alpha[r] = alpha;
-                tg_m_max[r] = new_max;
-                tg_l_sum[r] = fma(tg_l_sum[r], alpha, p_sum);
-            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // In-register `O_acc` rescaling via exact `applegpu_g15d` `my_row` mapping (0 SRAM spill!)
-        const float a_row = tg_alpha[my_row];
-        for (uint t = 0u; t < 8u; ++t) {
-            o_acc[t].thread_elements()[0] *= a_row;
-            o_acc[t].thread_elements()[1] *= a_row;
+        const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+        #pragma unroll
+        for (uint d = 0; d < 8u; ++d) {
+            const ulong dst = base + row * 256u + simd_gid * 64u + d * 8u + col;
+            const bfloat2 gate = *reinterpret_cast<const device bfloat2*>(q_gate_in + dst);
+            const float o0 = acc[d].thread_elements()[0] * inv_sum;
+            const float o1 = acc[d].thread_elements()[1] * inv_sum;
+            *reinterpret_cast<device bfloat2*>(out + dst) =
+                bfloat2(bfloat(o0 * sf_sigmoid(float(gate.x))), bfloat(o1 * sf_sigmoid(float(gate.y))));
         }
-
-        // Hardware MMA: O_acc[:, simd_gid*64 .. +63] += P[8, 16] @ V[16, simd_gid*64 .. +63]
-        for (uint ks = 0u; ks < 2u; ++ks) {
-            simdgroup_matrix<bfloat, 8, 8> p_mat;
-            simdgroup_load(p_mat, tg_p + ks * 8u, 16ul);
-            for (uint t = 0u; t < 8u; ++t) {
-                simdgroup_matrix<bfloat, 8, 8> v_mat;
-                simdgroup_load(v_mat, tg_v + (ks * 8u) * 256u + simd_gid * 64u + t * 8u, 256ul);
-                simdgroup_multiply_accumulate(o_acc[t], p_mat, v_mat, o_acc[t]);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    // Normalize by `1 / l_sum[my_row]`, store `[8, 256]` into `tg_k` (reused as FP32/BF16 staging),
-    // apply `sf_sigmoid(Q_gate)`, and write coalesced `[M, 4096]` BF16!
-    const float inv_l = (tg_l_sum[my_row] > 0.0f) ? (1.0f / tg_l_sum[my_row]) : 0.0f;
-    threadgroup float* tg_out_f32 = reinterpret_cast<threadgroup float*>(tg_k); // 8*256*4B = 8 KiB fits inside tg_k+tg_v!
-    for (uint t = 0u; t < 8u; ++t) {
-        o_acc[t].thread_elements()[0] *= inv_l;
-        o_acc[t].thread_elements()[1] *= inv_l;
-        simdgroup_store(o_acc[t], tg_out_f32 + simd_gid * 64u + t * 8u, 256ul);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const ulong out_base = (ulong(m) * 16ul + ulong(kvh * 8u)) * 256ul;
-    for (uint idx = tid; idx < 8u * 256u; idx += 128u) {
-        const float sdpa_val = tg_out_f32[idx];
-        const float gate_val = sf_sigmoid(float(q_gate_in[out_base + idx]));
-        out[out_base + idx]  = bfloat(sdpa_val * gate_val);
     }
 }
 

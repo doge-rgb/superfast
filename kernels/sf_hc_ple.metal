@@ -62,8 +62,8 @@
 //    - `[[buffer(11)]]` `constant SfHcParams& p`, `[[buffer(12)]]` `constant SfHcWeightMeta& wm`
 //
 // 5) `sf_hc_inject_add`: Post-branch residual `H[m, s*2048 + d] += branch[m, d] * inj_w[m, s]` (`s = 0..3`)
-//                        + fused zero-cost DFlash2 `stream_mean` tap capture (`0.25f * sum_{s=0..3} H_out[s]`)
-//                        into `tap_out [M, 5, 2048]` (`[M, 10240]`) when `p.capture_slot < 5` (MLP HC on `L in {19,23,27,31,35}`)!
+//                        with optional `stream_mean` output for Exp-model fixtures.
+//                        Qwen4 MoE takes its taps from the next attention mix.
 //    - Grid: `(8, M, 1)`, Threads/TG: `(256, 1, 1)`
 //    - `[[buffer(0)]]` `device bfloat*       H`       `[M, 8192]` (in-place update!)
 //    - `[[buffer(1)]]` `device const bfloat* branch`  `[M, 2048]`
@@ -269,10 +269,10 @@ kernel void sf_hc_norm_8192(
                        sf_apply_rmsnorm_zero_centered(x1.w, w1.w, inv_rms));
 }
 
-// Q4_G64 narrow HC projections. Splitting a long K=8192 over four SIMD
+// BF16 and Q4_G64 narrow HC projections. Splitting a long K=8192 over four SIMD
 // groups keeps enough threadgroups resident even for a single 4-row tile.
 // The extra four columns compute the injection gate in the same dispatch.
-kernel void sf_hc_down_split_q4_g64(
+kernel void sf_hc_down_split(
     device const bfloat4* u        [[buffer(0)]],
     device const uint*    w_down   [[buffer(1)]],
     device const bfloat2* sb_down  [[buffer(2)]],
@@ -281,6 +281,7 @@ kernel void sf_hc_down_split_q4_g64(
     device bfloat*        low_rank [[buffer(5)]],
     device float*         inj_out  [[buffer(6)]],
     constant SfHcParams&  p        [[buffer(7)]],
+    constant SfHcWeightMeta& wm    [[buffer(8)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -294,6 +295,17 @@ kernel void sf_hc_down_split_q4_g64(
     device const bfloat2* sb = (down ? sb_down : sb_inj) + n * 128u;
     float acc[4] = {};
     for (uint k = tid; k < 1024u; k += 128u) {
+        if (wm.down_bits == 16u) {
+            device const bfloat4* row = reinterpret_cast<device const bfloat4*>(down ? w_down : w_inj)
+                                      + n * 2048u + 2u * k;
+            const float4 a = float4(row[0]), b = float4(row[1]);
+            #pragma unroll
+            for (uint j = 0; j < 4u; ++j) {
+                const uint i = min(p.M - 1u, m + j) * 2048u + 2u * k;
+                acc[j] += dot(float4(u[i]), a) + dot(float4(u[i+1]), b);
+            }
+            continue;
+        }
         const uint q = w[k];
         const float2 s = float2(sb[k >> 3]);
         const uint4 shift = uint4(0, 4, 8, 12);
@@ -559,7 +571,7 @@ kernel void sf_hc_mix_and_inject(
 }
 
 // Post-branch residual update: `H[m, s*2048 + d] += branch[m, d] * inj_w[m, s]` (`s = 0..3`)
-// + fused zero-cost DFlash2 `stream_mean` tap capture (`docs/qwen4_spec.md` §10.1)!
+// The optional stream mean is only for the older Exp convention.
 kernel void sf_hc_inject_add(
     device bfloat*       H       [[buffer(0)]],
     device const bfloat* branch  [[buffer(1)]],

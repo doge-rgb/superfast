@@ -1,0 +1,56 @@
+{
+ "label": "superfast-4bit-dflash2-tree",
+ "time": "2026-12-27T01:50:34",
+ "engine": "superfast",
+ "model": "qwen4-unbound-4bit-dflash2",
+ "server": {
+  "engine": "superfast",
+  "alias": "qwen4-unbound-4bit-dflash2",
+  "think_off": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "think_can_be_off": true
+ },
+ "answers": [
+  {
+   "q": "17 乘以 23 等于多少？只回答数字。",
+   "answer": "391",
+   "thinking_chars": 0,
+   "think_tags": [],
+   "finish": "stop",
+   "seconds": 0.07,
+   "ok": true
+  },
+  {
+   "q": "What is the capital of France? Answer with one word.",
+   "answer": "Paris",
+   "thinking_chars": 0,
+   "think_tags": [],
+   "finish": "stop",
+   "seconds": 0.05,
+   "ok": true
+  },
+  {
+   "q": "中国的首都是哪里？只回答城市名。",
+   "answer": "北京",
+   "thinking_chars": 0,
+   "think_tags": [],
+   "finish": "stop",
+   "seconds": 0.05,
+   "ok": true
+  }
+ ],
+ "ok": true,
+ "stream": {
+  "ttft": 0.050204416998894885,
+  "decode_tps": 126.08781128110195,
+  "completion_tokens": 256,
+  "draft_n": null,
+  "draft_accepted": null,
+  "reasoning_chunks": 0,
+  "content_chunks": 246,
+  "error": null
+ }
+}

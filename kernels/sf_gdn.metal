@@ -67,7 +67,9 @@
 //      [[buffer(11)]] constant SfGdnParams&        params
 //
 // 3) `sf_gdn_commit`
-//    Post-verify accepted-path commit (< 5 us): zero-barrier, 100% 128B-cacheline-coalesced!
+//    Post-verify accepted-path commit. With pad2 bit 31 set, buffers 0..4
+//    contain per-layer slabs of M rows. Bit i selects the unfused QKV stride
+//    for layer i. A single-layer dispatch can still bind individual views.
 //    Commits `accepted_rows[0..K_acc-1]` for each active slot into `S_committed` (`gid.x = 0..127`
 //    -> `hv = gid.x >> 2, dv_tile = gid.x & 3`, 32 Dv rows/TG = 4 Dv rows per SIMD-group, 100%
 //    coalesced `dk = j*32 + simd_lid`) and updates the 3-token `gdn_conv_pool` (`gid.x = 128`)!
@@ -86,22 +88,13 @@
 //      [[buffer(9)]]  device bfloat*               gdn_conv_pool [max_slots, 30, 3, 8192]
 //      [[buffer(10)]] constant SfGdnParams&        params        (pad0=ld_qkv, pad1=acc_stride)
 //
-// 4) `sf_gdn_prefill_chunk`
-//    Fast chunked (`C=16` SRAM-tiled float Q/K, 512 threads = 16 SIMD-groups/TG, 4 lanes/Dv row
-//    holding 32 FP32 state elements/lane in registers, 0 inner-loop barriers + 1-SG/token fused
-//    1-centered gated RMSNorm) prefill across `L = params.M` contiguous tokens for slot
-//    `slot_id = params.pad2` (run `sf_gdn_prep` with `mode == 3, pad2 = slot_id` right before!).
-//      Grid:        threadgroups = (32, 1, 1), threads_per_threadgroup = (512, 1, 1)
-//      [[buffer(0)]]  const device bfloat*         q_norm_in     [L, 16, 128]
-//      [[buffer(1)]]  const device bfloat*         k_norm_in     [L, 16, 128]
-//      [[buffer(2)]]  const device bfloat*         v_prep_in     [L, 32, 128]
-//      [[buffer(3)]]  const device float*          g_in          [L, 32]
-//      [[buffer(4)]]  const device float*          beta_in       [L, 32]
-//      [[buffer(5)]]  const device bfloat*         z_in          [L, ld_z]
-//      [[buffer(6)]]  const device bfloat*         norm_weight   [128] BF16 (1-centered!)
-//      [[buffer(7)]]  device float*                gdn_state_pool[max_slots, 30, 32, 128, 128]
-//      [[buffer(8)]]  device bfloat*               out           [L, 4096]
-//      [[buffer(9)]]  constant SfGdnParams&        params        (M=L, pad1=ld_z, pad2=slot_id)
+// 4) `sf_gdn_prefill_chunk` runs a linear chain for one slot (params.pad2).
+//    Mode 3 writes the final recurrent state. Verify leaves it for commit.
+//    Grid (32, 4, 1), 128 threads per group. Buffers 0..4 are Q, K, V, G and beta.
+//    Buffer 7 holds FP32 recurrent state. Buffer 8 holds FP32 [M, 4096] output.
+//    `sf_gdn_prefill_norm` applies gated RMSNorm with grid (4, M, 1), 256 threads.
+//    Buffer 0 receives that FP32 output, 5 is Z [M, pad1], 6 is the norm weight,
+//    and 8 is BF16 output [M, 4096]. Both kernels use SfGdnParams at buffer 9.
 // ============================================================================
 
 #include "sf_common.h"
@@ -545,8 +538,15 @@ kernel void sf_gdn_commit(
     const uint acc_stride = (params.pad1 > 0u) ? params.pad1 : 64u;
     const device int32_t* acc_ptr = accepted_rows + ulong(seq_idx) * ulong(acc_stride);
 
+    // Bit 31 selects layer-major verify slabs. Each low bit marks a
+    // layer whose actual QKV row is narrower than the allocated pitch.
+    // Single-layer callers may still bind one slice and set pad0 directly.
+    const bool layered = (params.pad2 & 0x80000000u) != 0u;
+    const uint row_base = layered ? layer_ord * params.M : 0u;
     if (blk == 128u) {
-        const ulong ld_qkv  = (params.pad0 > 0u) ? ulong(params.pad0) : ulong(kGdnConvDim);
+        const bool narrow = layered && (params.pad2 & (1u << layer_ord)) != 0u;
+        const ulong ld_qkv = narrow || !params.pad0 ? kGdnConvDim : params.pad0;
+        qkv_raw_in += ulong(row_base) * params.pad0;
         const ulong cs_base = sf_gdn_conv_base(slot_id, layer_ord);
 
         for (uint c = tid; c < kGdnConvDim; c += 256u) {
@@ -586,7 +586,7 @@ kernel void sf_gdn_commit(
     }
 
     for (uint step = 0u; step < K_acc; ++step) {
-        const uint m = uint(acc_ptr[step]);
+        const uint m = row_base + uint(acc_ptr[step]);
         const device bfloat* kp = k_norm_in + (ulong(m) * 16ul + ulong(hk)) * 128ul;
         const float k0 = float(kp[0u  + simd_lid]);
         const float k1 = float(kp[32u + simd_lid]);
@@ -618,146 +618,95 @@ kernel void sf_gdn_commit(
 }
 
 // ============================================================================
-// 4. `sf_gdn_prefill_chunk`: Fast Chunk-16 SRAM-Tiled Register Prefill
-//    Grid: (32, 1, 1) threadgroups of (512, 1, 1) threads
-//    512 threads = 16 SIMD-groups; 4 lanes per Dv row (32 FP32 state elements/lane),
-//    8 Dv rows per SIMD-group -> all 128 Dv rows resident in registers!
-//    Processes chunks of C=16 tokens with 0 inner-loop barriers, then 1 SIMD-group
-//    per token applies fused 1-centered Gated RMSNorm with 0 extra barriers!
+// 4. GDN prefill. The state update is independent for each value channel.
+// Four threadgroups per head allow the recurrence to occupy both GPU dies.
+// Keep the former four-way dot product order, including the two XOR sums.
 // ============================================================================
 kernel void sf_gdn_prefill_chunk(
-    const device bfloat*  q_norm_in      [[buffer(0)]],
-    const device bfloat*  k_norm_in      [[buffer(1)]],
-    const device bfloat*  v_prep_in      [[buffer(2)]],
-    const device float*   g_in           [[buffer(3)]],
-    const device float*   beta_in        [[buffer(4)]],
-    const device bfloat*  z_in           [[buffer(5)]],
-    const device bfloat*  norm_weight    [[buffer(6)]],
-    device float*         gdn_state_pool [[buffer(7)]],
-    device bfloat*        out            [[buffer(8)]],
-    constant SfGdnParams& params         [[buffer(9)]],
-    uint3                 tg_pos         [[threadgroup_position_in_grid]],
-    uint                  tid            [[thread_index_in_threadgroup]],
-    uint                  simd_gid       [[simdgroup_index_in_threadgroup]],
-    uint                  simd_lid       [[thread_index_in_simdgroup]]
+    const device bfloat4* q        [[buffer(0)]],
+    const device bfloat4* k        [[buffer(1)]],
+    const device bfloat*  v        [[buffer(2)]],
+    const device float*   g        [[buffer(3)]],
+    const device float*   beta     [[buffer(4)]],
+    device float4*        state    [[buffer(7)]],
+    device float*         y        [[buffer(8)]],
+    constant SfGdnParams& p        [[buffer(9)]],
+    uint2                 tg       [[threadgroup_position_in_grid]],
+    uint                  tid      [[thread_index_in_threadgroup]]
 ) {
-    // Threadgroup SRAM: 8192 + 8192 + 8192 + 128 = 24,704 B (< 32 KiB!)
-    threadgroup float tg_q[16 * 128];
-    threadgroup float tg_k[16 * 128];
-    threadgroup float tg_y[16 * 128];
-    threadgroup float tg_g[16];
-    threadgroup float tg_b[16];
+    constexpr uint Lanes = 4u;
+    constexpr uint Vectors = 32u / Lanes;
+    const uint hv = tg.x;
+    const uint channel = tg.y * 32u + tid / Lanes;
+    const uint part = tid % Lanes;
+    const uint qk = (hv >> 1u) * 32u + part * Vectors;
+    const uint elem = hv * 128u + channel;
+    const ulong base = sf_gdn_state_offset(p.pad2, p.layer_ord, hv) / 4ul
+                     + channel * 32u + part * Vectors;
+    float4 s[Vectors];
+    #pragma unroll
+    for (uint j = 0; j < Vectors; ++j) s[j] = state[base + j];
 
-    const uint hv = tg_pos.x; // 0..31
-    if (hv >= kGdnNumValHeads || tid >= 512u || params.M == 0u) return;
+    for (uint m = 0; m < p.M; ++m) {
+        const float decay = g[m * 32u + hv];
+        const float gain = beta[m * 32u + hv];
+        const float value = float(v[m * 4096u + elem]);
+        const uint in = m * 512u + qk;
+        float4 key[Vectors];
+        float kv = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < Vectors; ++j) {
+            key[j] = float4(k[in + j]);
+            s[j] *= decay;
+            #pragma unroll
+            for (uint t = 0; t < 4u; ++t) kv = fma(s[j][t], key[j][t], kv);
+        }
+        #pragma unroll
+        for (uint stride = 1u; stride < Lanes; stride <<= 1u)
+            kv += simd_shuffle_xor(kv, stride);
+        const float delta = (value - kv) * gain;
 
-    const uint L       = params.M;
-    const uint hk      = hv >> 1;
-    const uint slot_id = params.pad2;
-    const ulong ld_z   = (params.pad1 > 0u) ? ulong(params.pad1) : 4096ul;
-
-    // 4 lanes per Dv row (lane_k = 0..3 owns 32 contiguous Dk cols), 8 Dv rows per SIMD-group
-    const uint lane_k = simd_lid & 3u;
-    const uint row_sg = simd_lid >> 2; // 0..7
-    const uint dv     = simd_gid * 8u + row_sg; // 0..127
-    const uint dk_off = lane_k * 32u;
-
-    device float* s_ptr = gdn_state_pool
-                        + sf_gdn_state_offset(slot_id, params.layer_ord, hv)
-                        + ulong(dv) * 128ul + ulong(dk_off);
-    float s_reg[32];
-    for (uint j = 0u; j < 32u; j += 4u) {
-        const float4 v4 = *reinterpret_cast<const device float4*>(s_ptr + j);
-        s_reg[j + 0u] = v4.x;
-        s_reg[j + 1u] = v4.y;
-        s_reg[j + 2u] = v4.z;
-        s_reg[j + 3u] = v4.w;
+        float result = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < Vectors; ++j) {
+            const float4 query = float4(q[in + j]);
+            s[j] = fma(float4(delta), key[j], s[j]);
+            #pragma unroll
+            for (uint t = 0; t < 4u; ++t) result = fma(s[j][t], query[t], result);
+        }
+        #pragma unroll
+        for (uint stride = 1u; stride < Lanes; stride <<= 1u)
+            result += simd_shuffle_xor(result, stride);
+        if (part == 0u) y[m * 4096u + elem] = result;
     }
-
-    // Preload 4 norm weights per lane for the 1-SG-per-token fused RMSNorm phase
-    const uint norm_d0 = simd_lid * 4u;
-    const bfloat nw0 = norm_weight[norm_d0 + 0u];
-    const bfloat nw1 = norm_weight[norm_d0 + 1u];
-    const bfloat nw2 = norm_weight[norm_d0 + 2u];
-    const bfloat nw3 = norm_weight[norm_d0 + 3u];
-
-    for (uint t0 = 0u; t0 < L; t0 += 16u) {
-        const uint C = min(16u, L - t0);
-        const uint total_qk = C * 128u;
-
-        // Cooperative chunk prefetch of Q, K (pre-cast to float!) and gates into SRAM
-        for (uint idx = tid; idx < total_qk; idx += 512u) {
-            const uint c = idx >> 7;
-            const uint d = idx & 127u;
-            const ulong qk_idx = (ulong(t0 + c) * 16ul + ulong(hk)) * 128ul + ulong(d);
-            tg_q[idx] = float(q_norm_in[qk_idx]);
-            tg_k[idx] = float(k_norm_in[qk_idx]);
-        }
-        if (tid < C) {
-            const ulong gb_idx = ulong(t0 + tid) * 32ul + ulong(hv);
-            tg_g[tid] = g_in[gb_idx];
-            tg_b[tid] = beta_in[gb_idx];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Zero-barrier inner loop over C <= 16 tokens
-        for (uint c = 0u; c < C; ++c) {
-            const float gt = tg_g[c];
-            const float bt = tg_b[c];
-            const float vt = float(v_prep_in[(ulong(t0 + c) * 32ul + ulong(hv)) * 128ul + ulong(dv)]);
-            const threadgroup float* kc_ptr = tg_k + c * 128u + dk_off;
-            const threadgroup float* qc_ptr = tg_q + c * 128u + dk_off;
-
-            float kv_part = 0.0f;
-            for (uint j = 0u; j < 32u; ++j) {
-                s_reg[j] *= gt;
-                kv_part = fma(s_reg[j], kc_ptr[j], kv_part);
-            }
-            kv_part += simd_shuffle_xor(kv_part, 1u);
-            kv_part += simd_shuffle_xor(kv_part, 2u);
-
-            const float delta = (vt - kv_part) * bt;
-
-            float y_part = 0.0f;
-            for (uint j = 0u; j < 32u; ++j) {
-                s_reg[j] = fma(delta, kc_ptr[j], s_reg[j]);
-                y_part   = fma(s_reg[j], qc_ptr[j], y_part);
-            }
-            y_part += simd_shuffle_xor(y_part, 1u);
-            y_part += simd_shuffle_xor(y_part, 2u);
-
-            if (lane_k == 0u) {
-                tg_y[c * 128u + dv] = y_part;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Parallel fused 1-centered Gated RMSNorm: SIMD-group `c = simd_gid` owns token `t0 + c`!
-        if (simd_gid < C) {
-            const uint c = simd_gid;
-            const float y0 = tg_y[c * 128u + norm_d0 + 0u];
-            const float y1 = tg_y[c * 128u + norm_d0 + 1u];
-            const float y2 = tg_y[c * 128u + norm_d0 + 2u];
-            const float y3 = tg_y[c * 128u + norm_d0 + 3u];
-
-            const float sq = fma(y0, y0, fma(y1, y1, fma(y2, y2, y3 * y3)));
-            const float inv_rms = rsqrt(simd_sum(sq) * (1.0f / 128.0f) + params.eps);
-
-            const ulong z_base = ulong(t0 + c) * ld_z + ulong(hv) * 128ul + ulong(norm_d0);
-            const ulong o_base = ulong(t0 + c) * 4096ul + ulong(hv) * 128ul + ulong(norm_d0);
-            out[o_base + 0u] = sf_apply_rmsnorm_gated(y0, z_in[z_base + 0u], nw0, inv_rms);
-            out[o_base + 1u] = sf_apply_rmsnorm_gated(y1, z_in[z_base + 1u], nw1, inv_rms);
-            out[o_base + 2u] = sf_apply_rmsnorm_gated(y2, z_in[z_base + 2u], nw2, inv_rms);
-            out[o_base + 3u] = sf_apply_rmsnorm_gated(y3, z_in[z_base + 3u], nw3, inv_rms);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.mode == 3u) {
+        #pragma unroll
+        for (uint j = 0; j < Vectors; ++j) state[base + j] = s[j];
     }
+}
 
-    // Store updated FP32 state S ONCE back to DRAM
-    for (uint j = 0u; j < 32u; j += 4u) {
-        *reinterpret_cast<device float4*>(s_ptr + j) =
-            float4(s_reg[j + 0u], s_reg[j + 1u], s_reg[j + 2u], s_reg[j + 3u]);
-    }
+// One SIMD group per (token, head), after the four value tiles finish.
+// The intermediate retains FP32 precision through the RMS reduction.
+kernel void sf_gdn_prefill_norm(
+    const device float4*  y      [[buffer(0)]],
+    const device bfloat*  z      [[buffer(5)]],
+    const device bfloat*  norm   [[buffer(6)]],
+    device bfloat*        out    [[buffer(8)]],
+    constant SfGdnParams& p      [[buffer(9)]],
+    uint2                 tg     [[threadgroup_position_in_grid]],
+    uint                  sg     [[simdgroup_index_in_threadgroup]],
+    uint                  lane   [[thread_index_in_simdgroup]]
+) {
+    const uint hv = tg.x * 8u + sg;
+    const uint d = lane * 4u;
+    const uint off = tg.y * 4096u + hv * 128u + d;
+    const uint z_base = tg.y * (p.pad1 ? p.pad1 : 4096u) + hv * 128u + d;
+    const float4 val = y[off >> 2u];
+    const float sq = fma(val.x, val.x, fma(val.y, val.y, fma(val.z, val.z, val.w * val.w)));
+    const float inv = rsqrt(simd_sum(sq) * (1.0f / 128.0f) + p.eps);
+    #pragma unroll
+    for (uint t = 0; t < 4u; ++t)
+        out[off + t] = sf_apply_rmsnorm_gated(val[t], z[z_base + t], norm[d + t], inv);
 }
 
 // In-place decode has exactly one row per active slot. Four lanes own a
