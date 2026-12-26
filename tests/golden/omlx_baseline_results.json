@@ -1,0 +1,348 @@
+{
+  "generated_at": "2026-12-26T14:41:59",
+  "machine": "Apple Mac Studio M3 Ultra (32-core CPU, 80-core GPU, 512 GiB RAM)",
+  "omlx_version": "0.8.9",
+  "isolated_port": 18004,
+  "downloads": {
+    "unbound_4bit": {
+      "path": "models/Qwen4-35B-A3B-Unbound-MLX-4bit",
+      "safetensors_count": 8,
+      "safetensors_bytes": 32645577730,
+      "safetensors_gib": 30.404,
+      "sha256_verification": {
+        "checked": 24,
+        "passed": 24,
+        "failed": []
+      }
+    },
+    "dflash2_unc": {
+      "path": "models/Qwen4-35B-A3B-Dflash2-Uncensored-Agent",
+      "safetensors_count": 1,
+      "safetensors_bytes": 790326352,
+      "safetensors_gib": 0.736,
+      "sha256_verification": {
+        "checked": 0,
+        "passed": 0,
+        "failed": []
+      }
+    }
+  },
+  "runs": {
+    "4bit_none": {
+      "spec_ab": {
+        "label": "4bit-none",
+        "story_median_tps": 153.0,
+        "story_median_ttft_s": 0.113,
+        "code_median_tps": 150.6,
+        "code_median_ttft_s": 0.231,
+        "runs": {
+          "story": [
+            {
+              "decode_tps": 152.45873721015468,
+              "tokens": 256,
+              "ttft": 0.11318079200009379,
+              "e2e": 1.786178459000439,
+              "error": null
+            },
+            {
+              "decode_tps": 152.9556123119091,
+              "tokens": 256,
+              "ttft": 0.12553958399985277,
+              "e2e": 1.7931300840000404,
+              "error": null
+            },
+            {
+              "decode_tps": 153.3185883299796,
+              "tokens": 256,
+              "ttft": 0.05866225000045233,
+              "e2e": 1.7222006669999246,
+              "error": null
+            }
+          ],
+          "code": [
+            {
+              "decode_tps": 148.8144113897358,
+              "tokens": 597,
+              "ttft": 0.3341218340001433,
+              "e2e": 4.339537542000471,
+              "error": null
+            },
+            {
+              "decode_tps": 152.34880120411032,
+              "tokens": 597,
+              "ttft": 0.12818074999995588,
+              "e2e": 4.040615457999593,
+              "error": null
+            }
+          ]
+        }
+      },
+      "bench": {
+        "decode": {
+          "1": {
+            "per_request_tps": 152.97,
+            "sum_tps": 152.97,
+            "wall_tps": 146.61,
+            "ttft_s": 0.119
+          },
+          "2": {
+            "per_request_tps": 111.06,
+            "sum_tps": 222.12,
+            "wall_tps": 196.6,
+            "ttft_s": 0.448
+          },
+          "4": {
+            "per_request_tps": 80.86,
+            "sum_tps": 323.44,
+            "wall_tps": 295.04,
+            "ttft_s": 0.452
+          },
+          "8": {
+            "per_request_tps": 48.92,
+            "sum_tps": 391.32,
+            "wall_tps": 348.48,
+            "ttft_s": 0.882
+          }
+        }
+      }
+    },
+    "4bit_mtp": {
+      "greedy_exact_match_vs_none": "8/8",
+      "spec_ab": {
+        "label": "4bit-mtp",
+        "story_median_tps": 144.0,
+        "story_median_ttft_s": 0.11,
+        "code_median_tps": 300.8,
+        "code_median_ttft_s": 0.224,
+        "runs": {
+          "story": [
+            {
+              "decode_tps": 131.5224666806592,
+              "tokens": 256,
+              "ttft": 0.11045179099983216,
+              "e2e": 2.0497439999999187,
+              "error": null
+            },
+            {
+              "decode_tps": 144.03794804125815,
+              "tokens": 256,
+              "ttft": 0.12249954200069624,
+              "e2e": 1.8931855420005377,
+              "error": null
+            },
+            {
+              "decode_tps": 146.89022591002583,
+              "tokens": 256,
+              "ttft": 0.05410045799999352,
+              "e2e": 1.7903851669998403,
+              "error": null
+            }
+          ],
+          "code": [
+            {
+              "decode_tps": 255.48527090977376,
+              "tokens": 597,
+              "ttft": 0.31087008399936167,
+              "e2e": 2.644002874999387,
+              "error": null
+            },
+            {
+              "decode_tps": 346.04401581187864,
+              "tokens": 597,
+              "ttft": 0.1370171250000567,
+              "e2e": 1.8596982499993828,
+              "error": null
+            }
+          ]
+        }
+      }
+    },
+    "4bit_dflash2": {
+      "drafter": "models/Qwen4-35B-A3B-Dflash2-Uncensored-Agent",
+      "greedy_exact_match_vs_none": "8/8",
+      "spec_ab": {
+        "label": "4bit-dflash2",
+        "story_median_tps": 143.5,
+        "story_median_ttft_s": 0.108,
+        "code_median_tps": 394.0,
+        "code_median_ttft_s": 0.219,
+        "runs": {
+          "story": [
+            {
+              "decode_tps": 143.5082630814682,
+              "tokens": 256,
+              "ttft": 0.10753504200056341,
+              "e2e": 1.8848782499999288,
+              "error": null
+            },
+            {
+              "decode_tps": 149.1895533767981,
+              "tokens": 256,
+              "ttft": 0.12577387500004988,
+              "e2e": 1.835347790999549,
+              "error": null
+            },
+            {
+              "decode_tps": 133.68448076876615,
+              "tokens": 256,
+              "ttft": 0.062593083000138,
+              "e2e": 1.9703959999997096,
+              "error": null
+            }
+          ],
+          "code": [
+            {
+              "decode_tps": 324.72973594046726,
+              "tokens": 597,
+              "ttft": 0.3095405419999224,
+              "e2e": 2.1453696669996134,
+              "error": null
+            },
+            {
+              "decode_tps": 463.2505693960344,
+              "tokens": 597,
+              "ttft": 0.12783037500048522,
+              "e2e": 1.4148236660003022,
+              "error": null
+            }
+          ]
+        }
+      },
+      "bench": {
+        "decode": {
+          "1": {
+            "per_request_tps": 171.39,
+            "sum_tps": 171.39,
+            "wall_tps": 163.64,
+            "ttft_s": 0.116
+          },
+          "2": {
+            "per_request_tps": 90.33,
+            "sum_tps": 180.66,
+            "wall_tps": 167.29,
+            "ttft_s": 0.163
+          },
+          "4": {
+            "per_request_tps": 75.91,
+            "sum_tps": 303.64,
+            "wall_tps": 275.27,
+            "ttft_s": 0.323
+          },
+          "8": {
+            "per_request_tps": 51.53,
+            "sum_tps": 412.28,
+            "wall_tps": 382.41,
+            "ttft_s": 0.52
+          }
+        },
+        "long_2000": {
+          "decode_tps": 168.94,
+          "ttft_s": 0.066,
+          "completion_tokens": 2000
+        },
+        "context": {
+          "7500": {
+            "prompt_tokens": 7551,
+            "read_s": 2.632,
+            "read_tps": 2869.0,
+            "decode_tps": 177.52,
+            "reask_ttft_s": 1.463,
+            "reask_cached_tokens": 4096
+          },
+          "29300": {
+            "prompt_tokens": 29353,
+            "read_s": 10.357,
+            "read_tps": 2834.1,
+            "decode_tps": 151.73,
+            "reask_ttft_s": 0.82,
+            "reask_cached_tokens": 28672
+          }
+        },
+        "cache_29300": {
+          "首次": {
+            "ttft_s": 10.326,
+            "prompt_tokens": 29358,
+            "cached_tokens": 0,
+            "decode_tps": 137.4
+          },
+          "同一问题再问": {
+            "ttft_s": 0.515,
+            "prompt_tokens": 29358,
+            "cached_tokens": 29353,
+            "decode_tps": 129.86
+          },
+          "换一个问题": {
+            "ttft_s": 0.633,
+            "prompt_tokens": 29355,
+            "cached_tokens": 28672,
+            "decode_tps": 96.21
+          },
+          "再换一个": {
+            "ttft_s": 0.423,
+            "prompt_tokens": 29357,
+            "cached_tokens": 29334,
+            "decode_tps": 116.36
+          },
+          "追加一轮对话": {
+            "ttft_s": 0.405,
+            "prompt_tokens": 29421,
+            "cached_tokens": 29353,
+            "decode_tps": 126.33
+          }
+        }
+      }
+    },
+    "bf16_dflash2": {
+      "model": "models/Qwen4-35B-A3B-Uncensored",
+      "drafter": "models/Qwen4-35B-A3B-DFlash2",
+      "spec_ab": {
+        "label": "bf16-dflash2",
+        "story_median_tps": 71.3,
+        "story_median_ttft_s": 0.139,
+        "code_median_tps": 150.7,
+        "code_median_ttft_s": 0.242,
+        "runs": {
+          "story": [
+            {
+              "decode_tps": 71.34728231217218,
+              "tokens": 256,
+              "ttft": 0.1473718329998519,
+              "e2e": 3.7218546669992065,
+              "error": null
+            },
+            {
+              "decode_tps": 71.8996999321221,
+              "tokens": 256,
+              "ttft": 0.1389139590000923,
+              "e2e": 3.6858362090006267,
+              "error": null
+            },
+            {
+              "decode_tps": 70.14064734912084,
+              "tokens": 256,
+              "ttft": 0.07430395800020051,
+              "e2e": 3.7101905829995303,
+              "error": null
+            }
+          ],
+          "code": [
+            {
+              "decode_tps": 120.4626250046326,
+              "tokens": 597,
+              "ttft": 0.34062825000000885,
+              "e2e": 5.289195165999445,
+              "error": null
+            },
+            {
+              "decode_tps": 180.99557817321872,
+              "tokens": 597,
+              "ttft": 0.1442169579995607,
+              "e2e": 3.437475583000378,
+              "error": null
+            }
+          ]
+        }
+      }
+    }
+  }
+}

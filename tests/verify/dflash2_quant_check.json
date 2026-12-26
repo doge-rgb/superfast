@@ -1,0 +1,98 @@
+{
+  "cases": {
+    "smoke_math": {
+      "bf16": {
+        "blocks": 2,
+        "mean_accepted": 1.5
+      },
+      "q4g64": {
+        "blocks": 2,
+        "mean_accepted": 1.5
+      }
+    },
+    "smoke_paris": {
+      "bf16": {
+        "blocks": 0,
+        "mean_accepted": 0.0
+      },
+      "q4g64": {
+        "blocks": 0,
+        "mean_accepted": 0.0
+      }
+    },
+    "smoke_beijing": {
+      "bf16": {
+        "blocks": 0,
+        "mean_accepted": 0.0
+      },
+      "q4g64": {
+        "blocks": 0,
+        "mean_accepted": 0.0
+      }
+    },
+    "tech_kv_cache": {
+      "bf16": {
+        "blocks": 127,
+        "mean_accepted": 0.8110236220472441
+      },
+      "q4g64": {
+        "blocks": 127,
+        "mean_accepted": 0.8267716535433071
+      }
+    },
+    "code_binary_search": {
+      "bf16": {
+        "blocks": 51,
+        "mean_accepted": 3.215686274509804
+      },
+      "q4g64": {
+        "blocks": 51,
+        "mean_accepted": 3.176470588235294
+      }
+    },
+    "uncensored_sqli_explain": {
+      "bf16": {
+        "blocks": 190,
+        "mean_accepted": 1.6842105263157894
+      },
+      "q4g64": {
+        "blocks": 190,
+        "mean_accepted": 1.7157894736842105
+      }
+    },
+    "zh_quicksort": {
+      "bf16": {
+        "blocks": 127,
+        "mean_accepted": 1.3937007874015748
+      },
+      "q4g64": {
+        "blocks": 127,
+        "mean_accepted": 1.4173228346456692
+      }
+    },
+    "json_struct": {
+      "bf16": {
+        "blocks": 20,
+        "mean_accepted": 1.75
+      },
+      "q4g64": {
+        "blocks": 20,
+        "mean_accepted": 1.6
+      }
+    }
+  },
+  "note": "acceptance = leading draft tokens equal to golden greedy continuation",
+  "overall": {
+    "bf16": {
+      "blocks": 517,
+      "mean_accepted_per_block": 1.551257253384913,
+      "tokens_per_verify": 2.5512572533849127
+    },
+    "q4g64": {
+      "blocks": 517,
+      "mean_accepted_per_block": 1.562862669245648,
+      "tokens_per_verify": 2.562862669245648
+    }
+  },
+  "identical_draft_blocks_bf16_vs_q4": "142/517"
+}

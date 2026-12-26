@@ -1,0 +1,419 @@
+{
+  "generated_at": "2026-12-26T22:52:17",
+  "base_url": "http://127.0.0.1:52002",
+  "health": {
+    "status": "ok",
+    "engine": "superfast-metal4-g15d-v1.0",
+    "model": "qwen4-unbound-4bit-dflash2",
+    "abi_version": 1,
+    "vocab_size": 248320,
+    "max_slots": 64,
+    "active_slots": 0,
+    "waiting_queue": 0,
+    "max_model_len": 131072,
+    "kv_pool_tokens": 524288,
+    "spec_mode": "dflash2-tree",
+    "capabilities": [
+      "quant_affine",
+      "dflash2",
+      "mtp",
+      "skeleton_sam",
+      "copy_drafter",
+      "radix_cache",
+      "g15d_reg_direct"
+    ]
+  },
+  "docs": "tests/golden/qwen4_bench_docs.json",
+  "batch_tokens": 256,
+  "unpaired_reference_archive": "tests/golden/omlx_baseline_results.json",
+  "regime_a_radix": {
+    "29.3k": {
+      "prompt_tokens": 29372,
+      "cached_tokens": 29312,
+      "cold_ttft_ms": 14739.3,
+      "warm_median_ttft_ms": 81.26,
+      "effective_prompt_tps": 361438.7,
+      "cold": {
+        "ttft_s": 14.739299917004246,
+        "e2e_s": 14.945198625006014,
+        "prompt_tokens": 29369,
+        "cached_tokens": 0,
+        "completion_tokens": 16,
+        "decode_tps": 72.86661737000765,
+        "text_sample": "This repository contains the llama.cpp project's documentation and source code, covering GGML"
+      },
+      "exact_repeats": {
+        "0.0": {
+          "median_ttft_ms": 1.627,
+          "cached_tokens": 29369,
+          "prompt_tokens": 29369,
+          "runs": [
+            {
+              "seed": 42,
+              "ttft_s": 0.0022004999991622753,
+              "e2e_s": 0.05638550000003306,
+              "prompt_tokens": 29369,
+              "cached_tokens": 29369,
+              "completion_tokens": 4,
+              "decode_tps": 55.40925050959271,
+              "text_sample": "This repository contains the"
+            },
+            {
+              "seed": 2026,
+              "ttft_s": 0.001542999998491723,
+              "e2e_s": 0.05641891599952942,
+              "prompt_tokens": 29369,
+              "cached_tokens": 29369,
+              "completion_tokens": 4,
+              "decode_tps": 54.717275743176906,
+              "text_sample": "This repository contains the"
+            },
+            {
+              "seed": 65537,
+              "ttft_s": 0.0016266249949694611,
+              "e2e_s": 0.05446408400166547,
+              "prompt_tokens": 29369,
+              "cached_tokens": 29369,
+              "completion_tokens": 4,
+              "decode_tps": 56.82069246898919,
+              "text_sample": "This repository contains the"
+            }
+          ]
+        },
+        "1.0": {
+          "median_ttft_ms": 1.885,
+          "cached_tokens": 29369,
+          "prompt_tokens": 29369,
+          "runs": [
+            {
+              "seed": 42,
+              "ttft_s": 0.002565333001257386,
+              "e2e_s": 0.054324582997651305,
+              "prompt_tokens": 29369,
+              "cached_tokens": 29369,
+              "completion_tokens": 4,
+              "decode_tps": 58.00903367102752,
+              "text_sample": "This repository contains documentation"
+            },
+            {
+              "seed": 2026,
+              "ttft_s": 0.0016643749986542389,
+              "e2e_s": 0.05409137500100769,
+              "prompt_tokens": 29369,
+              "cached_tokens": 29369,
+              "completion_tokens": 4,
+              "decode_tps": 57.269440056386806,
+              "text_sample": "This repository is the"
+            },
+            {
+              "seed": 65537,
+              "ttft_s": 0.0018850830019800924,
+              "e2e_s": 0.05592854099813849,
+              "prompt_tokens": 29369,
+              "cached_tokens": 29369,
+              "completion_tokens": 4,
+              "decode_tps": 55.550111647830846,
+              "text_sample": "This repository contains documentation"
+            }
+          ]
+        }
+      },
+      "changed_questions": [
+        {
+          "ttft_s": 0.0813877920008963,
+          "e2e_s": 0.30400858299981337,
+          "prompt_tokens": 29372,
+          "cached_tokens": 29312,
+          "completion_tokens": 16,
+          "decode_tps": 67.39093198814751,
+          "text_sample": "The **Hexagon backend** (the Snapdragon/Hexagon NPU backend for"
+        },
+        {
+          "ttft_s": 0.08086699999694247,
+          "e2e_s": 0.2896369579975726,
+          "prompt_tokens": 29372,
+          "cached_tokens": 29312,
+          "completion_tokens": 16,
+          "decode_tps": 71.86706042547765,
+          "text_sample": "The **Snapdragon (Hexagon) backend** — specifically the `ggml"
+        },
+        {
+          "ttft_s": 0.08126412499404978,
+          "e2e_s": 0.2777784999998403,
+          "prompt_tokens": 29372,
+          "cached_tokens": 29312,
+          "completion_tokens": 16,
+          "decode_tps": 76.34686986866599,
+          "text_sample": "The primary module discussed is **`libggml-hexagon`** —"
+        }
+      ]
+    },
+    "61.3k": {
+      "prompt_tokens": 61346,
+      "cached_tokens": 61312,
+      "cold_ttft_ms": 32113.49,
+      "warm_median_ttft_ms": 77.49,
+      "effective_prompt_tps": 791696.2,
+      "cold": {
+        "ttft_s": 32.11349470899586,
+        "e2e_s": 32.439497624996875,
+        "prompt_tokens": 61343,
+        "cached_tokens": 0,
+        "completion_tokens": 16,
+        "decode_tps": 46.020516504154145,
+        "text_sample": "**llama.cpp** is a high-performance C/C++ inference framework that runs"
+      },
+      "exact_repeats": {
+        "0.0": {
+          "median_ttft_ms": 2.511,
+          "cached_tokens": 61343,
+          "prompt_tokens": 61343,
+          "runs": [
+            {
+              "seed": 42,
+              "ttft_s": 0.002000291999138426,
+              "e2e_s": 0.0767654580049566,
+              "prompt_tokens": 61343,
+              "cached_tokens": 61343,
+              "completion_tokens": 4,
+              "decode_tps": 40.14832611496922,
+              "text_sample": "**llama.cpp"
+            },
+            {
+              "seed": 2026,
+              "ttft_s": 0.002603542001452297,
+              "e2e_s": 0.07919754199974705,
+              "prompt_tokens": 61343,
+              "cached_tokens": 61343,
+              "completion_tokens": 4,
+              "decode_tps": 39.18979437213425,
+              "text_sample": "**llama.cpp"
+            },
+            {
+              "seed": 65537,
+              "ttft_s": 0.002510875005100388,
+              "e2e_s": 0.07881429200642742,
+              "prompt_tokens": 61343,
+              "cached_tokens": 61343,
+              "completion_tokens": 4,
+              "decode_tps": 39.33884514357988,
+              "text_sample": "**llama.cpp"
+            }
+          ]
+        },
+        "1.0": {
+          "median_ttft_ms": 2.573,
+          "cached_tokens": 61343,
+          "prompt_tokens": 61343,
+          "runs": [
+            {
+              "seed": 42,
+              "ttft_s": 0.0029462079983204603,
+              "e2e_s": 0.07806129100208636,
+              "prompt_tokens": 61343,
+              "cached_tokens": 61343,
+              "completion_tokens": 4,
+              "decode_tps": 39.9585539202521,
+              "text_sample": "This repository contains the"
+            },
+            {
+              "seed": 2026,
+              "ttft_s": 0.001979958004085347,
+              "e2e_s": 0.07676995800284203,
+              "prompt_tokens": 61343,
+              "cached_tokens": 61343,
+              "completion_tokens": 4,
+              "decode_tps": 40.135144128406196,
+              "text_sample": "**llama.cpp"
+            },
+            {
+              "seed": 65537,
+              "ttft_s": 0.0025732499998412095,
+              "e2e_s": 0.07821608299855143,
+              "prompt_tokens": 61343,
+              "cached_tokens": 61343,
+              "completion_tokens": 4,
+              "decode_tps": 39.681140343952386,
+              "text_sample": "llama.cpp is"
+            }
+          ]
+        }
+      },
+      "changed_questions": [
+        {
+          "ttft_s": 0.1556675419997191,
+          "e2e_s": 0.40037587500410154,
+          "prompt_tokens": 61346,
+          "cached_tokens": 61248,
+          "completion_tokens": 16,
+          "decode_tps": 61.30923843129168,
+          "text_sample": "The primary module discussed is **`llama.cpp`** — the C/C"
+        },
+        {
+          "ttft_s": 0.07748679100041045,
+          "e2e_s": 0.3222424999985378,
+          "prompt_tokens": 61346,
+          "cached_tokens": 61312,
+          "completion_tokens": 16,
+          "decode_tps": 61.29610616523612,
+          "text_sample": "The primary module discussed is **`llama.cpp`** — the C/C"
+        },
+        {
+          "ttft_s": 0.07688366700313054,
+          "e2e_s": 0.3221546670029056,
+          "prompt_tokens": 61346,
+          "cached_tokens": 61312,
+          "completion_tokens": 16,
+          "decode_tps": 61.167244494768084,
+          "text_sample": "The primary module discussed is **`llama.cpp`** — the C/C"
+        }
+      ]
+    }
+  },
+  "regime_b_code_copy": {
+    "unhinted_median_tps": 314.18,
+    "predicted_output_median_tps": 315.16,
+    "hinted_over_unhinted": 1.003,
+    "unhinted": [
+      {
+        "ttft_s": 0.28998337499797344,
+        "e2e_s": 1.5354225839982973,
+        "prompt_tokens": 465,
+        "cached_tokens": 0,
+        "completion_tokens": 392,
+        "decode_tps": 313.95850689062814,
+        "text_sample": "```cpp\n#include <cstdint>\n#include <vector>\n#include <string>\n\nnamespace storage_engine {\n\nstruct ShardCacheMetrics {\n    uint64_t total_lookups = 0;\n    uint64_t cache_hits = 0;\n    uint64_t cache_mi"
+      },
+      {
+        "ttft_s": 0.28953254200314404,
+        "e2e_s": 1.533225291997951,
+        "prompt_tokens": 465,
+        "cached_tokens": 0,
+        "completion_tokens": 392,
+        "decode_tps": 314.39954971470803,
+        "text_sample": "```cpp\n#include <cstdint>\n#include <vector>\n#include <string>\n\nnamespace storage_engine {\n\nstruct ShardCacheMetrics {\n    uint64_t total_lookups = 0;\n    uint64_t cache_hits = 0;\n    uint64_t cache_mi"
+      }
+    ],
+    "hinted": [
+      {
+        "ttft_s": 0.2906202499943902,
+        "e2e_s": 1.5305794999949285,
+        "prompt_tokens": 465,
+        "cached_tokens": 0,
+        "completion_tokens": 392,
+        "decode_tps": 315.3440804980575,
+        "text_sample": "```cpp\n#include <cstdint>\n#include <vector>\n#include <string>\n\nnamespace storage_engine {\n\nstruct ShardCacheMetrics {\n    uint64_t total_lookups = 0;\n    uint64_t cache_hits = 0;\n    uint64_t cache_mi"
+      },
+      {
+        "ttft_s": 0.2903624579994357,
+        "e2e_s": 1.531747582994285,
+        "prompt_tokens": 465,
+        "cached_tokens": 0,
+        "completion_tokens": 392,
+        "decode_tps": 314.9812979021542,
+        "text_sample": "```cpp\n#include <cstdint>\n#include <vector>\n#include <string>\n\nnamespace storage_engine {\n\nstruct ShardCacheMetrics {\n    uint64_t total_lookups = 0;\n    uint64_t cache_hits = 0;\n    uint64_t cache_mi"
+      }
+    ]
+  },
+  "regime_c_batch64": {
+    "1": {
+      "completed": 1,
+      "per_req_tps": 120.14,
+      "sum_tps": 120.14,
+      "wall_tps": 117.97,
+      "wall_s": 2.17,
+      "completion_tokens": 256
+    },
+    "8": {
+      "completed": 8,
+      "per_req_tps": 43.66,
+      "sum_tps": 349.3,
+      "wall_tps": 337.11,
+      "wall_s": 6.075,
+      "completion_tokens": 2048
+    },
+    "16": {
+      "completed": 16,
+      "per_req_tps": 27.28,
+      "sum_tps": 436.53,
+      "wall_tps": 418.31,
+      "wall_s": 9.792,
+      "completion_tokens": 4096
+    },
+    "32": {
+      "completed": 32,
+      "per_req_tps": 20.56,
+      "sum_tps": 657.91,
+      "wall_tps": 617.68,
+      "wall_s": 13.262,
+      "completion_tokens": 8192
+    },
+    "64": {
+      "completed": 64,
+      "per_req_tps": 13.42,
+      "sum_tps": 858.73,
+      "wall_tps": 792.83,
+      "wall_s": 20.665,
+      "completion_tokens": 16384
+    }
+  },
+  "regime_d_agent_swarm": {
+    "agents": 64,
+    "wall_s": 22.467,
+    "total_prompt_tokens": 1907372,
+    "total_cached_tokens": 1903360,
+    "total_completion_tokens": 20480,
+    "wall_completion_tps": 911.55,
+    "effective_system_tps": 85807.4,
+    "seed_request_excluded_from_wall": {
+      "ttft_s": 14.857846832994255,
+      "e2e_s": 14.879958999998053,
+      "prompt_tokens": 29771,
+      "cached_tokens": 0,
+      "completion_tokens": 1,
+      "decode_tps": 0.06720448624892925,
+      "text_sample": "READY"
+    }
+  },
+  "metrics": {
+    "engine": "superfast-metal4-g15d-v1.0",
+    "model": "qwen4-unbound-4bit-dflash2",
+    "spec_mode": "dflash2-tree",
+    "uptime_s": 145.556,
+    "http_requests_total": 223,
+    "http_active_streams": 0,
+    "waiting_queue_len": 0,
+    "steps_total": 1927,
+    "prefill_tokens_total": 132228,
+    "cached_prefix_tokens_total": 2719440,
+    "emitted_tokens_total": 53201,
+    "draft_proposed_total": 17864,
+    "draft_accepted_total": 16201,
+    "dflash_accepted_total": 140,
+    "sam_accepted_total": 43,
+    "copy_accepted_total": 16002,
+    "other_draft_accepted_total": 16,
+    "radix_cache_hits": 82,
+    "radix_cache_misses": 3,
+    "active_slots": 0,
+    "kv_used_pages": 550,
+    "kv_total_pages": 8192,
+    "radix_cached_nodes": 74,
+    "total_prefill_gpu_ms": 74376.766,
+    "total_decode_gpu_ms": 64822.644,
+    "total_draft_gpu_ms": 3686.648,
+    "derived": {
+      "prefill_tok_per_s": 1777.81,
+      "decode_tok_per_s": 776.55,
+      "target_verify_tok_per_s": 820.72,
+      "tokens_per_step": 27.608,
+      "spec_accept_rate": 0.9069,
+      "dflash2_accept_share": 0.0086,
+      "sam_accept_share": 0.0027,
+      "copy_accept_share": 0.9877,
+      "radix_cache_hit_rate": 0.9647,
+      "radix_token_hit_rate": 0.9536,
+      "kv_usage_ratio": 0.0671
+    }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "engine": "superfast-metal4-g15d-v1.0",
+  "model": "qwen4-openuncensored-bf16-dflash2",
+  "spec_mode": "dflash2-tree",
+  "load_ms": 4943.8,
+  "c1": {
+    "prose_median_tps": 43.0908,
+    "prose_ttft_ms": 98.0669,
+    "prose_tok_per_step": 1.8156,
+    "code_median_tps": 126.86,
+    "code_ttft_ms": 489.732,
+    "code_tok_per_step": 8.91045,
+    "refactor_tps": 83.309,
+    "refactor_predicted_output_tps": 89.7268
+  },
+  "engine_metrics": {
+    "steps_total": 651,
+    "prefill_tokens_total": 2006,
+    "cached_prefix_tokens_total": 0,
+    "emitted_tokens_total": 2380,
+    "draft_proposed_total": 4356,
+    "draft_accepted_total": 1741,
+    "dflash_accepted_total": 756,
+    "sam_accepted_total": 120,
+    "copy_accepted_total": 848,
+    "radix_cache_hits": 0,
+    "radix_cache_misses": 0,
+    "total_prefill_gpu_ms": 2057.01,
+    "total_decode_gpu_ms": 28285.3,
+    "total_draft_gpu_ms": 3734.72
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "engine": "superfast-metal4-g15d-v1.0",
+  "model": "qwen4-openuncensored-bf16-dflash2",
+  "spec_mode": "dflash2-tree",
+  "load_ms": 5044.26,
+  "radix_cache_29k": {
+    "turn1_cold_prefill": {"ttft_ms": 20330.4, "prompt_tokens": 29379, "cached_tokens": 0, "effective_prompt_tps": 1445.08, "decode_tps": 31.8407},
+    "turn2_identical_reask": {"ttft_ms": 6.645, "prompt_tokens": 29379, "cached_tokens": 29379, "effective_prompt_tps": 4.42122e+06, "decode_tps": 31.3889, "speedup_vs_omlx_ttft": 77.5019},
+    "turn3_new_question_1": {"ttft_ms": 648.188, "prompt_tokens": 29376, "cached_tokens": 28672, "effective_prompt_tps": 45320.2, "decode_tps": 49.3509, "speedup_vs_omlx_ttft": 0.976569},
+    "turn4_new_question_2": {"ttft_ms": 655.749, "prompt_tokens": 29378, "cached_tokens": 28672, "effective_prompt_tps": 44800.7, "decode_tps": 37.1635, "speedup_vs_omlx_ttft": 0.645064},
+    "turn5_followup_dialog": {"ttft_ms": 101.227, "prompt_tokens": 29463, "cached_tokens": 29442, "effective_prompt_tps": 291059, "decode_tps": 31.6582, "speedup_vs_omlx_ttft": 4.00092}
+  },
+  "engine_metrics": {
+    "steps_total": 109,
+    "prefill_tokens_total": 30834,
+    "cached_prefix_tokens_total": 116165,
+    "emitted_tokens_total": 196,
+    "draft_proposed_total": 596,
+    "draft_accepted_total": 94,
+    "dflash_accepted_total": 94,
+    "sam_accepted_total": 0,
+    "copy_accepted_total": 0,
+    "radix_cache_hits": 4,
+    "radix_cache_misses": 1,
+    "total_prefill_gpu_ms": 21753.8,
+    "total_decode_gpu_ms": 4752.26,
+    "total_draft_gpu_ms": 657.037
+  }
+}

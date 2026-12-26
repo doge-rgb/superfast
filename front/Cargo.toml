@@ -1,0 +1,12 @@
+[package]
+name = "superfast-serve"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust OpenAI/Anthropic HTTP+SSE frontend for libsuperfast.dylib on Apple M3 Ultra"
+
+[dependencies]
+# Strictly zero external crates: pure Rust 1.91 stdlib + POSIX dlopen/poll/signal FFI only.
+
+[profile.release]
+opt-level = 3
+codegen-units = 16

@@ -1,0 +1,48 @@
+# Downloaded model weights & packed weight files
+models/
+*.pack
+*.sfpack
+*.binarch
+*.binarch.sha256
+*.safetensors
+*.gguf
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.bin
+
+# Local configuration and credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.local.*
+.venv/
+
+# Build outputs, binaries, objects, and compiled Metal shaders
+build/
+bin/
+front/target/
+*.o
+*.d
+*.a
+*.dylib
+*.so
+*.air
+*.metallib
+
+# Raw benchmark dumps & temporary caches
+bench/results_raw/
+*.log
+
+# macOS / editor files
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+__pycache__/
+*.pyc
