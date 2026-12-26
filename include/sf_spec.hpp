@@ -5,7 +5,7 @@
 //                       Skeleton SAM, and Adaptive Copy Prediction Drafter
 //
 // Adapted from ds41-fast (`ds41_sampler.hpp`, `ds41_spec.hpp`, `ds41_sched.hpp`)
-// for Qwen4-35B-A3B (`vocab=248,320`) + DFlash2 (`block_size=8`) on M3 Ultra.
+// for Qwen4-35B-A3B (`vocab=248,320`) + DFlash2 (8 or 16 positions) on M3 Ultra.
 // Zero external dependencies; header-only C++20.
 // ============================================================================
 
@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -118,7 +119,7 @@ inline int32_t sample_token_exact(
         return std::isfinite(v) ? v : -std::numeric_limits<float>::infinity();
     };
 
-    if (!std::isfinite(params.temperature) || params.temperature <= 0.0f) {
+    if (!std::isfinite(params.temperature) || params.temperature <= 0.0f || params.top_k == 1) {
         int32_t best_id = 0;
         float best_val = safe_logit(logits[0]);
         for (int32_t i = 1; i < vocab_size; ++i) {
@@ -149,32 +150,66 @@ inline int32_t sample_token_exact(
         return best_id;
     }
 
-    std::vector<int32_t> idx(static_cast<size_t>(vocab_size));
-    std::iota(idx.begin(), idx.end(), 0);
+    const bool nucleus = params.top_p > 0.0f && params.top_p < 1.0f;
+    int32_t limit = params.top_k > 0 ? std::min(vocab_size, params.top_k) : vocab_size;
     auto cmp = [&](int32_t a, int32_t b) noexcept {
         const float la = safe_logit(logits[a]);
         const float lb = safe_logit(logits[b]);
         return (la != lb) ? (la > lb) : (a < b);
     };
 
-    int32_t limit = vocab_size;
-    if (params.top_k > 0 && params.top_k < limit) {
-        limit = params.top_k;
-        std::nth_element(idx.begin(), idx.begin() + limit, idx.end(), cmp);
-        std::sort(idx.begin(), idx.begin() + limit, cmp);
+    std::vector<int32_t> idx;
+    if (limit <= 1024) {
+        // Visit IDs in ascending order. A later ID tied with the worst
+        // retained logit cannot enter the top K, even for signed zeros.
+        idx.resize(limit);
+        std::iota(idx.begin(), idx.end(), 0);
+        std::make_heap(idx.begin(), idx.end(), cmp);
+        float cutoff = safe_logit(logits[idx.front()]);
+        for (int32_t id = limit; id < vocab_size; ++id) {
+            if (!(logits[id] > cutoff) || !std::isfinite(logits[id])) continue;
+            std::pop_heap(idx.begin(), idx.end(), cmp);
+            idx.back() = id;
+            std::push_heap(idx.begin(), idx.end(), cmp);
+            cutoff = safe_logit(logits[idx.front()]);
+        }
+        if (nucleus) std::sort_heap(idx.begin(), idx.end(), cmp);
     } else {
-        std::sort(idx.begin(), idx.end(), cmp);
+        idx.resize(vocab_size);
+        std::iota(idx.begin(), idx.end(), 0);
+        if (!nucleus) {
+            // Gumbel-Max breaks ties explicitly. Top-K alone needs only the set.
+            std::nth_element(idx.begin(), idx.begin() + limit, idx.end(), cmp);
+        } else {
+            // Stable LSD radix sort gives the exact descending FP32 order,
+            // with token ID as secondary key. Keep the normalizer in this
+            // order so rounding cannot shift a nucleus boundary by one ID.
+            auto key = [&](int32_t id) {
+                const float x = safe_logit(logits[id]);
+                const uint32_t bits = x == 0.0f ? 0u : std::bit_cast<uint32_t>(x);
+                return (bits >> 31) ? bits : (bits ^ 0x7fffffffu);
+            };
+            std::vector<int32_t> tmp(idx.size());
+            for (unsigned shift : {0u, 11u, 22u}) {
+                std::array<uint32_t, 2048> offsets{};
+                auto bucket = [&](int32_t id) { return (key(id) >> shift) & 2047u; };
+                for (int32_t id : idx) ++offsets[bucket(id)];
+                std::exclusive_scan(offsets.begin(), offsets.end(), offsets.begin(), 0u);
+                for (int32_t id : idx) tmp[offsets[bucket(id)]++] = id;
+                idx.swap(tmp);
+            }
+        }
     }
 
-    const double max_l = static_cast<double>(safe_logit(logits[idx[0]])) * inv_temp;
-    std::vector<double> probs(static_cast<size_t>(limit));
-    double sum_p = 0.0;
-    for (int32_t j = 0; j < limit; ++j) {
-        const double p = std::exp(static_cast<double>(safe_logit(logits[idx[static_cast<size_t>(j)]])) * inv_temp - max_l);
-        probs[static_cast<size_t>(j)] = p;
-        sum_p += p;
-    }
-    if (params.top_p > 0.0f && params.top_p < 1.0f) {
+    if (nucleus) {
+        const double max_l = static_cast<double>(safe_logit(logits[idx[0]])) * inv_temp;
+        std::vector<double> probs(static_cast<size_t>(limit));
+        double sum_p = 0.0;
+        for (int32_t j = 0; j < limit; ++j) {
+            const double p = std::exp(static_cast<double>(safe_logit(logits[idx[j]])) * inv_temp - max_l);
+            probs[j] = p;
+            sum_p += p;
+        }
         const double thresh = static_cast<double>(params.top_p) * sum_p;
         double cum = 0.0;
         int32_t cut = 1;
@@ -343,7 +378,7 @@ struct StreamRowAlloc {
 };
 
 // Qwen4's common BPE range and its 64-row-aligned tail of chat/tool IDs.
-// Only greedy proposals may use this reduced vocabulary. Verification always
+// Only proposals may use this reduced vocabulary. Verification always
 // sees every token in the target model.
 inline constexpr uint32_t kDraftCommonRows = 96u * 1024u;
 inline constexpr uint32_t kDraftTailStart = kBaseBpeVocabSize & ~63u;
@@ -359,92 +394,60 @@ inline bool draft_head_covers_recent(const std::vector<int32_t>& tokens) noexcep
     return !tokens.empty();
 }
 
-// One controller per request. Estimate the cost of one root-only step at
-// the current concurrency, then compare verified tokens against the number
-// that could have been generated in the same time without a GPU proposal.
+// Refit M3 Ultra wall time priors online by shape and occupancy.
 struct DFlashThroughputGate {
     uint32_t streams = 0;
-    int32_t single_steps = 0;
-    int32_t probe_steps = 0;
-    int32_t depth = 3;
-    int32_t cooldown = 0;
-    static constexpr int32_t kInitialBackoff = 16;
-    int32_t backoff = kInitialBackoff;
-    double single_ms = 0.0;
-    double draft_ms = 0.0;
-    double verify_row_ms = 0.0;
-    double weighted_tokens = 0.0;
-    double weighted_ms = 0.0;
+    bool bf16 = false;
+    int cooldown = 0, probes = 0, backoff = 12;
+    double draft_ms = 1.2;
+    double predicted = 0, observed = 0, tokens = 0, elapsed = 0;
+    std::array<double, 2> scale{1, 1};
+    double root_ms = 0;
 
-    void begin_batch(uint32_t count) noexcept {
-        if (streams == count) return;
+    void begin_batch(uint32_t count, bool full = false) noexcept {
+        if (streams == count && bf16 == full) return;
         *this = {};
         streams = count;
+        bf16 = full;
+        draft_ms = count == 1 ? 1.2 : 1.8;
+        root_ms = prior(count, false);
     }
-
     bool should_draft() const noexcept {
-        // Collect one complete block of root-only timings first. The first
-        // post-prefill step may include a KV page copy and cold pipelines.
-        return streams > 0 && streams < 4 && single_steps >= kDFlashBlockSize && cooldown == 0;
+        return streams && streams < 4 && !cooldown;
     }
-
-    void observe_single(double elapsed_ms) noexcept {
-        if (!(elapsed_ms > 0.0)) return;
-        if (single_steps == 0) single_ms = elapsed_ms;
-        else single_ms = 0.8 * single_ms + 0.2 * elapsed_ms;
-        ++single_steps;
+    double prior(unsigned m, bool tree) const noexcept {
+        static constexpr unsigned width[] = {1, 2, 4, 8, 12, 16, 24, 32, 40, 48};
+        static constexpr double q4[] = {6.6, 8.3, 9.8, 13.4, 17.4, 17.9, 22, 26, 30, 34};
+        static constexpr double bf[] = {13, 16.3, 18.2, 23.4, 28.7, 30, 35, 38.5, 43, 47};
+        const auto* t = bf16 ? bf : q4;
+        unsigned i = 1;
+        while (i < 9 && width[i] < m) ++i;
+        const double base = t[i-1] + (t[i]-t[i-1]) * (double(m)-width[i-1]) / (width[i]-width[i-1]);
+        const double extra = streams > 1 && m > 2 ? (bf16 ? 0.30 : 0.10) * (m-2) : 0;
+        return base + extra + (tree ? 0.10 * m : 0);
+    }
+    double cost(unsigned m, bool tree) const noexcept {
+        return m == streams ? root_ms : prior(m, tree) * scale[tree];
+    }
+    double alpha() const noexcept {
+        return std::clamp((observed + 6.0) / (predicted + 7.0), 0.25, 1.35);
+    }
+    void observe(unsigned rows, bool tree, double ms, bool tried, double mass, int accepted) noexcept {
         if (cooldown > 0) --cooldown;
-    }
-
-    // A draft is already available. Compare the expected rates of the
-    // possible prefixes, including the fixed draft and target launch costs.
-    // Most diverse text only pays for one successor. Highly predictable
-    // spans can amortize that cost over the full seven-token block.
-    int32_t select_depth(const float* survival, int32_t available) const noexcept {
-        const int32_t limit = std::min(depth, available);
-        if (limit <= 0) return 0;
-        if (!survival) return limit; // Coupled sampling has no selector scores.
-        if (single_ms <= 0.0) return 1;
-        const double row_ms = verify_row_ms > 0.0 ? verify_row_ms : single_ms * 0.2;
-        double expected = 1.0;
-        double best_rate = 0.0;
-        int32_t best = 1;
-        for (int32_t n = 1; n <= limit; ++n) {
-            expected += safe_clamp01(survival[n - 1]);
-            const double rate = expected / (single_ms + draft_ms + row_ms * n);
-            if (rate > best_rate) {
-                best_rate = rate;
-                best = n;
-            }
-        }
-        return best;
-    }
-
-    void observe_verify(int32_t tokens, int32_t proposed, double verify_ms) noexcept {
-        if (single_ms <= 0.0 || proposed <= 0 || tokens <= 0) return;
-        const double row_ms = std::max(0.0, verify_ms - single_ms) / proposed;
-        verify_row_ms = verify_row_ms > 0.0 ? 0.8 * verify_row_ms + 0.2 * row_ms : row_ms;
-        weighted_tokens = 0.92 * weighted_tokens + tokens;
-        weighted_ms = 0.92 * weighted_ms + verify_ms + draft_ms;
-        ++probe_steps;
-
-        // A single rejected first position is common even for a profitable
-        // drafter. Let the short probes settle before backing off. Repeated
-        // losses still converge to target-only decode on difficult text.
-        if (probe_steps >= 8 && weighted_tokens * single_ms < 0.97 * weighted_ms) {
+        if (rows == streams) root_ms = 0.85 * root_ms + 0.15 * std::min(ms, 1.5 * root_ms);
+        else scale[tree] = 0.85 * scale[tree] + 0.15 * std::clamp(ms / prior(rows, tree), 0.65, 1.6);
+        if (!tried) return;
+        predicted = predicted * 0.92 + mass;
+        observed = observed * 0.92 + accepted;
+        tokens = tokens * 0.90 + 1 + accepted;
+        elapsed = elapsed * 0.90 + ms + draft_ms;
+        // Include paid but discarded drafts. Only this request backs off.
+        if (++probes >= 6 && tokens * root_ms < 0.98 * elapsed) {
             cooldown = backoff;
-            backoff = std::min(512, 2 * backoff);
-            depth = 2;
-            probe_steps = 0;
-            weighted_tokens = weighted_ms = 0.0;
-            return;
-        }
-        if (probe_steps >= 8 && weighted_tokens * single_ms > weighted_ms)
-            backoff = kInitialBackoff;
-        if (tokens > depth)
-            depth = std::min(kDFlashDraftTokens, depth + 2);
-        else if (tokens <= 2)
-            depth = std::max(2, depth - 1);
+            backoff = std::min(384, backoff * 2);
+            probes = 0;
+            tokens = elapsed = 0;
+        } else if (probes >= 6 && tokens * root_ms > elapsed) backoff = 12;
     }
 };
 
@@ -623,7 +626,7 @@ private:
 
 // ============================================================================
 // 5. Adaptive Exact Copy & Predicted-Outputs Drafter (8 -> 16 -> 32 -> 64 rows)
-//    Indexes 3-gram & 4-gram occurrences across prompt + generated tokens +
+//    Indexes 4-gram occurrences across prompt + generated tokens +
 //    optional OpenAI `prediction` tokens; widens exponentially on full hits!
 // ============================================================================
 class CopyPredictionDrafter {
@@ -635,16 +638,28 @@ public:
     void reset() {
         source_.clear();
         index_.clear();
+        edits_.clear();
+        pending_ = {};
         consecutive_misses_ = 0;
         current_width_ = 8;
-        proposal_start_ = -1;
+        proposal_len_ = 0;
         resume_at_size_ = 0;
     }
 
     void add_source_tokens(const int32_t* toks, size_t n) {
         if (!toks || n == 0) return;
+        // Prediction hints are untrusted. Reject an invalid span as a unit
+        // so that neither a copy nor a read-only continuation can return it.
         const size_t old_sz = source_.size();
+        if (n > size_t(std::numeric_limits<int32_t>::max()) - old_sz ||
+            std::any_of(toks, toks + n, [](int32_t t) { return t < 0 || t >= kVocabSize; })) {
+            pending_ = {};
+            proposal_len_ = 0;
+            resume_at_size_ = 0;
+            return;
+        }
         source_.insert(source_.end(), toks, toks + n);
+        for (auto& p : pending_) if (p.accepted) observe_correction(p);
         if (source_.size() < static_cast<size_t>(kGram)) return;
         const size_t start = (old_sz >= static_cast<size_t>(kGram - 1)) ? (old_sz - (kGram - 1)) : 0u;
         for (size_t i = start; i + static_cast<size_t>(kGram) <= source_.size(); ++i) {
@@ -654,69 +669,61 @@ public:
         }
     }
 
-    std::vector<int32_t> propose_copy(const int32_t* tail, size_t tail_len, int32_t max_len = -1) {
-        std::vector<int32_t> out;
-        if (!tail) return out;
-        const int32_t cap = (max_len > 0) ? std::min(max_len, current_width_) : current_width_;
-        // After a long verified run, a mismatch is often a one-token edit.
-        // Probe the following source words without requiring a fresh 4-gram.
-        // A second mismatch falls back to the regular index. The target
-        // verifier always decides which tokens may actually be emitted.
-        if (resume_at_size_ == source_.size() && proposal_start_ >= 0) {
-            const auto begin = source_.begin() + proposal_start_;
-            const auto take = std::min<int32_t>(cap, 8);
-            out.assign(begin, begin + take);
-            return out;
-        }
-        proposal_start_ = -1;
-        const int need_match = std::min(32, kGram << std::min(consecutive_misses_, 3));
-        if (static_cast<int>(tail_len) < need_match || source_.size() <= static_cast<size_t>(kGram)) return out;
-        const auto it = index_.find(gram_hash(tail + tail_len - kGram));
-        if (it == index_.end() || it->second.empty()) return out;
+    // DFlash can probe an unverified leaf without changing which copy
+    // proposal will receive the next verifier outcome.
+    std::vector<int32_t> continuation(const int32_t* tail, size_t tail_len, int32_t max_len) const {
+        if (max_len <= 0) return {};
+        return splice(match(tail, tail_len, kGram), std::min(max_len, kMaxCopyWidth), nullptr);
+    }
 
-        const int32_t src_sz = static_cast<int32_t>(source_.size());
-        int32_t best_pos = -1;
-        int best_len = need_match - 1;
-        const int max_check = std::min(static_cast<int>(tail_len), 64);
-        for (int32_t pos : it->second) {
-            if (pos < 0 || pos + kGram >= src_sz) continue; // skip self-match at tail!
-            int matched = 0;
-            while (matched < max_check && pos + kGram - 1 - matched >= 0) {
-                if (source_[static_cast<size_t>(pos + kGram - 1 - matched)] !=
-                    tail[tail_len - 1u - static_cast<size_t>(matched)]) {
-                    break;
-                }
-                ++matched;
-            }
-            if (matched >= need_match && matched >= best_len) {
-                best_len = matched;
-                best_pos = pos;
-            }
+    std::vector<int32_t> propose_copy(const int32_t* tail, size_t tail_len, int32_t max_len = -1) {
+        proposal_len_ = 0;
+        if (!tail) return {};
+        int32_t cap = (max_len > 0) ? std::min(max_len, current_width_) : current_width_;
+        int32_t pos;
+        if (resume_at_size_ && resume_at_size_ == source_.size()) {
+            // Probe past a single-token correction after a long verified run.
+            pos = resume_pos_;
+            cap = std::min(cap, 8);
+        } else {
+            const int need = kGram << std::min(consecutive_misses_, 3);
+            pos = match(tail, tail_len, need);
         }
-        if (best_pos < 0) return out;
-        const int32_t next_pos = best_pos + kGram;
-        const int32_t take = std::min(cap, src_sz - next_pos);
-        if (take > 0) {
-            proposal_start_ = next_pos;
-            out.assign(source_.begin() + next_pos, source_.begin() + next_pos + take);
-        }
+        auto out = splice(pos, cap, offsets_.data());
+        proposal_len_ = static_cast<int32_t>(out.size());
+        proposal_end_ = source_.size();
+        std::copy(out.begin(), out.end(), proposal_.begin());
         return out;
     }
 
     void record_outcome(int32_t proposed, int32_t accepted) noexcept {
         if (proposed <= 0) return;
         resume_at_size_ = 0;
+        // The scheduler can truncate the proposal to fit its tree. A
+        // mismatch inside an inserted replacement has no raw source offset.
+        const bool valid = proposed <= proposal_len_ && accepted >= 0 &&
+                           accepted < proposed && source_.size() == proposal_end_;
+        const int32_t mismatch = valid ? offsets_[accepted] : -1;
+        proposal_len_ = 0;
+        if (proposed >= 4 && accepted >= 2 && mismatch >= 0) {
+            for (auto& p : pending_) {
+                if (p.accepted) continue;
+                p.old = static_cast<size_t>(mismatch);
+                p.before = source_.size();
+                p.accepted = accepted;
+                std::copy_n(proposal_.begin(), accepted, p.prefix.begin());
+                break;
+            }
+        }
         if (accepted >= proposed) {
             consecutive_misses_ = 0;
             if (current_width_ < 16)      current_width_ = 16;
             else if (current_width_ < 32) current_width_ = 32;
             else                          current_width_ = kMaxCopyWidth;
-        } else if (accepted >= kGram && proposal_start_ >= 0) {
+        } else if (accepted >= kGram && mismatch >= 0) {
             consecutive_misses_ = 0;
-            proposal_start_ += accepted + 1;
-            // Require a continuation in the source that existed before
-            // appending this step's accepted tokens and correction.
-            if (static_cast<size_t>(proposal_start_) + 8u <= source_.size())
+            resume_pos_ = mismatch + 1;
+            if (static_cast<size_t>(resume_pos_) + 8u <= source_.size())
                 resume_at_size_ = source_.size() + accepted + 1;
         } else {
             consecutive_misses_ = std::min(consecutive_misses_ + 1, 4);
@@ -727,6 +734,97 @@ public:
     int32_t current_width() const noexcept { return current_width_; }
 
 private:
+    struct Pending {
+        size_t old = 0, before = 0;
+        int32_t accepted = 0;
+        std::array<int32_t, kMaxCopyWidth> prefix{};
+    };
+    struct Edit {
+        size_t old, replacement;
+        size_t removed, inserted;
+    };
+
+    void observe_correction(Pending& p) {
+        // record_outcome precedes appending the accepted prefix and the
+        // target correction. Use only actual emissions to realign the two
+        // sides, and keep all source reads before the original proposal end.
+        const size_t actual = p.before + p.accepted;
+        if (source_.size() < actual + 4) return;
+        const int32_t* s = source_.data();
+        if (!std::equal(s + p.before, s + actual, p.prefix.begin()) || s[actual] == s[p.old]) {
+            p.accepted = 0;
+            return;
+        }
+        for (size_t added = 1; added <= 3; ++added) {
+            if (actual + added + 3 > source_.size()) return;
+            for (size_t removed = 1; removed <= 3 && p.old + removed + 3 <= p.before; ++removed) {
+                if (!std::equal(s + actual + added, s + actual + added + 3, s + p.old + removed))
+                    continue;
+                // The source is append-only. Indices remain valid across
+                // reallocations, and resetting the slot discards every edit.
+                const Edit edit{p.old, actual, removed, added};
+                edits_[edit_key(s[p.old - 1], s[p.old])] = edit;
+                // Identifiers recur after different operators. Also try the
+                // latest spelling when the exact left context is unseen.
+                edits_[edit_key(-1, s[p.old])] = edit;
+                consecutive_misses_ = 0; // realignment restores the four-token match threshold
+                p.accepted = 0;
+                return;
+            }
+        }
+        p.accepted = 0;
+    }
+
+    int32_t match(const int32_t* tail, size_t tail_len, int need) const {
+        if (!tail || tail_len < size_t(need) || source_.size() <= kGram) return -1;
+        const auto it = index_.find(gram_hash(tail + tail_len - kGram));
+        if (it == index_.end()) return -1;
+        int32_t best = -1;
+        int best_len = need;
+        const int max_check = static_cast<int>(std::min<size_t>(tail_len, 64));
+        for (int32_t pos : it->second) {
+            const int32_t end = pos + kGram;
+            if (static_cast<size_t>(end) >= source_.size()) continue;
+            int matched = 0;
+            while (matched < max_check && matched < end &&
+                   source_[end - 1 - matched] == tail[tail_len - 1 - matched]) ++matched;
+            if (matched >= best_len) {
+                best_len = matched;
+                best = end;
+            }
+        }
+        return best;
+    }
+
+    static uint64_t edit_key(int32_t prev, int32_t token) noexcept {
+        return (uint64_t(uint32_t(prev)) << 32) | uint32_t(token);
+    }
+
+    std::vector<int32_t> splice(int32_t start, int32_t cap, int32_t* offsets) const {
+        if (start < 0) return {};
+        std::vector<int32_t> out;
+        out.reserve(cap);
+        const int32_t* s = source_.data();
+        for (size_t i = start; i < source_.size() && out.size() < size_t(cap);) {
+            auto it = edits_.find(edit_key(s[i - 1], s[i]));
+            if (it == edits_.end()) it = edits_.find(edit_key(-1, s[i]));
+            if (it != edits_.end()) {
+                const auto& e = it->second;
+                if (i + e.removed <= source_.size() && std::equal(s + i, s + i + e.removed, s + e.old)) {
+                    for (size_t j = 0; j < e.inserted && out.size() < size_t(cap); ++j) {
+                        if (offsets) offsets[out.size()] = -1;
+                        out.push_back(s[e.replacement + j]);
+                    }
+                    i += e.removed;
+                    continue;
+                }
+            }
+            if (offsets) offsets[out.size()] = static_cast<int32_t>(i);
+            out.push_back(s[i++]);
+        }
+        return out;
+    }
+
     static uint64_t gram_hash(const int32_t* p) noexcept {
         uint64_t h = 0xCBF29CE484222325ULL;
         for (int i = 0; i < kGram; ++i) {
@@ -740,7 +838,14 @@ private:
     std::unordered_map<uint64_t, std::vector<int32_t>> index_;
     int     consecutive_misses_ = 0;
     int32_t current_width_      = 8;
-    int32_t proposal_start_     = -1;
+    // At most two prior corrections can still need suffix tokens when a
+    // new eligible mismatch arrives (each such step emits at least three).
+    std::array<Pending, 3> pending_{};
+    std::unordered_map<uint64_t, Edit> edits_;
+    std::array<int32_t, kMaxCopyWidth> offsets_{}, proposal_{};
+    int32_t proposal_len_ = 0;
+    size_t proposal_end_ = 0;
+    int32_t resume_pos_ = -1;
     size_t  resume_at_size_     = 0;
 };
 

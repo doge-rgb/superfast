@@ -404,8 +404,9 @@ kernel void sf_dflash_rmsnorm(
     const uint out_row = tg_pos.x;
     if (out_row >= norm_cfg.x || tid >= 256u) return;
 
-    // `norm_cfg.y == 1`: readout mode mapping `out_row = b*7 + p` -> `in_row = b*8 + 1 + p`
-    const uint in_row = (norm_cfg.y == 1u) ? ((out_row / 7u) * 8u + 1u + (out_row % 7u)) : out_row;
+    // Legacy mode 1 means seven draft rows. Otherwise pass L - 1.
+    const uint in_row = norm_cfg.y ? out_row + 1u + out_row / max(7u, norm_cfg.y) : out_row;
+
     const device bfloat* src = x_in + ulong(in_row) * 2048ul;
 
     float sq = 0.0f;
@@ -515,8 +516,8 @@ kernel void sf_dflash_attn_block8(
     // Threadgroup SRAM: < 5 KiB!
     threadgroup float tg_sq[4];
     threadgroup float tg_q_full[128];
-    threadgroup float tg_blk_k[8 * 128];
-    threadgroup float tg_blk_v[8 * 128];
+    threadgroup float tg_blk_k[16 * 128];
+    threadgroup float tg_blk_v[16 * 128];
     threadgroup float tg_sg_max[4];
     threadgroup float tg_sg_sum[4];
     threadgroup float tg_sg_out[4 * 128];
@@ -981,5 +982,77 @@ kernel void sf_dflash_candidate_select(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+    }
+}
+
+// Only the proposal head uses this one-time conversion. The verifier always
+// reads the pack's original matrix. Each SIMD group quantizes 64 BF16 values.
+kernel void sf_df_quant(const device bfloat2* src [[buffer(0)]],
+                        device bfloat2* sb [[buffer(1)]], device uchar* dst [[buffer(2)]],
+                        uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    float2 x = float2(src[i]);
+    float mn = simd_min(min(x.x, x.y)), mx = simd_max(max(x.x, x.y));
+    float scale = max((mx - mn) / 15.0f, 1.e-20f);
+    if (!lane) sb[i / 32] = bfloat2(float2(scale, mn));
+    uint2 q = uint2(clamp(rint((x - mn) / scale), 0.0f, 15.0f));
+    dst[i] = uchar(q.x | (q.y << 4));
+}
+
+// Pack an 8 x 2048 tile in the same lane order as the split-K Q4 reader.
+kernel void sf_df_swizzle(const device uchar* src [[buffer(0)]], device uint* dst [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+    uint lane = i % 32;
+    uint n = (i / 2048) * 8 + ((lane >> 3) & 1) * 4 + (lane & 1) * 2;
+    uint k = (i / 32 % 64) * 32 + (lane >> 4) * 4 + ((lane >> 1) & 3);
+    uint base = n * 1024 + k / 2;
+    uint z = 0;
+    for (uint j = 0; j < 4; j++) {
+        uint a = (src[base + j * 4] >> ((k & 1) * 4)) & 15;
+        uint b = (src[base + 1024 + j * 4] >> ((k & 1) * 4)) & 15;
+        z |= (a | (b << 4)) << (j * 8);
+    }
+    dst[i] = z;
+}
+
+struct SfDraftNoise {
+    ulong seed, pos;
+    float inv_temp, temp;
+    uint flags, pad;
+};
+
+// One group per (position, predecessor). The perturbation is keyed by
+// vocabulary ID, never the candidate's rank or the compacted column.
+kernel void sf_df_edges(const device int* ids [[buffer(0)]],
+                        const device float* logits [[buffer(1)]],
+                        const device bfloat* proj [[buffer(2)]],
+                        const device int* anchors [[buffer(3)]],
+                        const device bfloat* pred [[buffer(4)]],
+                        const device bfloat* succ [[buffer(5)]],
+                        const device SfDraftNoise* noise [[buffer(6)]],
+                        device float* probs [[buffer(7)]], constant uint& width [[buffer(8)]],
+                        uint2 group [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scores[16];
+    uint row = group.x, prev_rank = group.y;
+    bool first = row % width == 0;
+    if (first && prev_rank != 0) return;
+    int prev = first ? anchors[row / width] : ids[(row - 1) * 16 + prev_rank];
+    int cid = ids[row * 16 + sg];
+    float acc = 0;
+    for (uint d = lane; d < 256; d += 32) {
+        acc = fma(float(pred[prev * 256 + d]) * float(proj[row * 256 + d]),
+                  float(succ[cid * 256 + d]), acc);
+    }
+    float s = logits[row * 16 + sg] + simd_sum(acc);
+    if (lane == 0) {
+        SfDraftNoise g = noise[row];
+        scores[sg] = g.flags ? fma(s, g.inv_temp, sf_philox4x32_gumbel(g.seed, g.pos, uint(cid))) : s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float v = lane < 16 ? scores[lane] : -INFINITY;
+        float e = exp(v - simd_max(v));
+        float p = e / simd_sum(e);
+        if (lane < 16) probs[(row * 16 + prev_rank) * 16 + lane] = p;
     }
 }

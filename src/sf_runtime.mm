@@ -1,7 +1,7 @@
 // ============================================================================
 // src/sf_runtime.mm — Single-CommandBuffer 40-Layer Qwen4-35B-A3B + Layer-1 PLE
 //                     + Zero-Sync MoE + Paged QSA + GatedDeltaNet + MTP +
-//                     5-Layer DFlash2 Block-8 Runtime Orchestrator
+//                     5-Layer DFlash2 Block Runtime Orchestrator
 // ============================================================================
 
 #include "sf_runtime.h"
@@ -2957,238 +2957,6 @@ kernel void sf_rt_logits_argmax_gumbel(
     }
 }
 
-// Zero-Stack-Spill 30-Layer GDN Linear + Branching-Tree Verify (`M_slot <= 24`: `tg_delta` in SRAM, `0` local stack!)
-kernel void sf_rt_gdn_verify_fast(
-    const device bfloat*         q_norm_in      [[buffer(0)]],
-    const device bfloat*         k_norm_in      [[buffer(1)]],
-    const device bfloat*         v_prep_in      [[buffer(2)]],
-    const device float*          g_in           [[buffer(3)]],
-    const device float*          beta_in        [[buffer(4)]],
-    const device bfloat*         z_in           [[buffer(5)]],
-    const device bfloat*         norm_weight    [[buffer(6)]],
-    const device SfTokenRowMeta* row_meta       [[buffer(7)]],
-    const device int32_t*        active_slots   [[buffer(8)]],
-    device float*                gdn_state_pool [[buffer(9)]],
-    device bfloat*               out            [[buffer(10)]],
-    constant SfGdnParams&        params         [[buffer(11)]],
-    uint3                        tg_pos         [[threadgroup_position_in_grid]],
-    uint                         tid            [[thread_index_in_threadgroup]],
-    uint                         simd_gid       [[simdgroup_index_in_threadgroup]],
-    uint                         simd_lid       [[thread_index_in_simdgroup]]
-) {
-    threadgroup int32_t tg_slot_rows[24];
-    threadgroup int32_t tg_local_parent[24];
-    threadgroup uint    tg_m_slot;
-    threadgroup uint    tg_is_chain;
-    threadgroup float   tg_q[128];
-    threadgroup bfloat  tg_k_hist[24 * 128]; // 6 KiB
-    threadgroup float   tg_delta[24 * 128];  // 12 KiB in SRAM -> ZERO 256-B per-thread stack spill!
-    threadgroup float   tg_g_hist[24];
-    threadgroup float   tg_kk_anc[24];
-    threadgroup float   tg_kq_anc[24];
-    threadgroup float   tg_norm_part[8];
-
-    const uint hv      = tg_pos.x;
-    const uint seq_idx = tg_pos.y;
-    if (hv >= 32u || seq_idx >= params.num_seqs || tid >= 256u) return;
-
-    const uint hk     = hv >> 1;
-    const uint dv     = tid >> 1;
-    const uint half_k = tid & 1u;
-    const uint dk_off = half_k * 64u;
-    const ulong ld_z  = (params.pad1 > 0u) ? ulong(params.pad1) : 4096ul;
-    const int32_t target_slot = active_slots[seq_idx];
-
-    if (tid == 0u) {
-        uint cnt = 0u;
-        uint chain = 1u;
-        for (uint r = 0u; r < params.M && cnt < 24u; ++r) {
-            if (row_meta[r].slot_id == target_slot) {
-                const int32_t g_parent = row_meta[r].parent_row;
-                int32_t l_parent = -1;
-                if (g_parent >= 0) {
-                    for (uint j = 0u; j < cnt; ++j) {
-                        if (tg_slot_rows[j] == g_parent) {
-                            l_parent = int32_t(j);
-                            break;
-                        }
-                    }
-                }
-                if (l_parent != int32_t(cnt) - 1) chain = 0u;
-                tg_slot_rows[cnt]    = int32_t(r);
-                tg_local_parent[cnt] = l_parent;
-                ++cnt;
-            }
-        }
-        tg_m_slot   = cnt;
-        tg_is_chain = chain;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const uint M_slot = tg_m_slot;
-    if (M_slot == 0u) return;
-
-    device float* s_ptr = gdn_state_pool
-                        + (((ulong(uint(target_slot)) * 30ul + ulong(params.layer_ord)) * 32ul) + ulong(hv)) * 16384ul
-                        + ulong(dv) * 128ul + ulong(dk_off);
-    float s_reg[64];
-    #pragma unroll
-    for (uint j = 0u; j < 64u; j += 4u) {
-        const float4 v4 = *reinterpret_cast<const device float4*>(s_ptr + j);
-        s_reg[j + 0u] = v4.x;
-        s_reg[j + 1u] = v4.y;
-        s_reg[j + 2u] = v4.z;
-        s_reg[j + 3u] = v4.w;
-    }
-
-    const bfloat w_norm = norm_weight[dv];
-
-    if (tg_is_chain != 0u) {
-        for (uint step = 0u; step < M_slot; ++step) {
-            const uint m = uint(tg_slot_rows[step]);
-            if (tid < 128u) {
-                tg_q[tid]      = float(q_norm_in[(ulong(m) * 16ul + ulong(hk)) * 128ul + ulong(tid)]);
-                tg_k_hist[tid] = k_norm_in[(ulong(m) * 16ul + ulong(hk)) * 128ul + ulong(tid)];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            const float gt = g_in[ulong(m) * 32ul + ulong(hv)];
-            const float bt = beta_in[ulong(m) * 32ul + ulong(hv)];
-            const float vt = float(v_prep_in[(ulong(m) * 32ul + ulong(hv)) * 128ul + ulong(dv)]);
-
-            float kv_part = 0.0f;
-            #pragma unroll
-            for (uint j = 0u; j < 64u; ++j) {
-                const float kj = float(tg_k_hist[dk_off + j]);
-                s_reg[j] *= gt;
-                kv_part = fma(s_reg[j], kj, kv_part);
-            }
-            const float kv_mem = kv_part + simd_shuffle_xor(kv_part, 1u);
-            const float delta  = (vt - kv_mem) * bt;
-
-            float y_part = 0.0f;
-            #pragma unroll
-            for (uint j = 0u; j < 64u; ++j) {
-                const float kj = float(tg_k_hist[dk_off + j]);
-                const float qj = tg_q[dk_off + j];
-                s_reg[j] = fma(delta, kj, s_reg[j]);
-                y_part   = fma(s_reg[j], qj, y_part);
-            }
-            const float y_val = y_part + simd_shuffle_xor(y_part, 1u);
-
-            const float sq = (half_k == 0u) ? (y_val * y_val) : 0.0f;
-            const float sg_sq = simd_sum(sq);
-            if (simd_lid == 0u) tg_norm_part[simd_gid] = sg_sq;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            const float total_sq = (tg_norm_part[0] + tg_norm_part[1]) + (tg_norm_part[2] + tg_norm_part[3]) +
-                                   (tg_norm_part[4] + tg_norm_part[5]) + (tg_norm_part[6] + tg_norm_part[7]);
-            const float inv_rms = rsqrt(total_sq * (1.0f / 128.0f) + params.eps);
-            if (half_k == 0u) {
-                const bfloat z_gate = z_in[ulong(m) * ld_z + ulong(hv) * 128ul + ulong(dv)];
-                out[ulong(m) * 4096ul + ulong(hv) * 128ul + ulong(dv)] =
-                    sf_apply_rmsnorm_gated(y_val, z_gate, w_norm, inv_rms);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        if (params.mode == 0u) {
-            #pragma unroll
-            for (uint j = 0u; j < 64u; j += 4u) {
-                *reinterpret_cast<device float4*>(s_ptr + j) =
-                    float4(s_reg[j + 0u], s_reg[j + 1u], s_reg[j + 2u], s_reg[j + 3u]);
-            }
-        }
-    } else {
-        for (uint step = 0u; step < M_slot; ++step) {
-            const uint m = uint(tg_slot_rows[step]);
-            if (tid < 128u) {
-                tg_q[tid]                    = float(q_norm_in[(ulong(m) * 16ul + ulong(hk)) * 128ul + ulong(tid)]);
-                tg_k_hist[step * 128u + tid] = k_norm_in[(ulong(m) * 16ul + ulong(hk)) * 128ul + ulong(tid)];
-            }
-            if (tid == 0u) {
-                tg_g_hist[step] = g_in[ulong(m) * 32ul + ulong(hv)];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            for (uint p = simd_gid; p <= step; p += 8u) {
-                float kk_p = 0.0f;
-                float kq_p = 0.0f;
-                #pragma unroll
-                for (uint d = simd_lid; d < 128u; d += 32u) {
-                    const float kp = float(tg_k_hist[p * 128u + d]);
-                    const float ks = float(tg_k_hist[step * 128u + d]);
-                    const float qs = tg_q[d];
-                    kk_p = fma(kp, ks, kk_p);
-                    kq_p = fma(kp, qs, kq_p);
-                }
-                kk_p = simd_sum(kk_p);
-                kq_p = simd_sum(kq_p);
-                if (simd_lid == 0u) {
-                    tg_kk_anc[p] = kk_p;
-                    tg_kq_anc[p] = kq_p;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            float u0_part = 0.0f;
-            float w0_part = 0.0f;
-            #pragma unroll
-            for (uint j = 0u; j < 64u; ++j) {
-                const float ks = float(tg_k_hist[step * 128u + dk_off + j]);
-                const float qs = tg_q[dk_off + j];
-                u0_part = fma(s_reg[j], ks, u0_part);
-                w0_part = fma(s_reg[j], qs, w0_part);
-            }
-            const float u0 = u0_part + simd_shuffle_xor(u0_part, 1u);
-            const float w0 = w0_part + simd_shuffle_xor(w0_part, 1u);
-
-            float y_val = 0.0f;
-            if (half_k == 0u) {
-                const float g_cur = tg_g_hist[step];
-                const float b_cur = beta_in[ulong(m) * 32ul + ulong(hv)];
-                const float v_cur = float(v_prep_in[(ulong(m) * 32ul + ulong(hv)) * 128ul + ulong(dv)]);
-
-                float decay  = g_cur;
-                float kv_add = 0.0f;
-                int32_t anc  = tg_local_parent[step];
-                while (anc >= 0) {
-                    kv_add = fma(decay * tg_delta[uint(anc) * 128u + dv], tg_kk_anc[anc], kv_add);
-                    decay *= tg_g_hist[anc];
-                    anc    = tg_local_parent[anc];
-                }
-                const float kv_mem    = fma(decay, u0, kv_add);
-                const float delta_cur = (v_cur - kv_mem) * b_cur;
-                tg_delta[step * 128u + dv] = delta_cur;
-
-                float y_acc  = delta_cur * tg_kq_anc[step];
-                float decay2 = g_cur;
-                anc          = tg_local_parent[step];
-                while (anc >= 0) {
-                    y_acc   = fma(decay2 * tg_delta[uint(anc) * 128u + dv], tg_kq_anc[anc], y_acc);
-                    decay2 *= tg_g_hist[anc];
-                    anc     = tg_local_parent[anc];
-                }
-                y_val = fma(decay2, w0, y_acc);
-            }
-
-            const float sq = (half_k == 0u) ? (y_val * y_val) : 0.0f;
-            const float sg_sq = simd_sum(sq);
-            if (simd_lid == 0u) tg_norm_part[simd_gid] = sg_sq;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            const float total_sq = (tg_norm_part[0] + tg_norm_part[1]) + (tg_norm_part[2] + tg_norm_part[3]) +
-                                   (tg_norm_part[4] + tg_norm_part[5]) + (tg_norm_part[6] + tg_norm_part[7]);
-            const float inv_rms = rsqrt(total_sq * (1.0f / 128.0f) + params.eps);
-            if (half_k == 0u) {
-                const bfloat z_gate = z_in[ulong(m) * ld_z + ulong(hv) * 128ul + ulong(dv)];
-                out[ulong(m) * 4096ul + ulong(hv) * 128ul + ulong(dv)] =
-                    sf_apply_rmsnorm_gated(y_val, z_gate, w_norm, inv_rms);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-    }
-}
 )MSL";
 
 struct SfRtGdnConvCfgHost {
@@ -3338,6 +3106,8 @@ struct SfRuntime::PipelineCache {
     // `kernels/sf_qmm.metal` + runtime QMM PSOs
     PsoRef qmm_decode_gemv         = nil;
     PsoRef qmm_verify_splitk       = nil;
+    PsoRef qmm_verify_wide         = nil;
+    bool   wide_verify             = false;
     PsoRef moe_down_parallel9      = nil;
     PsoRef qmm_router_2048         = nil;
     PsoRef qmm_rowmajor_m1        = nil;
@@ -3376,6 +3146,9 @@ struct SfRuntime::PipelineCache {
 
     // `kernels/sf_moe.metal` + runtime MoE PSOs
     PsoRef moe_router_topk_only   = nil;
+    PsoRef moe_group_small        = nil;
+    PsoRef moe_group_up_bf16      = nil;
+    PsoRef moe_group_down_bf16    = nil;
     PsoRef moe_q4_up_select       = nil;
     PsoRef moe_q4_down_all9       = nil;
     PsoRef moe_direct_up_all9     = nil;
@@ -3404,6 +3177,7 @@ struct SfRuntime::PipelineCache {
     PsoRef rt_gdn_verify_fast     = nil;
     PsoRef gdn_commit             = nil;
     PsoRef gdn_prefill_chunk      = nil;
+    PsoRef gdn_verify_chains      = nil;
     PsoRef gdn_prefill_norm       = nil;
     PsoRef rt_gdn_conv_contig     = nil;
     PsoRef rt_hc_down_epilogue    = nil;
@@ -3491,7 +3265,39 @@ bool SfRuntime::init(
         return false;
     }
 
-    return ctx_.commit_residency(out_err);
+    draft_head_ = weights_.lm_head;
+    if (!quantize_drafter_q4 || !weights_.dflash.loaded || draft_head_.quant_bits != 16u)
+        return ctx_.commit_residency(out_err);
+
+    constexpr uint64_t elements = uint64_t(kVocabSize) * kDFlashHiddenSize;
+    auto quant = ctx_.get_pso("sf_df_quant");
+    auto swizzle = ctx_.get_pso("sf_df_swizzle");
+    auto& head = draft_head_;
+    head.data = ctx_.alloc_buffer(elements / 2, false, "draft_head_q4");
+    head.sb = ctx_.alloc_buffer(elements / 16, false, "draft_head_scales");
+    head.swizzled = ctx_.alloc_buffer(elements / 2, false, "draft_head_swizzled");
+    if (!quant || !swizzle || !head.valid() || !head.sb.valid() || !head.has_swizzle()) {
+        if (out_err) *out_err = "Could not initialize Q4 draft head";
+        return false;
+    }
+    head.dtype = pack::SF_DTYPE_Q4_AFFINE;
+    head.quant_bits = 4;
+    head.group_size = 64;
+    if (!ctx_.commit_residency(out_err)) return false;
+    auto cb = ctx_.new_command_buffer();
+    auto enc = [cb computeCommandEncoder];
+    const auto& dummy = pso_cache_->dummy_buf;
+    [enc setComputePipelineState:quant];
+    bind_buf(enc, weights_.lm_head.data, dummy, 0);
+    bind_buf(enc, head.sb, dummy, 1);
+    bind_buf(enc, head.data, dummy, 2);
+    [enc dispatchThreadgroups:MTLSizeMake(elements / 2 / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc setComputePipelineState:swizzle];
+    bind_buf(enc, head.data, dummy, 0);
+    bind_buf(enc, head.swizzled, dummy, 1);
+    [enc dispatchThreadgroups:MTLSizeMake(elements / 8 / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc endEncoding];
+    return ctx_.submit_and_wait(cb, nullptr, out_err);
 }
 
 bool SfRuntime::bind_all_weights(std::string* out_err) {
@@ -3691,6 +3497,7 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
 
     pc.qmm_decode_gemv         = fetch("sf_qmm_decode_gemv", true);
     pc.qmm_verify_splitk       = fetch("sf_qmm_verify_splitk", true);
+    pc.qmm_verify_wide         = fetch("sf_qmm_verify_wide", true);
     pc.moe_down_parallel9      = fetch("sf_moe_down_parallel9", true);
     pc.qmm_router_2048         = fetch("sf_qmm_router_2048", true);
     pc.qmm_rowmajor_m1        = fetch("sf_rt_qmm_rowmajor_m1",        true);
@@ -3728,6 +3535,9 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.ple_commit             = fetch("sf_ple_commit",                true);
 
     pc.moe_router_topk_only   = fetch("sf_moe_router_topk_only",      true);
+    pc.moe_group_small        = fetch("sf_moe_group_small", true);
+    pc.moe_group_up_bf16      = fetch("sf_moe_group_up_bf16", true);
+    pc.moe_group_down_bf16    = fetch("sf_moe_group_down_bf16", true);
     pc.moe_q4_up_select       = fetch("sf_moe_q4_up_select",          true);
     pc.moe_q4_down_all9       = fetch("sf_moe_q4_down_all9",          true);
     pc.moe_direct_up_all9     = fetch("sf_moe_direct_up_all9",        true);
@@ -3755,6 +3565,7 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.rt_gdn_verify_fast     = fetch("sf_rt_gdn_verify_fast",      true);
     pc.gdn_commit             = fetch("sf_gdn_commit",              true);
     pc.gdn_prefill_chunk      = fetch("sf_gdn_prefill_chunk",       true);
+    pc.gdn_verify_chains      = fetch("sf_gdn_verify_chains",       true);
     pc.gdn_prefill_norm       = fetch("sf_gdn_prefill_norm",        true);
     pc.rt_gdn_conv_contig     = fetch("sf_rt_gdn_conv_contig",      true);
     pc.rt_hc_down_epilogue    = fetch("sf_rt_hc_down_epilogue",     true);
@@ -3783,7 +3594,7 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.dflash_extract_top16 = fetch("sf_dflash_extract_top16",    weights_.dflash.loaded);
     pc.rt_dflash_top16_s1   = fetch("sf_rt_dflash_top16_s1",      weights_.dflash.loaded);
     pc.rt_dflash_top16_s2   = fetch("sf_rt_dflash_top16_s2",      weights_.dflash.loaded);
-    pc.dflash_cand_sel      = fetch("sf_dflash_candidate_select", weights_.dflash.loaded);
+    pc.dflash_cand_sel      = fetch("sf_df_edges",              weights_.dflash.loaded);
 
     return (out_err == nullptr || out_err->empty());
 }
@@ -3945,7 +3756,7 @@ void SfRuntime::restore_recurrent_snapshot(
 // GPU Dispatch Building Blocks (Single-Encoder Zero-CPU-Sync Pipeline)
 // ============================================================================
 
-// Serial encoders (draft/commit and MTP) already order dispatches.
+// Serial encoders (small verify batches, draft/commit and MTP) order dispatches.
 static inline void buffer_barrier(id<MTLComputeCommandEncoder> enc) {
     if (enc.dispatchType == MTLDispatchTypeConcurrent)
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -4014,9 +3825,13 @@ static void encode_qmm_impl(
                                can_mma && (w.has_swizzle() || w.quant_bits == 16u);
     const bool aligned = (p.ld_x % 8u) == 0u;
     const bool q4 = w.quant_bits == 4u && w.group_size == 64u;
-    const bool router = M <= 16u && K == 2048u && N <= 512u && aligned &&
+    // Q4 packs have Q8 routers. Retain the FP32 affine router on wider
+    // verification batches. BF16 routers use split-K above 16 rows.
+    const bool wide = pc.wide_verify && M > 16u && M <= 48u;
+    const bool router = (M <= 16u || (wide && w.quant_bits == 8u)) &&
+        K == 2048u && N <= 512u && aligned &&
         (w.quant_bits == 16u || (w.quant_bits == 8u && (w.group_size == 64u || w.group_size == 128u)));
-    const bool split_k = (M >= 5u || (M == 4u && K == 256u)) && M <= 16u && aligned && can_mma &&
+    const bool split_k = (M >= 5u || (M == 4u && K == 256u)) && (M <= 16u || wide) && aligned && can_mma &&
         (w.quant_bits == 16u || (q4 && K % 64u == 0u && w.has_swizzle()));
     MTLSize grid;
     if (router) {
@@ -4027,7 +3842,7 @@ static void encode_qmm_impl(
         [enc setComputePipelineState:pc.qmm_decode_gemv];
         grid = MTLSizeMake(N / 4u, 1, 1);
     } else if (split_k) {
-        [enc setComputePipelineState:pc.qmm_verify_splitk];
+        [enc setComputePipelineState:wide ? pc.qmm_verify_wide : pc.qmm_verify_splitk];
         grid = MTLSizeMake(N / 8u, 1, 1);
     } else if (M == 1u && p.ld_x == K) {
         [enc setComputePipelineState:pc.qmm_rowmajor_m1];
@@ -4361,7 +4176,7 @@ static void encode_gdn_layer_impl(
     int32_t prefill_slot_id,
     bool in_place_mode0,
     bool use_fast_gdn_24 = false,
-    int32_t verify_chain_slot = -1
+    bool verify_chains = false
 ) {
     // Select per-GDN-layer verify buffers when `mode == 1` (speculative verify) so `sf_gdn_commit`
     // has all 30 layers' `k_norm`, `v_prep`, `g`, `beta`, `qkv_raw` preserved without recompute!
@@ -4461,20 +4276,21 @@ static void encode_gdn_layer_impl(
 
     }
 
-    // A single linear proposal can reuse the tiled recurrence without
-    // overwriting persistent state. Branches need ancestor-specific deltas.
-    if (is_prefill_chunk || verify_chain_slot >= 0) {
+    // Linear proposals can reuse the tiled recurrence without overwriting
+    // persistent state. Branches need ancestor-specific deltas.
+    if (is_prefill_chunk || verify_chains) {
         SfGdnParams gp_pf{
             M,
-            1u,
+            num_seqs,
             static_cast<uint32_t>(gdn_ord),
             is_prefill_chunk ? 3u : 1u,
             kRmsNormEps,
             ld_qkv,
             ld_z,
-            static_cast<uint32_t>(is_prefill_chunk ? prefill_slot_id : verify_chain_slot)
+            is_prefill_chunk ? static_cast<uint32_t>(prefill_slot_id) : 0u
         };
-        [enc setComputePipelineState:pc.gdn_prefill_chunk];
+        [enc setComputePipelineState:is_prefill_chunk ? pc.gdn_prefill_chunk : pc.gdn_verify_chains];
+        if (!is_prefill_chunk) bind_buf(enc, sc.commit_local_rows, pc.dummy_buf, 5);
         bind_buf(enc, sc.gdn_q_norm,   pc.dummy_buf, 0);
         bind_buf(enc, k_buf,           pc.dummy_buf, 1);
         bind_buf(enc, v_buf,           pc.dummy_buf, 2);
@@ -4484,7 +4300,7 @@ static void encode_gdn_layer_impl(
         // The routed output buffer is idle here and holds 8192 floats per token.
         bind_buf(enc, sc.moe_down_tmp, pc.dummy_buf, 8);
         [enc setBytes:&gp_pf length:sizeof(gp_pf) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 4, num_seqs) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         buffer_barrier(enc);
         [enc setComputePipelineState:pc.gdn_prefill_norm];
@@ -4515,7 +4331,8 @@ static void encode_gdn_layer_impl(
         bind_buf(enc, z_s,                pc.dummy_buf, 5);
         bind_buf(enc, gdn_w.norm.data,    pc.dummy_buf, 6);
         bind_buf(enc, meta_slice,         pc.dummy_buf, 7);
-        bind_buf(enc, active_slots_slice, pc.dummy_buf, 8);
+        const bool use_spans = !in_place_mode0 && use_fast_gdn_24;
+        bind_buf(enc, use_spans ? sc.commit_local_rows : active_slots_slice, pc.dummy_buf, 8);
         bind_buf(enc, sb.gdn_state,       pc.dummy_buf, 9);
         bind_buf(enc, gdn_mid_4096,       pc.dummy_buf, 10);
         [enc setBytes:&gp_ver length:sizeof(gp_ver) atIndex:11];
@@ -4794,8 +4611,14 @@ static void encode_moe_layer_impl(
                           up.group_size == 64u && down.group_size == 64u &&
                           up.has_swizzle() && down.has_swizzle();
     const bool bf16_tiles = up.quant_bits == 16u && down.quant_bits == 16u;
-    const bool use_tiled_moe = M >= 16u && (q4_tiles || bf16_tiles);
-    // At most 8*M descriptors, 16 B each. Gate + up are fused and leave
+
+    // Preserve the decode reductions through M=12. At M=13..15 BF16
+    // benefits from sharing register loads across short runs of rows.
+    // Q4 is faster on the existing swizzled eight-row tiles.
+    const bool grouped = bf16_tiles && M < 16u;
+    const bool use_tiled_moe = q4_tiles || (M >= 16u && bf16_tiles);
+    const bool multi_shared = grouped || use_tiled_moe || M >= 16u;
+    // At most 8*M descriptors plus a count. Gate + up are fused and leave
     // their [8*M,1024] arena slice free for the compact tile list.
     const auto& tile_ids = use_tiled_moe ? sc.moe_gate_up_mid : sc.moe_csr_active_ids;
     const auto& slot_weights = use_tiled_moe ? sc.moe_topk_weights : sc.moe_csr_row_weights;
@@ -4804,7 +4627,7 @@ static void encode_moe_layer_impl(
 
     // Overlap the independent shared path with routing. The barriers
     // cover the producer/consumer pairs of both branches.
-    if (M >= 16u) {
+    if (multi_shared) {
         encode_qmm_impl(enc, pc, x_slice, moe_w.shared_gate_up,     sc.proj_qkv,           M, kQmmFlagOutF32);
         encode_qmm_impl(enc, pc, x_slice, moe_w.shared_gate_scalar, sc.shared_gate_scalar, M, kQmmFlagOutF32);
     } else {
@@ -4820,14 +4643,19 @@ static void encode_moe_layer_impl(
         [enc dispatchThreadgroups:MTLSizeMake(129, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     buffer_barrier(enc);
-    [enc setComputePipelineState:pc.rt_moe_topk_parallel];
+    [enc setComputePipelineState:grouped ? pc.moe_group_small : pc.rt_moe_topk_parallel];
     bind_buf(enc, sc.moe_router_logits, pc.dummy_buf, 0);
     bind_buf(enc, sc.moe_topk_ids,      pc.dummy_buf, 1);
     bind_buf(enc, sc.moe_topk_weights,  pc.dummy_buf, 2);
     [enc setBytes:&mp_router length:sizeof(mp_router) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake((M + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (grouped) {
+        bind_buf(enc, sc.moe_gate_up_mid, pc.dummy_buf, 4);
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+    } else {
+        [enc dispatchThreadgroups:MTLSizeMake((M + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
 
-    if (M >= 16u) {
+    if (multi_shared) {
         uint32_t sw_cfg[2] = {M, static_cast<uint32_t>(kSharedInterSize)};
         [enc setComputePipelineState:pc.rt_sh_swiglu_scale];
         bind_buf(enc, sc.proj_qkv,           pc.dummy_buf, 0);
@@ -4839,6 +4667,37 @@ static void encode_moe_layer_impl(
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     buffer_barrier(enc);
+    auto combine = [&](const uint32_t* panel) {
+        [enc setComputePipelineState:pc.rt_sh_routed_combine];
+        bind_buf(enc, sc.proj_qkv,       pc.dummy_buf, 0);
+        bind_buf(enc, sc.hc_lowrank_tmp, pc.dummy_buf, 1);
+        bind_buf(enc, sc.moe_down_tmp,   pc.dummy_buf, 2);
+        bind_buf(enc, out_slice,         pc.dummy_buf, 3);
+        [enc setBytes:panel length:2 * sizeof(uint32_t) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(panel[1] / 512u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    };
+    if (grouped) {
+        // Dispatch at most one group per slot and skip inactive entries.
+        auto project = [&](bool is_up) {
+            [enc setComputePipelineState:is_up ? pc.moe_group_up_bf16 : pc.moe_group_down_bf16];
+            bind_buf(enc, is_up ? x_slice : sc.moe_swiglu_mid, pc.dummy_buf, 0);
+            bind_buf(enc, is_up ? up.data : down.data, pc.dummy_buf, 1);
+            bind_buf(enc, sc.moe_gate_up_mid, pc.dummy_buf, 2);
+            bind_buf(enc, is_up ? sc.moe_swiglu_mid : sc.moe_down_tmp, pc.dummy_buf, 3);
+            if (!is_up) bind_buf(enc, sc.moe_topk_weights, pc.dummy_buf, 4);
+            [enc dispatchThreadgroups:MTLSizeMake(is_up ? 64u : 256u, 8u * M, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+        project(true);
+        encode_qmm_impl(enc, pc, sc.shared_swiglu_mid, moe_w.shared_down, sc.proj_qkv, M);
+        buffer_barrier(enc);
+        project(false);
+        buffer_barrier(enc);
+        const uint32_t panel[2] = {0u, 2048u};
+        combine(panel);
+        return;
+    }
+
     [enc setComputePipelineState:use_tiled_moe ? pc.rt_moe_build_csr_tiled32 : pc.rt_moe_build_csr_fast];
     bind_buf(enc, sc.moe_topk_ids,        pc.dummy_buf, 0);
     bind_buf(enc, sc.moe_topk_weights,    pc.dummy_buf, 1);
@@ -4854,7 +4713,7 @@ static void encode_moe_layer_impl(
     const uint32_t panel_cols = (use_tiled_moe && M >= 2048u) ? 512u : 2048u;
     if (use_tiled_moe) [enc setBytes:&panel_cols length:sizeof(panel_cols) atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    if (M >= 16u) {
+    if (multi_shared) {
         encode_qmm_impl(enc, pc, sc.shared_swiglu_mid, moe_w.shared_down, sc.proj_qkv, M);
     }
 
@@ -4894,14 +4753,8 @@ static void encode_moe_layer_impl(
                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         buffer_barrier(enc);
-        if (M >= 16u) {
-            [enc setComputePipelineState:pc.rt_sh_routed_combine];
-            bind_buf(enc, sc.proj_qkv,       pc.dummy_buf, 0);
-            bind_buf(enc, sc.hc_lowrank_tmp, pc.dummy_buf, 1);
-            bind_buf(enc, sc.moe_down_tmp,   pc.dummy_buf, 2);
-            bind_buf(enc, out_slice,         pc.dummy_buf, 3);
-            [enc setBytes:panel length:sizeof(panel) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(panel_cols / 512u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (multi_shared) {
+            combine(panel);
         } else {
             [enc setComputePipelineState:pc.moe_shared_expert];
             bind_buf(enc, sc.shared_swiglu_mid,   pc.dummy_buf, 0);
@@ -5494,7 +5347,10 @@ bool SfRuntime::run_verify_forward(
 
         auto& sc = ctx_.scratch();
         auto& sb = ctx_.state_buffers();
-        const auto& pc = *pso_cache_;
+        // Scope the wider projections to target verification. Prefill tails,
+        // MTP and DFlash continue to use the original dispatch table.
+        auto pc = *pso_cache_;
+        pc.wide_verify = true;
 
         int32_t*          tok_dst     = sc.token_ids.as<int32_t>();
         SfTokenRowMeta*   meta_dst    = sc.row_meta.as<SfTokenRowMeta>();
@@ -5508,7 +5364,10 @@ bool SfRuntime::run_verify_forward(
         bool     any_gpu_gumbel      = false;
         bool     all_inplace_mode0   = true;
         bool     any_dflash_active   = false;
-        bool     single_chain = tasks.size() == 1u;
+        bool     all_chains = tasks.size() <= 2u;
+        // Commit runs after verify completes, so its row scratch is free for
+        // contiguous GDN spans {physical slot, first row, count, is linear}.
+        auto* gdn_spans = sc.commit_local_rows.as<uint32_t>();
         std::vector<std::pair<int32_t, int32_t>> all_cows;
 
         const uint32_t num_seqs = static_cast<uint32_t>(tasks.size());
@@ -5540,9 +5399,10 @@ bool SfRuntime::run_verify_forward(
             const float inv_t = slot_gumbel ? (1.0f / sl.sample_params.temperature) : 0.0f;
             const float cur_t = slot_gumbel ? sl.sample_params.temperature : 0.0f;
 
+            bool linear = true;
             for (uint32_t ni = 0; ni < m_slot; ++ni) {
                 const auto& nd = t.plan.nodes[ni];
-                if (nd.parent != static_cast<int32_t>(ni) - 1) single_chain = false;
+                if (nd.parent != static_cast<int32_t>(ni) - 1) linear = false;
                 const uint32_t r = row_off + ni;
                 int32_t p1 = 0, p2 = 0;
                 t.plan.ple_history_for_node(static_cast<int32_t>(ni), p1, p2);
@@ -5568,6 +5428,11 @@ bool SfRuntime::run_verify_forward(
                     0u
                 };
             }
+            gdn_spans[si * 4u]     = static_cast<uint32_t>(sl.slot_id);
+            gdn_spans[si * 4u + 1] = row_off;
+            gdn_spans[si * 4u + 2] = m_slot;
+            gdn_spans[si * 4u + 3] = linear;
+            all_chains &= linear;
             total_M += m_slot;
         }
 
@@ -5584,7 +5449,11 @@ bool SfRuntime::run_verify_forward(
             }
         }
 
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        // Small batches have few independent dispatches. Above 12 rows the
+        // shared expert path can overlap routing on a concurrent encoder.
+        id<MTLComputeCommandEncoder> enc = total_M <= 12u
+            ? [cb computeCommandEncoder]
+            : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (enc == nil) {
             if (out_err) *out_err = "Failed to create Metal ComputeCommandEncoder";
             return false;
@@ -5705,7 +5574,7 @@ bool SfRuntime::run_verify_forward(
                         total_M, num_seqs, /*is_prefill_chunk=*/false, -1,
                         /*in_place_mode0=*/all_inplace_mode0,
                         /*use_fast_gdn_24=*/(max_slot_m <= 24u),
-                        single_chain && !all_inplace_mode0 ? act_slots[0] : -1
+                        all_chains && !all_inplace_mode0
                     );
                 }
                 buffer_barrier(enc);
@@ -6035,15 +5904,11 @@ bool SfRuntime::commit_and_draft_batch(
         }
 
         // --------------------------------------------------------------------
-        // B. Batched 5-Layer DFlash2 Block-8 + `CandidateSelector` (~0.35 ms in M3 Ultra SLC!)
-        // --------------------------------------------------------------------
+        // B. Both block sizes fit the 64 * 8 scratch allocation.
         const uint32_t B_df = static_cast<uint32_t>(dflash_draft_indices.size());
-        // A stochastic draft is the unary Gumbel winner, using exactly the
-        // same Philox key, score arithmetic and tie break as target verify.
-        auto coupled = [](const sf::spec::SampleParams& sp) {
-            return std::isfinite(sp.temperature) && sp.temperature > 0.0f &&
-                   !needs_filtered_cpu_sampling(sp);
-        };
+        const uint32_t L = B_df <= 2 && std::any_of(dflash_draft_indices.begin(),
+            dflash_draft_indices.end(), [&](size_t i) { return commits[i].long_draft; }) ? 16u : 8u;
+        const uint32_t D = L - 1;
         if (B_df > 0u) {
             int32_t* df_aslots = sc.dflash_act_slots.as<int32_t>();
             int32_t* df_alens  = sc.dflash_act_lens.as<int32_t>();
@@ -6055,18 +5920,18 @@ bool SfRuntime::commit_and_draft_batch(
                 df_aslots[b]   = ct.slot->slot_id;
                 df_alens[b]    = ct.slot->committed_len;
                 df_anch[b]     = ct.next_anchor;
-                df_bids[b * 8u + 0u] = ct.next_anchor;
-                for (uint32_t j = 1u; j < 8u; ++j) {
-                    df_bids[b * 8u + j] = kTokDFlashMask;
+                df_bids[b * L + 0u] = ct.next_anchor;
+                for (uint32_t j = 1u; j < L; ++j) {
+                    df_bids[b * L + j] = kTokDFlashMask;
                 }
             }
 
-            const uint32_t BL = B_df * 8u;
-            const uint32_t B7 = B_df * 7u;
+            const uint32_t BL = B_df * L;
+            const uint32_t draft_rows = B_df * D;
             constexpr float kDFlashAttnScale = 0.08838834764831845f;
             float eps = kRmsNormEps;
 
-            // 1. Target `embed_tokens` lookup on `[anchor, MASK x 7]` -> `dflash_blk_h [B*8, 2048]`
+            // 1. Target `embed_tokens` lookup on `[anchor, MASK x (L-1)]` -> `dflash_blk_h [B*L, 2048]`
             encode_embed_lookup_impl(
                 enc, pc, sc.dflash_blk_ids, weights_.embed_tokens, sc.dflash_blk_h,
                 BL, static_cast<uint32_t>(kDFlashHiddenSize)
@@ -6077,7 +5942,7 @@ bool SfRuntime::commit_and_draft_batch(
                 const auto& df = weights_.dflash.layers[static_cast<size_t>(dl)];
                 SfDFlashParams dfp{
                     B_df,
-                    static_cast<uint32_t>(kDFlashBlockSize),
+                    L,
                     static_cast<uint32_t>(dl),
                     static_cast<uint32_t>(kDFlashCandidateTopK),
                     kDFlashAttnScale,
@@ -6137,7 +6002,7 @@ bool SfRuntime::commit_and_draft_batch(
                 bind_buf(enc, sc.dflash_blk_norm,  pc.dummy_buf, 9);
                 [enc setBytes:&dfp length:sizeof(dfp) atIndex:10];
                 [enc setBytes:&qkv_stride length:sizeof(qkv_stride) atIndex:11];
-                [enc dispatchThreadgroups:MTLSizeMake(16, 8, B_df) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(16, L, B_df) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                 encode_qmm_impl(enc, pc, sc.dflash_blk_norm, df.o_proj, sc.dflash_blk_sub, BL);
 
@@ -6208,28 +6073,25 @@ bool SfRuntime::commit_and_draft_batch(
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
 
-            // 3. Readout Norm (`[B*7, 2048]`) + Zero-Logits-Write Row-Major Top-16 (+ Coupled Philox4x32 Gumbel!) + `CandidateSelector`
-            uint32_t out_norm_cfg[2] = {B7, 1u};
+            // 3. Readout Norm (`[B*D, 2048]`) + Top-16 (+ Coupled Philox4x32 Gumbel!) + `CandidateSelector`
+            uint32_t out_norm_cfg[2] = {draft_rows, D};
             [enc setComputePipelineState:pc.dflash_rmsnorm];
             bind_buf(enc, sc.dflash_blk_h,               pc.dummy_buf, 0);
             bind_buf(enc, weights_.dflash.final_norm.data,pc.dummy_buf, 1);
             bind_buf(enc, sc.dflash_blk_norm,            pc.dummy_buf, 2);
             [enc setBytes:out_norm_cfg length:sizeof(out_norm_cfg) atIndex:3];
             [enc setBytes:&eps length:sizeof(eps) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(B7, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(draft_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            bool any_df_gumbel = false, any_selector = false;
             auto* df_gr = sc.lm_gumbel_rows.as<SfLmGumbelRowHost>();
             for (uint32_t b = 0; b < B_df; ++b) {
                 const auto& ct = commits[dflash_draft_indices[b]];
                 const auto& sp = ct.slot->sample_params;
-                const bool use_g = coupled(sp);
-                any_df_gumbel |= use_g;
-                any_selector  |= !use_g;
+                const bool use_g = std::isfinite(sp.temperature) && sp.temperature > 0;
                 const float inv_t = use_g ? (1.0f / sp.temperature) : 0.0f;
                 const float cur_t = use_g ? sp.temperature : 0.0f;
-                for (uint32_t p_idx = 0; p_idx < 7u; ++p_idx) {
-                    df_gr[b * 7u + p_idx] = SfLmGumbelRowHost{
+                for (uint32_t p_idx = 0; p_idx < D; ++p_idx) {
+                    df_gr[b * D + p_idx] = SfLmGumbelRowHost{
                         sp.seed,
                         static_cast<uint64_t>(ct.slot->committed_len + static_cast<int32_t>(p_idx)),
                         inv_t,
@@ -6240,19 +6102,22 @@ bool SfRuntime::commit_and_draft_batch(
                 }
             }
 
-            // Only the greedy drafter may skip head rows. Keep the full
-            // logits for all sampled/mixed batches and for the target.
+            // Consecutive slots with equal vocabulary coverage share a projection.
+            // The serial encoder permits reuse of logits after each extraction.
             static const bool full_head = std::getenv("SF_DFLASH_FULL_HEAD") != nullptr;
-            const bool compact = !full_head && !any_df_gumbel &&
-                std::all_of(dflash_draft_indices.begin(), dflash_draft_indices.end(), [&](size_t ci) {
-                    return spec::draft_head_covers_recent(commits[ci].slot->tokens);
-                });
-            const uint32_t scored = compact ? spec::kDraftHeadRows : uint32_t(kVocabSize);
-            if (compact) {
-                // The packed and row-major weights and corresponding scales
-                // can all be sliced at these 64-row boundaries without copies.
+            auto compact_slot = [&](uint32_t b) {
+                return !full_head && spec::draft_head_covers_recent(commits[dflash_draft_indices[b]].slot->tokens);
+            };
+            for (uint32_t b = 0; b < B_df;) {
+                const bool compact = compact_slot(b);
+                const uint32_t first_row = b * D;
+                do { ++b; } while (b < B_df && compact_slot(b) == compact);
+                const uint32_t count = b * D - first_row;
+                const uint32_t scored = compact ? spec::kDraftHeadRows : uint32_t(kVocabSize);
+                constexpr uint64_t bytes = kDFlashHiddenSize * 2;
+                const auto input = sc.dflash_blk_norm.subslice(first_row * bytes, count * bytes);
                 auto project_range = [&](uint32_t first, uint32_t rows, uint32_t col) {
-                    SfWeightTensor head = weights_.lm_head;
+                    SfWeightTensor head = draft_head_;
                     head.shape[0] = rows;
                     for (auto* slice : {&head.data, &head.sb, &head.swizzled}) {
                         if (!slice->valid()) continue;
@@ -6261,50 +6126,33 @@ bool SfRuntime::commit_and_draft_batch(
                     }
                     const uint64_t offset = uint64_t(col) * sizeof(float);
                     const auto out = sc.logits_f32.subslice(offset, sc.logits_f32.nbytes - offset);
-                    encode_qmm_impl(enc, pc, sc.dflash_blk_norm, head, out, B7, kQmmFlagOutF32, 0, scored);
+                    encode_qmm_impl(enc, pc, input, head, out, count, kQmmFlagOutF32, 0, scored);
                 };
-                project_range(0, spec::kDraftCommonRows, 0);
-                project_range(spec::kDraftTailStart, kVocabSize - spec::kDraftTailStart, spec::kDraftCommonRows);
-            } else {
-                encode_lm_head_impl(enc, pc, sc, sc.dflash_blk_norm, weights_.lm_head,
-                                    B7, /*need_full_logits=*/!any_df_gumbel,
-                                    /*need_top16=*/false, any_df_gumbel);
-            }
-            if (any_selector) {
-                encode_qmm_impl(enc, pc, sc.dflash_blk_norm, weights_.dflash.cand_hproj, sc.dflash_cand_hproj, B7);
-                uint32_t topk_cfg[4] = {B7, scored, compact ? spec::kDraftCommonRows : scored, kVocabSize};
+                if (compact) {
+                    project_range(0, spec::kDraftCommonRows, 0);
+                    project_range(spec::kDraftTailStart, kVocabSize - spec::kDraftTailStart, spec::kDraftCommonRows);
+                } else project_range(0, scored, 0);
+                uint32_t topk_cfg[4] = {count, scored, compact ? spec::kDraftCommonRows : scored, kVocabSize};
                 [enc setComputePipelineState:pc.dflash_extract_top16];
                 bind_buf(enc, sc.logits_f32,          pc.dummy_buf, 0);
-                bind_buf(enc, sc.dflash_top16_ids,    pc.dummy_buf, 1);
-                bind_buf(enc, sc.dflash_top16_logits, pc.dummy_buf, 2);
+                bind_buf(enc, sc.dflash_top16_ids.subslice(first_row * 64, count * 64),    pc.dummy_buf, 1);
+                bind_buf(enc, sc.dflash_top16_logits.subslice(first_row * 64, count * 64), pc.dummy_buf, 2);
                 [enc setBytes:topk_cfg length:sizeof(topk_cfg) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(B7, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
 
-                SfDFlashParams sel_p{
-                    B_df,
-                    static_cast<uint32_t>(kDFlashBlockSize),
-                    0u,
-                    static_cast<uint32_t>(kDFlashCandidateTopK),
-                    kDFlashAttnScale,
-                    kRopeTheta,
-                    kRmsNormEps,
-                    0.0f
-                };
-                [enc setComputePipelineState:pc.dflash_cand_sel];
-                bind_buf(enc, sc.dflash_top16_ids,             pc.dummy_buf, 0);
-                bind_buf(enc, sc.dflash_top16_logits,          pc.dummy_buf, 1);
-                bind_buf(enc, sc.dflash_cand_hproj,            pc.dummy_buf, 2);
-                bind_buf(enc, sc.dflash_anchors,               pc.dummy_buf, 3);
-                bind_buf(enc, weights_.dflash.cand_pred_cb.data,pc.dummy_buf, 4);
-                bind_buf(enc, weights_.dflash.cand_succ_cb.data,pc.dummy_buf, 5);
-                bind_buf(enc, sc.dflash_draft_out,             pc.dummy_buf, 6);
-                bind_buf(enc, sc.dflash_sel_scores,            pc.dummy_buf, 7);
-                bind_buf(enc, sc.dflash_alt_parents,           pc.dummy_buf, 8);
-                bind_buf(enc, sc.dflash_alt_tokens,            pc.dummy_buf, 9);
-                bind_buf(enc, sc.dflash_alt_probs,             pc.dummy_buf, 10);
-                [enc setBytes:&sel_p length:sizeof(sel_p) atIndex:11];
-                [enc dispatchThreadgroups:MTLSizeMake(B_df, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
             }
+            encode_qmm_impl(enc, pc, sc.dflash_blk_norm, weights_.dflash.cand_hproj, sc.dflash_cand_hproj, draft_rows);
+            [enc setComputePipelineState:pc.dflash_cand_sel];
+            bind_buf(enc, sc.dflash_top16_ids,             pc.dummy_buf, 0);
+            bind_buf(enc, sc.dflash_top16_logits,          pc.dummy_buf, 1);
+            bind_buf(enc, sc.dflash_cand_hproj,            pc.dummy_buf, 2);
+            bind_buf(enc, sc.dflash_anchors,               pc.dummy_buf, 3);
+            bind_buf(enc, weights_.dflash.cand_pred_cb.data,pc.dummy_buf, 4);
+            bind_buf(enc, weights_.dflash.cand_succ_cb.data,pc.dummy_buf, 5);
+            bind_buf(enc, sc.lm_gumbel_rows,               pc.dummy_buf, 6);
+            bind_buf(enc, sc.dflash_sel_scores,            pc.dummy_buf, 7);
+            [enc setBytes:&D length:sizeof(D) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(draft_rows, 16, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
         }
 
         [enc endEncoding];
@@ -6314,93 +6162,47 @@ bool SfRuntime::commit_and_draft_batch(
             return false;
         }
 
-        // Unpack DFlash2 primary 7-token chain & top secondary CandidateSelector forks!
-        if (B_df > 0u && out_drafts) {
-            const int32_t* prim_ptr = sc.dflash_draft_out.as<int32_t>();
-            const int32_t* apar_ptr = sc.dflash_alt_parents.as<int32_t>();
-            const int32_t* atok_ptr = sc.dflash_alt_tokens.as<int32_t>();
-            const float*   aprb_ptr = sc.dflash_alt_probs.as<float>();
-            const float*   scr_ptr  = sc.dflash_sel_scores.as<float>();
-            const int32_t* t16_ptr  = sc.dflash_top16_ids.as<int32_t>();
-            const float*   t16v_ptr = sc.dflash_top16_logits.as<float>();
-
+        if (B_df && out_drafts) {
             for (uint32_t b = 0; b < B_df; ++b) {
-                const size_t ci = dflash_draft_indices[b];
-                auto& prop = (*out_drafts)[ci];
-                prop.valid  = true;
-                prop.source = sf::spec::kDraftDFlash2;
-                if (coupled(commits[ci].slot->sample_params)) {
-                    // Equivalent to top16_ids[p * 16 + 0]. Computing top-1
-                    // directly avoids ranking 15 discarded candidates and
-                    // adding a second, uncoupled codebook bias.
-                    const int32_t* winners = sc.greedy_out_ids.as<int32_t>() + b * 7u;
-                    prop.primary_chain.assign(winners, winners + 7u);
-                    continue;
+                auto& draft = (*out_drafts)[dflash_draft_indices[b]];
+                draft.valid = true;
+                draft.source = spec::kDraftDFlash2;
+                const auto* ids = sc.dflash_top16_ids.as<int32_t>() + b * D * 16;
+                const auto* prob = sc.dflash_sel_scores.as<float>() + b * D * 256;
+                int rank = 0;
+                float survival = 1.f;
+                for (uint32_t p = 0; p < D; ++p) {
+                    const float* q = prob + p * 256 + rank * 16;
+                    rank = int(std::max_element(q, q + 16) - q);
+                    draft.primary_chain.push_back(ids[p * 16 + rank]);
+                    draft.survival_probs[p] = (survival *= q[rank]);
                 }
-                prop.primary_chain.assign(prim_ptr + b * 7u, prim_ptr + b * 7u + 7u);
+                if (commits[dflash_draft_indices[b]].draft_mode != SF_SPEC_DFLASH2_TREE || B_df > 2) continue;
 
-                // Match the confidence to the token actually proposed by
-                // the selector, including its predecessor-dependent bias.
-                float cum = 1.0f;
-                float sum_p = 0.0f;
-                for (uint32_t p = 0; p < 7u; ++p) {
-                    const float*   row_s = scr_ptr  + (b * 7u + p) * 16u;
-                    const int32_t* row_i = t16_ptr  + (b * 7u + p) * 16u;
-                    const float*   row_l = t16v_ptr + (b * 7u + p) * 16u;
-
-                    const float lmax = row_l[0];
-                    float lsum = 0.0f;
-                    float lwin = 0.0f;
-                    for (uint32_t k = 0u; k < 16u; ++k) {
-                        const float el = std::exp(row_l[k] - lmax);
-                        lsum += el;
-                        if (row_i[k] == prop.primary_chain[p]) lwin = el;
-                    }
-                    const float u_prob = (lsum > 0.0f) ? ((lwin > 0.0f ? lwin : 1.0f) / lsum) : 0.5f;
-                    prop.unary_top1_probs[p] = u_prob;
-
-                    float smax = row_s[0];
-                    for (uint32_t k = 1u; k < 16u; ++k) smax = std::max(smax, row_s[k]);
-                    float esum = 0.0f;
-                    float ewin = 0.0f;
-                    for (uint32_t k = 0u; k < 16u; ++k) {
-                        const float e = std::exp(row_s[k] - smax);
-                        esum += e;
-                        if (row_i[k] == prop.primary_chain[p]) ewin = e;
-                    }
-                    const float wp = (esum > 0.0f) ? (ewin / esum) : u_prob;
-                    cum *= wp;
-                    prop.survival_probs[p] = cum;
-                    sum_p += wp;
-                }
-                prop.mean_confidence = sum_p / 7.0f;
-
-                // Unpack up to 4 2-token forks from `CandidateSelector` when `SF_SPEC_DFLASH2_TREE`
-                if (commits[ci].draft_mode == SF_SPEC_DFLASH2_TREE) {
-                    const int32_t* bp = apar_ptr + b * 8u;
-                    const int32_t* bt = atok_ptr + b * 8u;
-                    const float*   bw = aprb_ptr + b * 8u;
-                    for (uint32_t f = 0; f < 4u; ++f) {
-                        if (bw[f] < 0.08f || bp[f] < 0 || bp[f] > 6) continue;
-                        SfSlotDraftProposal::AltBranch br;
-                        br.parent_depth = bp[f];
-                        br.tokens.push_back(bt[f]);
-                        if (bp[4u + f] == static_cast<int32_t>(8u + f) && bw[4u + f] >= 0.12f) {
-                            br.tokens.push_back(bt[4u + f]);
-                        }
-                        prop.alt_branches.push_back(std::move(br));
-                        if (bp[4u + f] == 0 && bw[4u + f] >= 0.10f) {
-                            SfSlotDraftProposal::AltBranch br0;
-                            br0.parent_depth = 0;
-                            br0.tokens.push_back(bt[4u + f]);
-                            prop.alt_branches.push_back(std::move(br0));
+                // Expected accepted length is the sum of prefix masses. A child
+                // cannot exceed its parent, so best-first expansion is optimal
+                // for every node budget under the estimated conditionals.
+                struct Edge { int parent; uint32_t depth, rank; float mass; };
+                auto lower = [](const Edge& a, const Edge& b) { return a.mass < b.mass; };
+                std::vector<Edge> heap;
+                heap.reserve(256);
+                Edge node{0, 0, 0, 1.f};
+                for (int i = 0; i < 15; ++i) {
+                    if (node.depth < D) {
+                        const auto* q = prob + node.depth * 256 + node.rank * 16;
+                        for (unsigned r = 0; r < 16; ++r) {
+                            heap.push_back({i, node.depth + 1, r, node.mass * q[r]});
+                            std::push_heap(heap.begin(), heap.end(), lower);
                         }
                     }
+                    std::pop_heap(heap.begin(), heap.end(), lower);
+                    node = heap.back();
+                    heap.pop_back();
+                    draft.ranked.push_back({node.parent, ids[(node.depth - 1) * 16 + node.rank], node.mass});
                 }
             }
         }
 
-        // --------------------------------------------------------------------
         // C. Embedded 1-Layer MTP Drafter (`SF_SPEC_MTP`)
         // --------------------------------------------------------------------
         for (size_t ci : mtp_draft_indices) {
@@ -6465,7 +6267,6 @@ bool SfRuntime::commit_and_draft_batch(
                     prop.source          = sf::spec::kDraftMtp;
                     prop.primary_chain   = {sc.greedy_out_ids.as<int32_t>()[0]};
                     prop.survival_probs[0] = 0.78f;
-                    prop.mean_confidence = 0.78f;
                 }
             }
         }

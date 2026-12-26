@@ -642,7 +642,7 @@ kernel void sf_qmm_router_2048(
     }
 }
 
-// Verify (M = 5..16). Four SIMD groups split the K reduction within
+// Verify (M <= 48). Four SIMD groups split the K reduction within
 // one 8-column tile. Each weight is loaded once for all active rows.
 // Only the partial sums cross SIMD groups, through one barrier.
 template <uint Tiles>
@@ -726,10 +726,11 @@ SF_INLINE void sf_qmm_verify_tiles(
     for (uint r = 0; r < Tiles; ++r)
         partial[r * 128u + sg * 32u + lane] = sum[r];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg < Tiles && m + sg * 8u < p.M) {
-        threadgroup float2* base = partial + sg * 128u + lane;
+    // For 33..48 rows groups 0 and 1 also reduce tiles 4 and 5.
+    for (uint tile = sg; tile < Tiles && m + tile * 8u < p.M; tile += 4u) {
+        threadgroup float2* base = partial + tile * 128u + lane;
         const float2 total = (base[0] + base[32]) + (base[64] + base[96]);
-        const uint i = (m + sg * 8u) * p.ld_y + n;
+        const uint i = (m + tile * 8u) * p.ld_y + n;
         sf_qmm_write_elem(y, i, total.x, p.flags);
         sf_qmm_write_elem(y, i + 1u, total.y, p.flags);
     }
@@ -750,6 +751,29 @@ kernel void sf_qmm_verify_splitk(
         sf_qmm_verify_tiles<1>(x, w, sb, y, p, partial, tg, sg, lane);
     else
         sf_qmm_verify_tiles<2>(x, w, sb, y, p, partial, tg, sg, lane);
+}
+
+// Separate entry point keeps the larger register and threadgroup memory
+// requirements out of the <=16-row path. One 128-thread group per 8 columns.
+kernel void sf_qmm_verify_wide(
+    device const bfloat*  x  [[buffer(0)]],
+    device const uint*    w  [[buffer(1)]],
+    device const bfloat2* sb [[buffer(2)]],
+    device uchar*         y  [[buffer(3)]],
+    constant SfQmmParams& p  [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float2 partial[6 * 128];
+    if (p.M <= 24u)
+        sf_qmm_verify_tiles<3>(x, w, sb, y, p, partial, tg, sg, lane);
+    else if (p.M <= 32u)
+        sf_qmm_verify_tiles<4>(x, w, sb, y, p, partial, tg, sg, lane);
+    else if (p.M <= 40u)
+        sf_qmm_verify_tiles<5>(x, w, sb, y, p, partial, tg, sg, lane);
+    else
+        sf_qmm_verify_tiles<6>(x, w, sb, y, p, partial, tg, sg, lane);
 }
 
 // Four rows per SIMD group, one output column. The static block size avoids

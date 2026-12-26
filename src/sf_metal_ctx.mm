@@ -729,7 +729,7 @@ bool SfMetalContext::allocate_state_and_scratch_pools(std::string* out_err) {
     const auto a_df_chprj  = ap.reserve(df_drft * kDFlashCodebookRank * 2ULL);
     const auto a_df_t16i   = ap.reserve(df_drft * kDFlashCandidateTopK * sizeof(int32_t));
     const auto a_df_t16l   = ap.reserve(df_drft * kDFlashCandidateTopK * sizeof(float));
-    const auto a_df_sscr   = ap.reserve(df_drft * kDFlashCandidateTopK * sizeof(float));
+    const auto a_df_sscr   = ap.reserve(df_drft * kDFlashCandidateTopK * kDFlashCandidateTopK * sizeof(float));
     const auto a_df_dout   = ap.reserve(uint64_t(kMaxSlots) * 64ULL * sizeof(int32_t));
     const auto a_df_apar   = ap.reserve(uint64_t(kMaxSlots) * 8ULL * sizeof(int32_t));
     const auto a_df_atok   = ap.reserve(uint64_t(kMaxSlots) * 8ULL * sizeof(int32_t));

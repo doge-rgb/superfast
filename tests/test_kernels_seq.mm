@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -335,8 +336,8 @@ void run_gdn_tests(KernelPipelines& kp) {
     id<MTLBuffer> b_dt_bias = kp.alloc_buf(dt_bias.size() * 2, dt_bias.data());
     id<MTLBuffer> b_norm_w  = kp.alloc_buf(norm_w.size() * 2, norm_w.data());
 
-    // Allocate 2-slot x 30-layer state pool (test non-zero `layer_ord = 7`, `slot = 1`)
-    const uint32_t max_slots = 2u;
+    // Include nonconsecutive physical slots for ragged verification.
+    const uint32_t max_slots = 3u;
     const uint32_t layer_ord = 7u;
     const size_t state_floats = size_t(max_slots) * 30u * 32u * 128u * 128u;
     const size_t conv_bf16s   = size_t(max_slots) * 30u * 3u * 8192u;
@@ -597,7 +598,7 @@ void run_gdn_tests(KernelPipelines& kp) {
         // 3) Commit secondary branch path `[0, 1, 2, 11, 12]` (`K_acc = 5`) via `sf_gdn_commit`!
         const int32_t acc_rows[5] = {0, 1, 2, 11, 12};
         const int32_t acc_cnt     = 5;
-        id<MTLBuffer> b_acc_rows  = kp.alloc_buf(64 * sizeof(int32_t), acc_rows);
+        id<MTLBuffer> b_acc_rows  = kp.alloc_buf(sizeof(acc_rows), acc_rows);
         id<MTLBuffer> b_acc_cnt   = kp.alloc_buf(sizeof(int32_t), &acc_cnt);
 
         SfGdnParams cp = gp;
@@ -862,6 +863,131 @@ void run_gdn_tests(KernelPipelines& kp) {
         std::printf("  [PASS] Test 1C (GDN Prefill L=259 & L=4096): out_mae=%.2e (ulp=%u), S_err=%.2e | 1-layer=%.0f tok/s, ALL-30-layers=%.0f tok/s (>15,000 target!)\n",
                     d_out.mae, d_out.max_ulp_over_1e3, d_S.max_abs, tok_s_1l, tok_s_30l);
         SF_CHECK(tok_s_30l > 15000.0, "GDN 30-layer prefill %.0f tok/s < 15000 target", tok_s_30l);
+    }
+
+    // Test 1D. Ragged, disjoint physical slots and both Z strides. Compare
+    // every BF16 value, including small outputs near zero.
+    for (const auto& [left, right, tree, fused] : {
+             std::array<uint32_t, 4>{1, 8, 0, 0}, {12, 3, 0, 1}, {8, 8, 0, 1},
+             {4, 1, 1, 0}, {7, 12, 1, 1}, {16, 4, 1, 0}, {24, 16, 1, 1}}) {
+        const uint32_t M = left + right, ld_z = fused ? 12352u : 4096u;
+        // Per-sequence {slot, first row, row count, is linear}.
+        const uint32_t spans[2][4] = {{2, 0, left, !tree}, {0, left, right, !tree || right <= 4}};
+        std::vector<SfTokenRowMeta> rows(M);
+        std::vector<float> seed(2 * init_S.size());
+        for (uint32_t s = 0; s < 2; ++s) {
+            const auto [slot, first, count, linear] = spans[s];
+            for (uint32_t i = 0; i < count; ++i) {
+                rows[first + i].slot_id = slot;
+                rows[first + i].parent_row = i == 0 ? -1 : int32_t(first + (linear ? i - 1 : (i - 1) / 2));
+            }
+            auto* state = static_cast<float*>(b_state_pool.contents) + (slot * 30 + layer_ord) * init_S.size();
+            for (size_t j = 0; j < init_S.size(); ++j)
+                state[j] = seed[s * init_S.size() + j] = (s ? -0.5f : 1.0f) * init_S[j];
+        }
+        std::vector<uint16_t> q(M * 2048), k(M * 2048), v(M * 4096), z(M * ld_z);
+        fill_rand_bf16(q, rng, -0.014f, 0.014f);
+        fill_rand_bf16(k, rng, -0.15f, 0.15f);
+        fill_rand_bf16(v, rng, -0.7f, 0.7f);
+        fill_rand_bf16(z, rng);
+        std::vector<float> g(M * 32), beta(M * 32);
+        for (uint32_t i = 0; i < M * 32; ++i) {
+            g[i] = 0.7f + 0.025f * (i % 11);
+            beta[i] = 0.4f + 0.04f * (i % 9);
+        }
+        auto bq = kp.alloc_buf(q.size() * 2, q.data());
+        auto bk = kp.alloc_buf(k.size() * 2, k.data());
+        auto bv = kp.alloc_buf(v.size() * 2, v.data());
+        auto bz = kp.alloc_buf(z.size() * 2, z.data());
+        auto bg = kp.alloc_buf(g.size() * 4, g.data());
+        auto bb = kp.alloc_buf(beta.size() * 4, beta.data());
+        auto bm = kp.alloc_buf(rows.size() * sizeof(SfTokenRowMeta), rows.data());
+        auto bs = kp.alloc_buf(sizeof(spans), spans);
+        auto tmp = kp.alloc_buf(M * 4096 * 4);
+        auto out = kp.alloc_buf(M * 4096 * 2);
+        auto ref = kp.alloc_buf(M * 4096 * 2);
+        SfGdnParams p{M, 2, layer_ord, 1, 1e-6f, 8192, ld_z, 0};
+        auto cb = [kp.queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        auto bind = [&](int i, id<MTLBuffer> buf) { [enc setBuffer:buf offset:0 atIndex:i]; };
+        auto inputs = [&] { bind(0,bq); bind(1,bk); bind(2,bv); bind(3,bg); bind(4,bb); };
+        if (!tree) {
+            [enc setComputePipelineState:kp.pso["sf_gdn_verify_chains"]];
+            inputs();
+            bind(5,bs); bind(7,b_state_pool); bind(8,tmp);
+            [enc setBytes:&p length:sizeof(p) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(32, 4, 2) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:kp.pso["sf_gdn_prefill_norm"]];
+            bind(0,tmp); bind(5,bz); bind(6,b_norm_w); bind(8,out);
+            [enc setBytes:&p length:sizeof(p) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(4, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            // Generic verify already has independent CPU path replay in 1B.
+            const int32_t slots[] = {2, 0};
+            for (bool fast : {false, true}) {
+                [enc setComputePipelineState:kp.pso[fast ? "sf_rt_gdn_verify_fast" : "sf_gdn_verify_step"]];
+                inputs();
+                bind(5,bz); bind(6,b_norm_w); bind(7,bm);
+                if (fast) bind(8,bs);
+                else [enc setBytes:slots length:sizeof(slots) atIndex:8];
+                bind(9,b_state_pool); bind(10,fast ? out : ref);
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(32, 2, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        SF_CHECK(cb.status == MTLCommandBufferStatusCompleted, "GDN ragged dispatch failed");
+        auto* expected = static_cast<uint16_t*>(ref.contents);
+        for (uint32_t s = 0; s < 2; ++s) {
+            const auto [slot, first, count, linear] = spans[s];
+            const auto* state = static_cast<const float*>(b_state_pool.contents) + (slot * 30 + layer_ord) * init_S.size();
+            SF_CHECK(!std::memcmp(state, seed.data() + s * init_S.size(), init_S.size() * 4),
+                     "GDN verify modified slot %u", slot);
+            // Replay S <- g*S + beta*(v - g*S*k)*k^T in FP32 with the same
+            // four partial reductions so near-zero outputs are comparable.
+            // A tree shares its root with a chain. Check that row against
+            // direct replay and its descendants against the generic kernel.
+            float* S = seed.data() + s * init_S.size();
+            for (uint32_t m = first; m < first + (linear ? count : 1u); ++m) {
+                for (uint32_t h = 0; h < 32; ++h) {
+                    float y[128], sq = 0.0f;
+                    const uint32_t hk = m * 2048 + h / 2 * 128;
+                    for (uint32_t d = 0; d < 128; ++d) {
+                        float* row = S + (h * 128 + d) * 128;
+                        float dot[4] = {}, proj[4] = {};
+                        for (uint32_t j = 0; j < 128; ++j) {
+                            row[j] *= g[m * 32 + h];
+                            dot[j / 32] = std::fma(row[j], bf16_to_f32(k[hk + j]), dot[j / 32]);
+                        }
+                        const float kv = (dot[0] + dot[1]) + (dot[2] + dot[3]);
+                        const float delta = (bf16_to_f32(v[m * 4096 + h * 128 + d]) - kv) * beta[m * 32 + h];
+                        for (uint32_t j = 0; j < 128; ++j) {
+                            row[j] = std::fma(delta, bf16_to_f32(k[hk + j]), row[j]);
+                            proj[j / 32] = std::fma(row[j], bf16_to_f32(q[hk + j]), proj[j / 32]);
+                        }
+                        y[d] = (proj[0] + proj[1]) + (proj[2] + proj[3]);
+                        sq += y[d] * y[d];
+                    }
+                    const float inv = 1.0f / std::sqrt(sq / 128.0f + p.eps);
+                    for (uint32_t d = 0; d < 128; ++d)
+                        expected[m * 4096 + h * 128 + d] = f32_to_bf16(y[d] * inv * bf16_to_f32(norm_w[d]) *
+                            host_sigmoid(bf16_to_f32(z[m * ld_z + h * 128 + d])));
+                }
+            }
+        }
+        const auto* got = static_cast<const uint16_t*>(out.contents);
+        auto ord = [](uint16_t b) { return (b & 0x8000u) ? -int(b & 0x7fffu) : int(b); };
+        int max_ulp = 0;
+        for (uint32_t i = 0; i < M * 4096; ++i) {
+            const int ulp = std::abs(ord(got[i]) - ord(expected[i]));
+            SF_CHECK(std::isfinite(bf16_to_f32(got[i])) && ulp <= 1, "GDN %u+%u tree=%u row=%u d=%u got=%g ref=%g ULP=%d",
+                     left, right, tree, i / 4096, i % 4096, bf16_to_f32(got[i]), bf16_to_f32(expected[i]), ulp);
+            max_ulp = std::max(max_ulp, ulp);
+        }
+        std::printf("  [PASS] Test 1D (GDN %u+%u %s ld_z=%u): max_ulp=%d\n",
+                    left, right, tree ? "tree" : "chain", ld_z, max_ulp);
     }
 }
 
@@ -2650,6 +2776,8 @@ int main() {
         kp.compile_file("kernels/sf_gdn.metal", common_src, {
             "sf_gdn_prep",
             "sf_gdn_verify_step",
+            "sf_rt_gdn_verify_fast",
+            "sf_gdn_verify_chains",
             "sf_gdn_commit",
             "sf_gdn_prefill_chunk",
             "sf_gdn_prefill_norm"

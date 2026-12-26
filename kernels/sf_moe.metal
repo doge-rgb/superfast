@@ -1821,3 +1821,144 @@ kernel void sf_moe_down_parallel9(
         moe_out[row * 1024u + tg.x] = bfloat2(total);
     }
 }
+
+// M <= 15. Select all rows in one threadgroup. Entries contain the expert,
+// count, and up to four byte-sized original slot indices. Slot order inside
+// a group is immaterial: both projections scatter to the original slots.
+kernel void sf_moe_group_small(
+    device const float* logits [[buffer(0)]],
+    device uint* ids [[buffer(1)]],
+    device float* weights [[buffer(2)]],
+    constant SfMoeParams& p [[buffer(3)]],
+    device uint4* groups [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint row [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup atomic_uint counts[256];
+    threadgroup atomic_uint next;
+    threadgroup uchar slots[256][16];
+    if (tid < 256u) atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+    if (tid == 0u) atomic_store_explicit(&next, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row < p.M) {
+        float probs[8];
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j)
+            probs[j] = float(bfloat(logits[row * 256u + lane + j * 32u]));
+        const uint e = sf_moe_select_rank(probs, lane, lane, 8u, true,
+                                          ids + row * 8u, weights + row * 8u);
+        if (lane < 8u) {
+            const uint idx = atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+            slots[e][idx] = uchar(row * 8u + lane);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256u) {
+        const uint count = atomic_load_explicit(&counts[tid], memory_order_relaxed);
+        if (count) {
+            const uint start = atomic_fetch_add_explicit(&next, (count + 3u) / 4u, memory_order_relaxed);
+            for (uint b = 0u; b < count; b += 4u) {
+                uint packed = 0;
+                for (uint j = 0; j < min(count - b, 4u); ++j) packed |= uint(slots[tid][b+j]) << (8u*j);
+                groups[start + b/4u + 1u] = uint4(tid, min(count - b, 4u), packed, 0);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) groups[0].x = atomic_load_explicit(&next, memory_order_relaxed);
+}
+
+// Each SIMD group produces two adjacent columns. Split the batch into
+// groups of 1, 2, or 3–4 rows so these rows share the same weight loads
+// without paying an eight-row matrix multiply for singleton experts.
+template <bool Up, uint Rows>
+SF_INLINE void sf_moe_group_dot(
+    device const bfloat* x, device const uint4* w, device const float* weights,
+    device bfloat2* y, uint4 group, uint col, uint lane
+) {
+    constexpr uint K = Up ? 2048u : 512u;
+    constexpr uint N = Up ? 1024u : 2048u;
+    constexpr uint C = Up ? 4u : 2u;
+    uint ids[Rows], base[Rows];
+    float sums[Rows][C] = {};
+    #pragma unroll
+    for (uint i = 0; i < Rows; ++i) {
+        // Zero padding in the descriptor provides a valid row for the tail.
+        ids[i] = (group.z >> (8u * i)) & 255u;
+        base[i] = (Up ? ids[i] >> 3u : ids[i]) * K;
+    }
+    #pragma unroll 2
+    for (uint k = lane * 8u; k < K; k += 256u) {
+        uint4 words[C];
+        #pragma unroll
+        for (uint j = 0; j < C; ++j) {
+            const uint n = group.x * N + col + (j & 1u) + (j >> 1u) * 512u;
+            words[j] = w[(n * K + k) / 8u];
+        }
+        #pragma unroll
+        for (uint i = 0; i < Rows; ++i) {
+            device const bfloat4* ptr = reinterpret_cast<device const bfloat4*>(x + base[i] + k);
+            const float4 a = float4(ptr[0]), b = float4(ptr[1]);
+            #pragma unroll
+            for (uint j = 0; j < C; ++j) {
+                sums[i][j] += sf_moe_dot4_bf16(a, float4(as_type<bfloat4>(words[j].xy)))
+                            + sf_moe_dot4_bf16(b, float4(as_type<bfloat4>(words[j].zw)));
+            }
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < Rows; ++i) {
+        #pragma unroll
+        for (uint j = 0; j < C; ++j) sums[i][j] = simd_sum(sums[i][j]);
+        if (lane == 0u && i < group.y) {
+            const uint slot = ids[i];
+            bfloat2 v;
+            #pragma unroll
+            for (uint j = 0; j < 2u; ++j) {
+                const float a = sums[i][j];
+                if (Up) v[j] = bfloat(float(bfloat(sf_silu(a))) * float(bfloat(sums[i][j + 2u])));
+                else v[j] = bfloat(float(bfloat(a)) * weights[slot]);
+            }
+            y[slot * (Up ? 256u : 1024u) + col / 2u] = v;
+        }
+    }
+}
+
+template <bool Up>
+SF_INLINE void sf_moe_grouped(
+    device const bfloat* x, device const uint4* w, device const uint4* groups,
+    device const float* weights, device bfloat2* y, uint2 tg, uint sg, uint lane
+) {
+    if (tg.y >= groups[0].x) return;
+    const uint4 g = groups[tg.y + 1u];
+    const uint col = tg.x * 8u + sg * 2u;
+    if (g.y == 1u) sf_moe_group_dot<Up, 1>(x, w, weights, y, g, col, lane);
+    else if (g.y == 2u) sf_moe_group_dot<Up, 2>(x, w, weights, y, g, col, lane);
+    else sf_moe_group_dot<Up, 4>(x, w, weights, y, g, col, lane);
+}
+
+kernel void sf_moe_group_up_bf16(
+    device const bfloat* x    [[buffer(0)]],
+    device const uint4* w     [[buffer(1)]],
+    device const uint4* groups [[buffer(2)]],
+    device bfloat2* y         [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    sf_moe_grouped<true>(x, w, groups, nullptr, y, tg, sg, lane);
+}
+
+kernel void sf_moe_group_down_bf16(
+    device const bfloat* x      [[buffer(0)]],
+    device const uint4* w       [[buffer(1)]],
+    device const uint4* groups  [[buffer(2)]],
+    device bfloat2* y           [[buffer(3)]],
+    device const float* weights [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    sf_moe_grouped<false>(x, w, groups, weights, y, tg, sg, lane);
+}

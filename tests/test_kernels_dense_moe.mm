@@ -339,19 +339,23 @@ int main() {
                 SplitMix64 local_rng(0x4445434f4445ULL);
                 auto decode = getPSO(libQmm, "sf_qmm_decode_gemv");
                 auto verify = getPSO(libQmm, "sf_qmm_verify_splitk");
+                auto wide = getPSO(libQmm, "sf_qmm_verify_wide");
                 auto router = getPSO(libQmm, "sf_qmm_router_2048");
+                float max_wide_error = 0.0f;
+                uint32_t checked_router_rows = 0;
                 auto check = [&](id<MTLComputePipelineState> pso, const QuantMatrix& w,
                                  uint32_t rows) {
+                    const bool split = pso == verify || pso == wide;
                     const uint32_t ldx = w.K + 8u, ldy = w.N + 3u;
-                    const uint32_t flags = rows % 2u ? 7u : 4u;
+                    const uint32_t flags = rows % 2u && pso != router ? 7u : 4u;
                     SfQmmParams params{rows, w.K, w.N, w.gs, w.bits, flags, ldx, ldy};
                     std::vector<uint16_t> x(rows * ldx);
                     for (auto& v : x) v = f32_to_bf16(local_rng.uniform(-0.5f, 0.5f));
                     std::vector<float> y(rows * ldy, 0.25f);
                     auto bx = mkBuf(x.data(), x.size() * sizeof(uint16_t));
                     auto by = mkBuf(y.data(), y.size() * sizeof(float));
-                    auto bw = pso == verify ? mkBuf(w.swiz_ptr(), w.swiz_bytes())
-                                            : mkBuf(w.rm_ptr(), w.rm_bytes());
+                    auto bw = split ? mkBuf(w.swiz_ptr(), w.swiz_bytes())
+                                    : mkBuf(w.rm_ptr(), w.rm_bytes());
                     auto bs = w.bits == 16u ? mkBuf(nullptr, 16)
                         : mkBuf(w.sb_bf16.data(), w.sb_bf16.size() * sizeof(uint16_t));
                     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -363,13 +367,33 @@ int main() {
                     [enc setBuffer:by offset:0 atIndex:3];
                     [enc setBytes:&params length:sizeof(params) atIndex:4];
                     MTLSize grid = pso == router ? MTLSizeMake(w.N, rows, 1)
-                        : MTLSizeMake(w.N / (pso == verify ? 8u : 4u), 1, 1);
+                        : MTLSizeMake(w.N / (split ? 8u : 4u), 1, 1);
                     [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    // Compare the BF16 stores with the same rows in the established
+                    // <=16-row split-K kernel, including partially filled tiles.
+                    id<MTLBuffer> wide_bf = nil, ref_bf = nil;
+                    if (pso == wide) {
+                        wide_bf = mkBuf(nullptr, rows * ldy * sizeof(uint16_t));
+                        ref_bf = mkBuf(nullptr, rows * ldy * sizeof(uint16_t));
+                        params.flags = 0u;
+                        [enc setBuffer:wide_bf offset:0 atIndex:3];
+                        [enc setBytes:&params length:sizeof(params) atIndex:4];
+                        [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc setComputePipelineState:verify];
+                        for (uint32_t first = 0; first < rows; first += 16u) {
+                            params.M = std::min(16u, rows - first);
+                            [enc setBuffer:bx offset:first * ldx * sizeof(uint16_t) atIndex:0];
+                            [enc setBuffer:ref_bf offset:first * ldy * sizeof(uint16_t) atIndex:3];
+                            [enc setBytes:&params length:sizeof(params) atIndex:4];
+                            [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
+                    }
                     [enc endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
                     assert(cb.status == MTLCommandBufferStatusCompleted);
                     const auto* out = static_cast<const float*>(by.contents);
+                    std::vector<float> ref(w.N);
                     for (uint32_t m = 0; m < rows; ++m) {
                         for (uint32_t n = 0; n < w.N; ++n) {
                             double acc = 0;
@@ -379,7 +403,28 @@ int main() {
                             float expected = float(acc);
                             if (flags & 1u) expected += y[m * ldy + n];
                             if (flags & 2u) expected = cpu_silu(expected);
-                            assert(std::fabs(out[m * ldy + n] - expected) < 2.0e-4f);
+                            ref[n] = expected;
+                            const float error = std::fabs(out[m * ldy + n] - expected);
+                            assert(error < 2.0e-4f);
+                            if (pso == wide) max_wide_error = std::max(max_wide_error, error);
+                        }
+                        if (pso == wide) {
+                            assert(std::memcmp(static_cast<const uint16_t*>(wide_bf.contents) + m * ldy,
+                                               static_cast<const uint16_t*>(ref_bf.contents) + m * ldy,
+                                               w.N * sizeof(uint16_t)) == 0);
+                        } else if (pso == router) {
+                            auto top8 = [&](const float* scores) {
+                                std::vector<uint32_t> ids(w.N);
+                                std::iota(ids.begin(), ids.end(), 0u);
+                                std::partial_sort(ids.begin(), ids.begin() + 8, ids.end(),
+                                    [&](uint32_t a, uint32_t b) {
+                                        return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+                                    });
+                                ids.resize(8);
+                                return ids;
+                            };
+                            assert(top8(out + m * ldy) == top8(ref.data()));
+                            ++checked_router_rows;
                         }
                         for (uint32_t n = w.N; n < ldy; ++n)
                             assert(out[m * ldy + n] == y[m * ldy + n]);
@@ -390,17 +435,22 @@ int main() {
                     QuantMatrix w;
                     w.init(24, 2048, md.bits, md.gs, local_rng);
                     if (md.bits != 4u) {
-                        for (uint32_t m : {1u, 8u, 16u}) check(router, w, m);
+                        for (uint32_t m : {1u, 8u, 16u, 17u, 24u, 32u, 33u, 40u, 48u})
+                            check(router, w, m);
                     }
                     if (md.bits != 8u) {
                         for (uint32_t m = 1; m <= 16; ++m)
                             check(m <= 4u ? decode : verify, w, m);
+                        for (uint32_t m = 17; m <= 48; ++m) check(wide, w, m);
                         w.init(24, md.bits == 4u ? 320u : 288u, md.bits, md.gs, local_rng);
                         check(verify, w, 7);
                         check(verify, w, 11);
+                        for (uint32_t m : {17u, 25u, 33u, 41u, 48u}) check(wide, w, m);
                     }
                 }
-                std::printf("[PASS] Strided BF16/Q4 decode and split-K verify M=1..16, BF16/Q8 router\n");
+                std::printf("[PASS] Strided BF16/Q4 decode and split-K M=1..48, max wide error %.3g, "
+                            "BF16 stores match narrow, %u BF16/Q8 router top-8 rows\n",
+                            max_wide_error, checked_router_rows);
             }
 
             // Test sf_embed_lookup_4stream (4-stream 8192 & 1-stream 2048)
@@ -1154,6 +1204,100 @@ int main() {
             std::printf("[PASS] sf_moe zero-sync indirect pipeline (active_experts=%u, max_bucket=%u [g15d+dot mixed!], max_rel_err=%.3e)\n",
                         ind1[3], ind1[7], max_moe_err);
             assert(max_moe_err < 1.5e-2f);
+        }
+
+        // Repeated experts, singleton tails and changing ranks in one group.
+        {
+            constexpr uint32_t rows = 15, hidden = 2048, inter = 512, experts = 24;
+            std::vector<float> logits(rows * 256, -20.0f);
+            std::vector<uint32_t> expected(rows * 8);
+            for (uint32_t m = 0; m < rows; ++m) {
+                for (uint32_t j = 0; j < 8; ++j) {
+                    const uint32_t e = j == 0 ? 8 + m : (j + m) % 8;
+                    logits[m * 256 + e] = j < 2 ? 8.0f : 8.0f - float(j);
+                    expected[m * 8 + j] = e;
+                }
+            }
+            auto scores = mkBuf(logits.data(), 4 * logits.size());
+            auto ids = mkBuf(nullptr, rows * 8 * 4);
+            auto weights = mkBuf(nullptr, rows * 8 * 4);
+            auto groups = mkBuf(nullptr, (1 + rows * 8) * 16);
+            auto grouper = getPSO(libMoe, "sf_moe_group_small");
+            for (uint32_t m : {2u, 4u, 8u, 10u, 11u, 12u, 13u, 14u, 15u}) {
+                SfMoeParams mp{m, 256, 8, hidden, inter, 0, 16, 16};
+                auto cb = [queue commandBuffer];
+                auto enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:grouper];
+                [enc setBuffer:scores offset:0 atIndex:0];
+                [enc setBuffer:ids offset:0 atIndex:1];
+                [enc setBuffer:weights offset:0 atIndex:2];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:3];
+                [enc setBuffer:groups offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                assert(cb.status == MTLCommandBufferStatusCompleted);
+                assert(!std::memcmp(ids.contents, expected.data(), m * 8 * 4));
+                const auto* desc = static_cast<const uint32_t*>(groups.contents);
+                assert(desc[0] <= m * 8);
+                std::vector<int> seen(m * 8, 0);
+                for (uint32_t i = 1; i <= desc[0]; ++i) {
+                    const auto* g = desc + 4 * i;
+                    assert(g[1] >= 1 && g[1] <= 4);
+                    for (uint32_t j = 0; j < g[1]; ++j) {
+                        const uint32_t slot = (g[2] >> (8 * j)) & 255;
+                        assert(slot < m * 8 && expected[slot] == g[0]);
+                        seen[slot]++;
+                    }
+                }
+                assert(std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }));
+            }
+            std::vector<uint16_t> acts(rows * hidden);
+            for (uint32_t i = 0; i < acts.size(); ++i)
+                acts[i] = f32_to_bf16(float(1 + i % 17u) / 16.0f);
+            auto bx = mkBuf(acts.data(), acts.size() * 2);
+            auto mid = mkBuf(nullptr, rows * 8 * inter * 2);
+            auto out = mkBuf(nullptr, rows * 8 * hidden * 2);
+            for (bool up : {true, false}) {
+                const uint32_t n = up ? inter * 2 : hidden;
+                const uint32_t k = up ? hidden : inter;
+                auto w = mkBuf(nullptr, experts * n * k * 2);
+                std::memset(w.contents, 0, w.length);
+                auto col = [&](uint32_t i) { return (i * 29u + i / n * 17u) % k; };
+                for (uint32_t i = 0; i < experts * n; i++)
+                    static_cast<uint16_t*>(w.contents)[i * k + col(i)] = f32_to_bf16(1.0f);
+                auto cb = [queue commandBuffer];
+                auto enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:getPSO(libMoe, up ? "sf_moe_group_up_bf16" : "sf_moe_group_down_bf16")];
+                [enc setBuffer:up ? bx : mid offset:0 atIndex:0];
+                [enc setBuffer:w offset:0 atIndex:1];
+                [enc setBuffer:groups offset:0 atIndex:2];
+                [enc setBuffer:up ? mid : out offset:0 atIndex:3];
+                if (!up) [enc setBuffer:weights offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(up ? 64 : 256, rows * 8, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                assert(cb.status == MTLCommandBufferStatusCompleted);
+                const uint32_t width = up ? inter : hidden;
+                const auto* vals = static_cast<const uint16_t*>((up ? mid : out).contents);
+                for (uint32_t slot = 0; slot < rows * 8; ++slot) {
+                    for (uint32_t d = 0; d < width; ++d) {
+                        const uint32_t idx = expected[slot] * n + d;
+                        auto project = [&](uint32_t i) {
+                            return bf16_to_f32(acts[slot / 8 * hidden + col(i)]);
+                        };
+                        float oracle;
+                        if (up) oracle = bf16_round(cpu_silu(project(idx))) * project(idx + inter);
+                        else oracle = bf16_to_f32(static_cast<uint16_t*>(mid.contents)[slot * inter + col(idx)])
+                                    * static_cast<float*>(weights.contents)[slot];
+                        assert(vals[slot * width + d] == f32_to_bf16(oracle));
+                    }
+                }
+            }
+            std::printf("[PASS] BF16 grouped routing and all expert output columns exact\n");
         }
 
         // One-hot BF16 columns produce an exact CPU oracle for every

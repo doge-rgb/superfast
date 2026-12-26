@@ -106,4 +106,12 @@ clean:
 	rm -rf $(BUILD) $(BIN)
 
 -include $(ALL_OBJS:.o=.o.d)
--include $(CLI_BIN).d $(BUILD)/test_spec.d $(addsuffix .d,$(ENGINE_TESTS) $(KERNEL_TESTS))
+-include $(BUILD)/test_verify.d $(CLI_BIN).d $(BUILD)/test_spec.d $(addsuffix .d,$(ENGINE_TESTS) $(KERNEL_TESTS))
+
+.PHONY: test-verify
+$(BUILD)/test_verify: tests/test_verify.mm $(SHLIB) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $< -L$(BUILD) -lsuperfast -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@
+
+test-verify: $(BUILD)/test_verify
+	$< $(Q4_PACK)
+	$< $(BF16_PACK)

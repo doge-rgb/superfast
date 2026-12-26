@@ -184,26 +184,18 @@ struct SfBatchVerifyOutput {
 };
 
 struct SfSlotDraftProposal {
-    struct AltBranch {
-        int32_t              parent_depth = 0; // 0 = child of root anchor, 1 = child of primary[0], ...
-        std::vector<int32_t> tokens;
-    };
-
-    bool                    valid           = false;
-    sf::spec::DraftSource   source          = sf::spec::kDraftDFlash2;
-    std::vector<int32_t>    primary_chain;  // up to 7 tokens (DFlash2) or 1 token (MTP)
-    std::vector<AltBranch>  alt_branches;   // secondary CandidateSelector forks for DFlash2 tree mode
-    std::array<float, kDFlashDraftTokens> survival_probs{};
-    std::array<float, kDFlashDraftTokens> unary_top1_probs{};
-    float                   mean_confidence = 0.72f;
-
+    // Parent 0 is the anchor. Ranked node i has index i + 1.
+    struct RankedNode { int32_t parent, token; float mass; };
+    bool valid = false;
+    sf::spec::DraftSource source = sf::spec::kDraftDFlash2;
+    std::vector<int32_t> primary_chain;
+    std::vector<RankedNode> ranked;
+    std::array<float, 15> survival_probs{};
     void clear() {
         valid = false;
         primary_chain.clear();
-        alt_branches.clear();
-        survival_probs.fill(0.0f);
-        unary_top1_probs.fill(0.0f);
-        mean_confidence = 0.72f;
+        ranked.clear();
+        survival_probs.fill(0);
     }
 };
 
@@ -216,6 +208,7 @@ struct SfSlotCommitTask {
     bool                          already_committed_in_verify = false;
     bool                          run_drafter   = false;
     uint32_t                      draft_mode    = SF_SPEC_NONE;
+    bool                          long_draft    = false;
 };
 
 class SfRuntime {
@@ -325,6 +318,7 @@ private:
     SfMetalContext           ctx_;
     sf::pack::SfMmapLoader   loader_;
     SfModelWeights           weights_{};
+    SfWeightTensor           draft_head_{};
 
     struct PipelineCache;
     std::unique_ptr<PipelineCache> pso_cache_;

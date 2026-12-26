@@ -7,50 +7,97 @@
 
 namespace {
 
+// Independent full-sort oracle. The normalizer and cumulative sums must be
+// evaluated in logit order, including ascending token IDs for ties.
+int32_t reference_filtered(const std::vector<float>& logits, uint64_t pos,
+                           const sf::spec::SampleParams& p) {
+    const double inv = 1.0 / double(p.temperature);
+    auto value = [&](int32_t id) {
+        return std::isfinite(logits[id]) ? logits[id] : -std::numeric_limits<float>::infinity();
+    };
+    std::vector<int32_t> ids(logits.size());
+    std::iota(ids.begin(), ids.end(), 0);
+    std::sort(ids.begin(), ids.end(), [&](int32_t a, int32_t b) {
+        return value(a) == value(b) ? a < b : value(a) > value(b);
+    });
+    if (p.top_k > 0 && size_t(p.top_k) < ids.size()) ids.resize(p.top_k);
+    if (p.top_p > 0 && p.top_p < 1) {
+        const double peak = double(value(ids.front())) * inv;
+        std::vector<double> sums;
+        double total = 0;
+        for (auto id : ids) {
+            total += std::exp(double(value(id)) * inv - peak);
+            sums.push_back(total);
+        }
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (sums[i] >= p.top_p * total) {
+                ids.resize(i + 1);
+                break;
+            }
+        }
+    }
+    int32_t winner = ids.front();
+    double best = -std::numeric_limits<double>::infinity();
+    for (auto id : ids) {
+        const double s = double(value(id)) * inv + sf::spec::Philox4x32::gumbel_f64(p.seed, pos, id);
+        if (s > best || (s == best && id < winner)) {
+            winner = id;
+            best = s;
+        }
+    }
+    return winner;
+}
+
+void test_filtered_sampling() {
+    auto check = [](const std::vector<float>& logits, float temp, float top_p, int k, uint64_t seed) {
+        const sf::spec::SampleParams p{seed, temp, top_p, k};
+        const uint64_t pos = (1ULL << 33) + seed;
+        assert(sf::spec::sample_token_exact(logits.data(), int(logits.size()), pos, p) ==
+               reference_filtered(logits, pos, p));
+    };
+    for (uint64_t seed = 0; seed < 16; ++seed) {
+        check({NAN, INFINITY, -INFINITY}, 1, 0.9f, 2, seed);
+        check({1, 1, NAN, -1, 1}, 0.5f, 1, 2, seed);
+        check({-0.0f, 0.0f, -0.0f, 0.0f}, 1, 0.5f, 0, seed);
+    }
+    std::vector<float> logits(4096);
+    for (size_t i = 0; i < logits.size(); ++i) logits[i] = i % 2 ? 0.0f : -0.0f;
+    // This seed makes token 2048 the winner as soon as it enters the nucleus.
+    // At exactly p=0.5, IDs 0..2047 already supply the requested mass.
+    for (float p : {std::nextafter(0.5f, 0.0f), 0.5f, std::nextafter(0.5f, 1.0f)})
+        check(logits, 1, p, 0, 5186);
+    for (size_t i = 0; i < logits.size(); ++i)
+        logits[i] = i % 257 ? float(int((i * 379u) % 901u) - 450) / 37 : NAN;
+    for (int k : {0, 1, 17, 128, 1024, 2049, 4095, 4096}) {
+        for (float p : {0.001f, 0.9f, 1.0f}) check(logits, 0.81f, p, k, 111 + k);
+    }
+    logits.resize(sf::kVocabSize, -123.5f);
+    logits.back() = 12.5f;
+    check(logits, 0.9f, 0.95f, 0, 1);
+    check(logits, 0.9f, 0.95f, 40, 2);
+    std::puts("PASS filtered sampling vs full-sort Philox reference");
+}
+
 void test_throughput_gate() {
     sf::spec::DFlashThroughputGate gate;
     gate.begin_batch(1);
-    assert(!gate.should_draft());
-    for (int i = 0; i < sf::kDFlashBlockSize; ++i) gate.observe_single(8.0);
     assert(gate.should_draft());
-
-    // Two tokens in 14 + 4 ms loses against one in 8 ms, even though the
-    // verify pass alone would appear to beat the baseline.
-    gate.draft_ms = 4.0;
-    gate.observe_verify(2, 3, 14.0);
+    assert(gate.cost(8, true) > gate.cost(8, false));
+    assert(gate.cost(1, false) < gate.cost(2, false));
+    const double before = gate.alpha();
+    for (int i = 0; i < 6; ++i) gate.observe(4, false, 12, true, 1.8, 0);
+    assert(!gate.should_draft() && gate.alpha() < before);
+    for (int i = 0; i < 12; ++i) gate.observe(1, false, 6.5, false, 0, 0);
     assert(gate.should_draft());
-    for (int i = 1; i < 8; ++i) gate.observe_verify(2, 2, 14.0);
-    assert(!gate.should_draft() && gate.depth == 2);
-    for (int i = 0; i < gate.kInitialBackoff; ++i) gate.observe_single(8.0);
+    gate.begin_batch(2, true);
+    assert(gate.should_draft() && gate.root_ms > 15);
+    gate.observe(4, false, 19, true, 1, 0);
+    for (int i = 0; i < 20; ++i) gate.observe(4, false, 19, true, 1, 1);
     assert(gate.should_draft());
-    gate.observe_verify(3, 2, 12.0);
-    assert(gate.should_draft() && gate.depth > 2);
-
-    const float uncertain[] = {0.55f, 0.10f, 0.02f};
-    const float confident[] = {0.91f, 0.86f, 0.73f};
-    assert(gate.select_depth(uncertain, 3) == 1);
-    assert(gate.select_depth(confident, 3) == 3);
-    assert(gate.select_depth(confident, 2) == 2);
-    assert(gate.select_depth(confident, 0) == 0);
-    assert(gate.select_depth(nullptr, 2) == 2);
-
-    // A single miss cannot disable a profitable run, even when the first
-    // trial after warm-up rejects immediately.
-    gate.begin_batch(2);
-    for (int i = 0; i < sf::kDFlashBlockSize; ++i) gate.observe_single(8.0);
-    gate.draft_ms = 3.0;
-    gate.observe_verify(1, 1, 10.0);
-    assert(gate.should_draft());
-    for (int i = 0; i < 20; ++i) gate.observe_verify(2, 1, 10.0);
-    assert(gate.should_draft());
-
     for (uint32_t c : {4u, 8u, 64u}) {
         gate.begin_batch(c);
-        for (int i = 0; i < sf::kDFlashBlockSize; ++i) gate.observe_single(15.0);
         assert(!gate.should_draft());
     }
-    gate.begin_batch(2);
-    assert(!gate.should_draft() && gate.single_ms == 0.0);
 }
 
 void test_draft_vocabulary() {
@@ -94,11 +141,101 @@ void test_copy_edit() {
     assert(copy.propose_copy(prompt.data(), 4).empty());
 }
 
+void test_copy_substitution() {
+    using Tokens = std::vector<int32_t>;
+    using sf::spec::CopyPredictionDrafter;
+    for (int removed = 1; removed <= 3; ++removed) {
+        for (int added = 1; added <= 3; ++added) {
+            CopyPredictionDrafter copy;
+            const Tokens old = {50, 51, 52}, replacement = {90, 91, 92};
+            Tokens history = {1, 2, 3, 4, 15, 16};
+            history.insert(history.end(), old.begin(), old.begin() + removed);
+            history.insert(history.end(), {60, 61, 62, 63, 11, 12, 13, 14});
+            const size_t second = history.size();
+            history.insert(history.end(), old.begin(), old.begin() + removed);
+            history.insert(history.end(), {70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81});
+            copy.add_source_tokens(history.data(), history.size());
+            const auto draft = copy.propose_copy(history.data(), 4);
+            assert(draft.size() == 8 && draft[2] == 50);
+            // An unverified DFlash leaf may ask for a continuation before
+            // the proposal is scored. It must not replace the pending map.
+            auto bridge = [&](int cap = 8) {
+                return copy.continuation(history.data() + second - 4, 4, cap);
+            };
+            assert(bridge().front() == 50 && bridge(0).empty());
+            copy.record_outcome(4, 2); // truncated by the scheduler
+            Tokens actual = {15, 16};
+            actual.insert(actual.end(), replacement.begin(), replacement.begin() + added);
+            actual.insert(actual.end(), {60, 61, 62});
+            for (const auto& token : actual) {
+                assert(bridge().front() == 50); // still awaiting the three-token suffix
+                copy.add_source_tokens(&token, 1);
+            }
+            Tokens expected(replacement.begin(), replacement.begin() + added);
+            expected.insert(expected.end(), {70, 71, 72, 73, 74, 75, 76});
+            expected.resize(8);
+            assert(bridge() == expected && bridge(1) == Tokens{90});
+            assert(copy.propose_copy(history.data() + second - 4, 4) == expected);
+            if (added == 3) {
+                // A mismatch *inside* a prior replacement must not teach
+                // an edit for a neighboring raw token at the same offset.
+                auto inside = copy;
+                inside.record_outcome(8, 2);
+                const int32_t correction[] = {90, 91, 94, 73, 74, 75};
+                inside.add_source_tokens(correction, std::size(correction));
+                assert(inside.continuation(history.data() + second - 4, 4, 8) == expected);
+            }
+            // A later correction has shifted by (added - removed) in this
+            // proposal. Both learning and single-edit resume use raw indices.
+            copy.record_outcome(8, added + 1);
+            Tokens next(expected.begin(), expected.begin() + added + 1);
+            next.push_back(99);
+            copy.add_source_tokens(next.data(), next.size());
+            if (added == 3) {
+                const auto resume = copy.propose_copy(next.data(), next.size());
+                assert(resume.size() == 8 && resume.front() == 72 && resume.back() == 79);
+            }
+            const int32_t suffix[] = {72, 73, 74};
+            copy.add_source_tokens(suffix, 3);
+            expected[added + 1] = 99;
+            assert(bridge() == expected);
+            copy.reset();
+            copy.add_source_tokens(history.data(), history.size());
+            assert(bridge().front() == 50);
+        }
+    }
+
+    // Weak matches, misreported accepted prefixes, and unrelated suffixes
+    // must never train a replacement. Invalid prediction IDs cannot escape.
+    const Tokens src = {1, 2, 3, 4, 15, 16, 50, 60, 61, 62, 63, 11, 12, 13, 14, 50, 70};
+    auto rejected = [&](int proposed, int accepted, Tokens actual) {
+        CopyPredictionDrafter copy;
+        copy.add_source_tokens(src.data(), src.size());
+        assert(copy.propose_copy(src.data(), 4).size() == 8);
+        copy.record_outcome(proposed, accepted);
+        copy.add_source_tokens(actual.data(), actual.size());
+        assert((copy.continuation(src.data() + 11, 4, 2) == Tokens{50, 70}));
+    };
+    rejected(3, 2, {15, 16, 90, 60, 61, 62});
+    rejected(9, 2, {15, 16, 90, 60, 61, 62});
+    rejected(8, 2, {15, 17, 90, 60, 61, 62});
+    rejected(8, 2, {15, 16, 90, 60, 61, 98, 99, 100});
+    rejected(8, 2, {15, 16, -1, 60, 61, 62});
+    for (int invalid : {-1, sf::kVocabSize}) {
+        CopyPredictionDrafter copy;
+        const int32_t hint[] = {1, 2, 3, 4, invalid};
+        copy.add_source_tokens(hint, 5);
+        assert(copy.propose_copy(hint, 4).empty() && copy.continuation(hint, 4, 4).empty());
+    }
+}
+
 } // namespace
 
 int main() {
+    test_filtered_sampling();
     test_throughput_gate();
     test_draft_vocabulary();
     test_copy_edit();
+    test_copy_substitution();
     std::puts("PASS: adaptive DFlash2 depth, draft vocabulary and verified copy edits");
 }

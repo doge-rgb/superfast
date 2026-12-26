@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run the unmodified smoke, spec_ab and bench.py HTTP+SSE workloads.
 
+Use --local-suite to exercise the repository's recorded prompts without
+installing the external clients. This mode explicitly sets sampling parameters.
+
 Compare against recorded oMLX 0.8.9 measurements where available. All raw
 results and the generated HTTP report default to bench/results/. Use --launch
 for an isolated localhost server on an ephemeral port.
@@ -8,17 +11,21 @@ for an isolated localhost server on an ephemeral port.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import datetime as dt
+import hashlib
 import http.client
 import json
 import os
 import shutil
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -480,6 +487,7 @@ def generate_markdown_report(
     omlx_data: dict,
     report_path: Path,
 ) -> str:
+    local = sf_data.get("suite") == "local"
     o_runs = omlx_data.get("runs", {})
     o4n = o_runs.get("4bit_none", {})
     o4m = o_runs.get("4bit_mtp", {})
@@ -508,15 +516,23 @@ def generate_markdown_report(
         "# `superfast` vs `oMLX 0.8.9` End-to-End Benchmark Report",
         "",
         f"Generated on `{sf_data['generated_at']}` for `{health.get('model')}`.",
-        "Ratios use recorded oMLX measurements for matching workloads. A dash indicates no matching baseline.",
+        *([
+            "The local client uses the repository fixtures. The archived oMLX runs used different clients, "
+            "so ratios are indicative. Their exact sampling settings are unconfirmed.",
+            "Story and code use T=0. General decode, long generation, context and cache use T=1. "
+            "All requests use top_p=1 and top_k=0. The additional greedy batches are reported separately.",
+        ] if local else [
+            "Ratios use recorded oMLX measurements for matching workloads. A dash indicates no matching baseline.",
+        ]),
         f"- Hardware `{omlx_data.get('machine', 'Apple Mac Studio M3 Ultra (80-core GPU, 512 GiB RAM)')}`",
         f"- Engine `{health.get('engine', 'superfast')}` (`spec_mode={health.get('spec_mode')}`, `max_slots={health.get('max_slots')}`, capabilities=`{health.get('capabilities')}`)",
+        "- External smoke client skipped" if local else
         f"- Smoke check (`smoke.py`) `{'PASS' if sf_data.get('smoke', {}).get('passed') else 'SKIPPED/MOCK'}`",
         f"- Greedy golden exact text matches `{golden.get('ratio', 'N/A')}`",
         "",
         "---",
         "",
-        "## 1. Single-Stream Speculative Decoding (`spec_ab.py`)",
+        "## 1. Single-stream greedy decoding" if local else "## 1. Single-Stream Speculative Decoding (`spec_ab.py`)",
         "",
         "| Engine & Configuration | Prose (`256` tok, `tok/s`) | vs `oMLX 4b-dflash2` | Code Edit (`~600` tok, `tok/s`) | vs `oMLX 4b-dflash2` |",
         "|---|---:|---:|---:|---:|",
@@ -535,7 +551,7 @@ def generate_markdown_report(
         dec_o4d = dec_o4n = {}
     if dec_sf:
         L += [
-            "## 2. Continuous-Batch Concurrent Decode Throughput (`bench.py decode`)",
+            "## 2. General decode at T=1" if local else "## 2. Continuous-Batch Concurrent Decode Throughput (`bench.py decode`)",
             "",
             "| Concurrency | `superfast` Per-Req (`tok/s`) | `superfast` Sum (`tok/s`) | `superfast` TTFT (`s`) | `oMLX 4b-dflash2` Sum (`tok/s`) | `oMLX 4b-none` Sum (`tok/s`) | Speedup vs `oMLX 4b-dflash2` | `superfast` wall (`tok/s`) |",
             "|---|---:|---:|---:|---:|---:|---:|---:|",
@@ -563,12 +579,20 @@ def generate_markdown_report(
             "",
         ]
 
+    if greedy := bench_res.get("decode_greedy"):
+        L += ["### General decode at T=0", "",
+              "| Concurrency | Sum (tok/s) | Wall (tok/s) | Mean TTFT (ms) |",
+              "|---:|---:|---:|---:|"]
+        for c, row in greedy.items():
+            L.append(f"| {c} | {row['sum_tps']:.2f} | {row['wall_tps']:.2f} | {1000*row['ttft']:.2f} |")
+        L.append("")
+
     # 3. Long-Context Prefill & Re-Ask
     ctx_sf = bench_res.get("context", {})
     ctx_o4d = (o4d.get("bench") or {}).get("context", {})
     if ctx_sf:
         L += [
-            "## 3. Long-Context Cold Prefill & Follow-up Question (`bench.py context`)",
+            "## 3. Cold prefill and follow-up" if local else "## 3. Long-Context Cold Prefill & Follow-up Question (`bench.py context`)",
             "",
             "| Target Size | Actual Tokens | `superfast` Cold Prefill (`tok/s`) | `oMLX 4b-df2` Prefill (`tok/s`) | Prefill Speedup | `superfast` Cached Re-Ask TTFT (`s`) | `oMLX` Re-Ask TTFT (`s`) | Re-Ask TTFT Speedup | `cached_tokens` |",
             "|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -590,6 +614,7 @@ def generate_markdown_report(
     ca_o4d = (o4d.get("bench") or {}).get(f"cache_{cache_size}", {})
     if ca_sf:
         L += [
+            f"## 4. Five-turn cache replay at {cache_size} tokens" if local else
             f"## 4. 5-Turn `{cache_size}` Radix Prefix-Cache Multi-Turn Replay (`bench.py cache`)",
             "",
             "| Turn | `superfast` TTFT (`ms`) | Effective Prompt (`tok/s`) | `cached_tokens` / `prompt_tokens` | `oMLX 0.8.9` TTFT (`ms`) | `oMLX` Cached | TTFT Speedup vs `oMLX` |",
@@ -837,6 +862,179 @@ def run_benchmark_against_base(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def run_local_suite(base: str, args: argparse.Namespace) -> dict:
+    """Exercise the checked-in fixtures using the same HTTP client as paired_bf16."""
+    levels = [int(c) for c in args.concurrency.split(",")]
+    sizes = [int(s) for s in args.sizes.split(",")]
+    if min(*levels, *sizes, args.rounds, args.max_tokens, args.long_tokens, args.cache_size) <= 0:
+        raise ValueError("Concurrency, sizes, rounds and token counts must be positive")
+    prompts = json.loads((GOLDEN_DIR / "http_prompts.json").read_text())
+    docs = json.loads(args.docs.read_text())["docs"]
+
+    def doc_key(size: int, cache: bool = False) -> str:
+        keys = [k for k in docs if k.split("@")[0] == str(size)]
+        if not keys:
+            raise ValueError(f"No document fixture for size {size}")
+        return max(keys) if cache else min(keys)
+
+    context_keys = {str(s): doc_key(s) for s in sizes}
+    cache_key = doc_key(args.cache_size, cache=True)
+    health = http_get_json(base, "/health")
+    if health["status"] != "ok" or health.get("active_slots") or health.get("waiting_queue"):
+        raise RuntimeError("The local suite requires a healthy idle server")
+    model = http_get_json(base, "/v1/models")["data"][0]["id"]
+    archive = json.loads(args.omlx_baseline.read_text()) if args.omlx_baseline.is_file() else {}
+
+    def digest(value) -> str:
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def user(text):
+        return {"role": "user", "content": text}
+
+    def request(messages, limit, temperature, seed=args.seed, ignore_eos=True):
+        sampling = dict(temperature=temperature, top_p=1.0, top_k=0, seed=seed,
+                        ignore_eos=ignore_eos, max_tokens=limit)
+        body = dict(messages=messages, stream=True, stream_options={"include_usage": True},
+                    **sampling, **THINK_OFF)
+        row = stream_chat_once(base, dict(body, model=model))
+        if not row["prompt_tokens"] or not row["decode_tps"] or not row.pop("cache_reported"):
+            raise RuntimeError(f"Incomplete usage or cache statistics for {digest(body)}")
+        if ignore_eos and row["completion_tokens"] != limit:
+            raise RuntimeError(f"Expected {limit} tokens, received {row['completion_tokens']}")
+        row.update(sampling, request_sha256=digest(body), ttft=row.pop("ttft_s"), e2e=row.pop("e2e_s"))
+        return row
+
+    def metrics():
+        return http_get_json(base, "/metrics")
+
+    def reset():
+        http_post_json(base, "/cache/reset", {})
+
+    def batch(n, temperature):
+        runs = []
+        for index in range(args.rounds):
+            gate = threading.Barrier(n + 1, timeout=60)
+
+            def worker(i):
+                prompt_index = i % len(prompts["batch"])
+                messages = [user(prompts["batch"][prompt_index])]
+                seed = args.seed + index * max(levels) + i
+                gate.wait()
+                return dict(request(messages, args.max_tokens, temperature, seed), prompt_index=prompt_index)
+
+            before = metrics()
+            with ThreadPoolExecutor(max_workers=n) as pool:
+                pending = [pool.submit(worker, i) for i in range(n)]
+                start = time.perf_counter()
+                gate.wait()
+                rows = [f.result() for f in pending]
+                wall = time.perf_counter() - start
+            tokens = sum(row["completion_tokens"] for row in rows)
+            rate = sum(row["decode_tps"] for row in rows)
+            runs.append(dict(n=n, requests=rows, errors=[], wall=wall, completion_tokens=tokens,
+                             per_request_tps=rate/n, sum_tps=rate, wall_tps=tokens/wall,
+                             ttft=statistics.mean(row["ttft"] for row in rows),
+                             metrics=speculation_delta(before, metrics())))
+            print(f"T={temperature} C={n} sum {rate:.2f}, wall {tokens/wall:.2f} tok/s", flush=True)
+        summary = {k: statistics.median(r[k] for r in runs)
+                   for k in ("per_request_tps", "sum_tps", "wall_tps", "ttft")}
+        return dict(summary, rounds=runs)
+
+    started = time.perf_counter()
+    spec = {"label": args.label, "runs": {}, "metrics": {}}
+    data = {"decode": {}, "decode_greedy": {}, "context": {}, "cache": {}}
+    config = dict(concurrency=args.concurrency, max_tokens=args.max_tokens, rounds=args.rounds,
+                  tokens=args.long_tokens, sizes=args.sizes, size=args.cache_size,
+                  temperature=1, top_p=1.0, top_k=0, thinking="off", seed=args.seed,
+                  spec_mode=health.get("spec_mode"), max_slots=health.get("max_slots"),
+                  max_verify_rows=args.max_verify_rows if args.launch else None,
+                  docs=report_path_label(args.docs), context_keys=context_keys, cache_key=cache_key)
+    result = dict(suite="local", generated_at=dt.datetime.now(dt.timezone.utc).isoformat(),
+                  label=args.label, base_url=base, health=health, model=model,
+                  prompts_sha256=digest(prompts), documents_sha256=digest(docs),
+                  omlx_baseline_path=report_path_label(args.omlx_baseline),
+                  omlx_labels={k: v.get("spec_ab", {}).get("label")
+                               for k, v in archive.get("runs", {}).items() if k.startswith("4bit_")},
+                  omlx_baseline_sha256=digest(archive), smoke={"skipped": True},
+                  spec_ab=spec, bench=dict(args=config, data=data),
+                  method="Local fixtures, explicit sampling, SSE usage, median across rounds. "
+                         "Wall includes prefill and queueing. Request hashes exclude model ID. "
+                         "Golden and prediction checks use T=0 and server defaults top_p=1, top_k=0.")
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    output = RESULTS_DIR / f"vs_omlx_{args.label}.json"
+    partial = output.with_suffix(".partial.json")
+
+    def checkpoint():
+        result["elapsed_s"] = time.perf_counter() - started
+        partial.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+
+    print(f"Local HTTP suite on {model}. Recording {report_path_label(output)}", flush=True)
+    result["golden"] = verify_golden_http(base, model, args.golden)
+    reset()
+    for name, repeats, limit in (("story", 3, 256), ("code", 2, 900)):
+        before = metrics()
+        rows = [request([user(prompts[name])], limit, 0, ignore_eos=(name == "story"))
+                for _ in range(repeats)]
+        spec["metrics"][name] = speculation_delta(before, metrics())
+        spec["runs"][name] = rows
+        median = statistics.median(row["decode_tps"] for row in rows)
+        spec[f"{name}_median"] = median
+        print(f"{name} T=0 median {median:.2f} tok/s", flush=True)
+        checkpoint()
+
+    reset()
+    for n in levels:
+        data["decode"][str(n)] = batch(n, 1)
+        checkpoint()
+    data["long"] = request([user(prompts["batch"][0])], args.long_tokens, 1)
+    print(f"Long generation {data['long']['decode_tps']:.2f} tok/s", flush=True)
+    reset()
+    for n in (1, 2):
+        if n in levels:
+            data["decode_greedy"][str(n)] = batch(n, 0)
+            checkpoint()
+
+    questions = prompts["questions"]
+    for size, key in context_keys.items():
+        reset()
+        doc = docs[key] + "\n\n"
+        first = request([user(doc + questions[0])], args.max_tokens, 1)
+        if first["cached_tokens"]:
+            raise RuntimeError(f"Unexpected cache hit for {key}")
+        again = request([user(doc + questions[1])], 32, 1)
+        rate = first["prompt_tokens"] / first["ttft"]
+        data["context"][size] = dict(first=first, again=again, prompt_tokens=first["prompt_tokens"],
+                                      read_s=first["ttft"], read_tps=rate, decode_tps=first["decode_tps"],
+                                      reask_ttft=again["ttft"], reask_cached=again["cached_tokens"])
+        print(f"{key} cold {rate:.2f} tok/s, re-ask {again['ttft']*1000:.2f} ms", flush=True)
+        checkpoint()
+
+    reset()
+    doc = docs[cache_key] + "\n\n"
+    initial = [user(doc + questions[2])]
+    # Freeze the assistant response to keep the follow-up identical across runs.
+    follow = initial + [{"role": "assistant", "content": "The trade-offs involve speed, memory and portability."},
+                        user("Thanks. Now give three concrete examples.")]
+    for name, messages in (("首次", initial), ("同一问题再问", initial),
+                           ("换一个问题", [user(doc + questions[3])]),
+                           ("再换一个", [user(doc + questions[4])]), ("追加一轮对话", follow)):
+        row = request(messages, args.max_tokens if name == "首次" else 32, 1)
+        if name == "首次" and row["cached_tokens"]:
+            raise RuntimeError(f"Unexpected cache hit for {cache_key}")
+        data["cache"][name] = row
+        print(f"{name} {row['ttft']*1000:.2f} ms, cached {row['cached_tokens']}", flush=True)
+
+    result["predicted_output_ab"] = run_predicted_output_ab(base, model)
+    result["metrics"] = metrics()
+    story = request([user(prompts["story"])], 256, 0)
+    result["story_probe"] = dict(speculation_delta(result["metrics"], metrics()), **story)
+    checkpoint()
+    partial.replace(output)
+    generate_markdown_report(result, archive, args.report_out)
+    print(f"Wrote {report_path_label(output)} and {report_path_label(args.report_out)}", flush=True)
+    return result
+
+
 def extract_rust_mock_c_source() -> str:
     mock_rs = (SUPERFAST_ROOT / "front" / "src" / "mock_test.rs").read_text(encoding="utf-8")
     marker = 'const MOCK_C_SOURCE: &str = r#"'
@@ -906,7 +1104,10 @@ def run_mock_end_to_end_check() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_server_arguments(ap)
-    ap.add_argument("--label", default="superfast-4bit-dflash2-tree")
+    ap.add_argument("--local-suite", action="store_true",
+                    help="Use checked-in prompts and SSE measurements without external clients")
+    ap.add_argument("--seed", type=int, default=20261115, help="Initial seed for --local-suite")
+    ap.add_argument("--label")
     ap.add_argument("--concurrency", default="1,2,4,8,16,32,64")
     ap.add_argument("--sizes", default="7500,29300,61300")
     ap.add_argument("--cache-size", type=int, default=29300)
@@ -916,10 +1117,16 @@ def main() -> None:
     ap.add_argument("--docs", type=Path, default=DEFAULT_DOCS_JSON)
     ap.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN_4BIT)
     ap.add_argument("--omlx-baseline", type=Path, default=DEFAULT_OMLX_BASELINE)
-    ap.add_argument("--report-out", type=Path, default=DEFAULT_REPORT_MD)
+    ap.add_argument("--report-out", type=Path)
     ap.add_argument("--mock-verify", action="store_true", help="Self-test orchestrator against compiled C11 mock dylib")
     args = ap.parse_args()
 
+    if args.label is None:
+        args.label = f"superfast-4bit-{args.spec_mode}-local" if args.local_suite else "superfast-4bit-dflash2-tree"
+    if args.report_out is None:
+        args.report_out = RESULTS_DIR / "http_report_local.md" if args.local_suite else DEFAULT_REPORT_MD
+    if args.local_suite and args.mock_verify:
+        ap.error("--mock-verify exercises the external clients only")
     if args.mock_verify:
         run_mock_end_to_end_check()
         return
@@ -929,6 +1136,9 @@ def main() -> None:
     if not args.docs.is_file():
         ap.error(f"Missing local benchmark documents at {args.docs}")
     with server_endpoint(args) as base:
+        if args.local_suite:
+            run_local_suite(base, args)
+            return
         run_benchmark_against_base(
             base_url=base,
             label=args.label,

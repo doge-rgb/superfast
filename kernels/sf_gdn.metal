@@ -501,6 +501,215 @@ kernel void sf_gdn_verify_step(
 }
 
 // ============================================================================
+// Small verify trees and their linear peers. Each sequence has contiguous
+// rows. The host supplies {slot, first row, row count, is linear} once for
+// all 30 layers, so sibling heads never have to scan other sequences.
+kernel void sf_rt_gdn_verify_fast(
+    const device bfloat*         q_norm_in      [[buffer(0)]],
+    const device bfloat*         k_norm_in      [[buffer(1)]],
+    const device bfloat*         v_prep_in      [[buffer(2)]],
+    const device float*          g_in           [[buffer(3)]],
+    const device float*          beta_in        [[buffer(4)]],
+    const device bfloat*         z_in           [[buffer(5)]],
+    const device bfloat*         norm_weight    [[buffer(6)]],
+    const device SfTokenRowMeta* row_meta       [[buffer(7)]],
+    const device uint4*          spans          [[buffer(8)]],
+    const device float*          gdn_state_pool [[buffer(9)]],
+    device bfloat*               out            [[buffer(10)]],
+    constant SfGdnParams&        params         [[buffer(11)]],
+    uint3                        tg_pos         [[threadgroup_position_in_grid]],
+    uint                         tid            [[thread_index_in_threadgroup]],
+    uint                         simd_gid       [[simdgroup_index_in_threadgroup]],
+    uint                         simd_lid       [[thread_index_in_simdgroup]]
+) {
+    threadgroup int32_t tg_local_parent[24];
+    threadgroup float   tg_q[128];
+    threadgroup bfloat  tg_k_hist[24 * 128]; // 6 KiB
+    threadgroup float   tg_delta[24 * 128];  // 12 KiB in SRAM -> ZERO 256-B per-thread stack spill!
+    threadgroup float   tg_g_hist[24];
+    threadgroup float   tg_kk_anc[24];
+    threadgroup float   tg_kq_anc[24];
+    threadgroup float   tg_norm_part[8];
+
+    const uint hv      = tg_pos.x;
+    const uint seq_idx = tg_pos.y;
+    if (hv >= 32u || seq_idx >= params.num_seqs || tid >= 256u) return;
+
+    const uint hk     = hv >> 1;
+    const uint dv     = tid >> 1;
+    const uint half_k = tid & 1u;
+    const uint dk_off = half_k * 64u;
+    const ulong ld_z  = (params.pad1 > 0u) ? ulong(params.pad1) : 4096ul;
+    const uint4 span = spans[seq_idx];
+    const uint first = span.y;
+    const uint M_slot = span.z;
+    if (M_slot == 0u || M_slot > 24u) return;
+    if (span.w == 0u) {
+        if (tid < M_slot) {
+            const int parent = row_meta[first + tid].parent_row;
+            tg_local_parent[tid] = parent < 0 ? -1 : parent - int(first);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const device float* s_ptr = gdn_state_pool + sf_gdn_state_offset(span.x, params.layer_ord, hv)
+                              + ulong(dv) * 128ul + ulong(dk_off);
+    float s_reg[64];
+    #pragma unroll
+    for (uint j = 0u; j < 64u; j += 4u) {
+        const float4 v4 = *reinterpret_cast<const device float4*>(s_ptr + j);
+        s_reg[j + 0u] = v4.x;
+        s_reg[j + 1u] = v4.y;
+        s_reg[j + 2u] = v4.z;
+        s_reg[j + 3u] = v4.w;
+    }
+
+    const bfloat w_norm = norm_weight[dv];
+
+    // The root is shared by every branch. Evaluate it (and all rows of
+    // a linear peer) in the tiled chain's four 32-key reductions. Expanding
+    // the root as a rank-one update changes FP32 rounding and can change a
+    // close target argmax. Keep S unchanged for the sibling delta expansion.
+    const uint direct_rows = span.w ? M_slot : 1u;
+    for (uint step = 0u; step < direct_rows; ++step) {
+        const uint m = first + step;
+        if (tid < 128u) {
+            tg_q[tid] = float(q_norm_in[(m * 16u + hk) * 128u + tid]);
+            tg_k_hist[tid] = k_norm_in[(m * 16u + hk) * 128u + tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float g = g_in[m * 32u + hv];
+        const float beta = beta_in[m * 32u + hv];
+        const float v = float(v_prep_in[(m * 32u + hv) * 128u + dv]);
+        float2 kv = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < 32u; ++j) {
+            const float2 k = float2(tg_k_hist[dk_off + j], tg_k_hist[dk_off + 32u + j]);
+            kv = fma(g * float2(s_reg[j], s_reg[j + 32u]), k, kv);
+        }
+        const float ksum = kv.x + kv.y;
+        const float delta = (v - (ksum + simd_shuffle_xor(ksum, 1u))) * beta;
+        if (tid == 0u) tg_g_hist[0] = g;
+        if (half_k == 0u) tg_delta[dv] = delta;
+        float2 y = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < 32u; ++j) {
+            const float2 k = float2(tg_k_hist[dk_off + j], tg_k_hist[dk_off + 32u + j]);
+            const float2 q = float2(tg_q[dk_off + j], tg_q[dk_off + 32u + j]);
+            const float2 state = fma(float2(delta), k, g * float2(s_reg[j], s_reg[j + 32u]));
+            if (span.w) {
+                s_reg[j] = state.x;
+                s_reg[j + 32u] = state.y;
+            }
+            y = fma(state, q, y);
+        }
+        const float ysum = y.x + y.y;
+        const float y_val = ysum + simd_shuffle_xor(ysum, 1u);
+        const float sq = (half_k == 0u) ? (y_val * y_val) : 0.0f;
+        const float sg_sq = simd_sum(sq);
+        if (simd_lid == 0u) tg_norm_part[simd_gid] = sg_sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float total_sq = (tg_norm_part[0] + tg_norm_part[1]) + (tg_norm_part[2] + tg_norm_part[3]) +
+                               (tg_norm_part[4] + tg_norm_part[5]) + (tg_norm_part[6] + tg_norm_part[7]);
+        const float inv_rms = rsqrt(total_sq * (1.0f / 128.0f) + params.eps);
+        if (half_k == 0u) {
+            const bfloat z_gate = z_in[ulong(m) * ld_z + ulong(hv) * 128ul + ulong(dv)];
+            out[ulong(m) * 4096ul + ulong(hv) * 128ul + ulong(dv)] =
+                sf_apply_rmsnorm_gated(y_val, z_gate, w_norm, inv_rms);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint step = direct_rows; step < M_slot; ++step) {
+        const uint m = first + step;
+        if (tid < 128u) {
+            tg_q[tid]                    = float(q_norm_in[(ulong(m) * 16ul + ulong(hk)) * 128ul + ulong(tid)]);
+            tg_k_hist[step * 128u + tid] = k_norm_in[(ulong(m) * 16ul + ulong(hk)) * 128ul + ulong(tid)];
+        }
+        if (tid == 0u) {
+            tg_g_hist[step] = g_in[ulong(m) * 32ul + ulong(hv)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint p = simd_gid; p <= step; p += 8u) {
+            float kk_p = 0.0f;
+            float kq_p = 0.0f;
+            #pragma unroll
+            for (uint d = simd_lid; d < 128u; d += 32u) {
+                const float kp = float(tg_k_hist[p * 128u + d]);
+                const float ks = float(tg_k_hist[step * 128u + d]);
+                const float qs = tg_q[d];
+                kk_p = fma(kp, ks, kk_p);
+                kq_p = fma(kp, qs, kq_p);
+            }
+            kk_p = simd_sum(kk_p);
+            kq_p = simd_sum(kq_p);
+            if (simd_lid == 0u) {
+                tg_kk_anc[p] = kk_p;
+                tg_kq_anc[p] = kq_p;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float u0_part = 0.0f;
+        float w0_part = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 64u; ++j) {
+            const float ks = float(tg_k_hist[step * 128u + dk_off + j]);
+            const float qs = tg_q[dk_off + j];
+            u0_part = fma(s_reg[j], ks, u0_part);
+            w0_part = fma(s_reg[j], qs, w0_part);
+        }
+        const float u0 = u0_part + simd_shuffle_xor(u0_part, 1u);
+        const float w0 = w0_part + simd_shuffle_xor(w0_part, 1u);
+
+        float y_val = 0.0f;
+        if (half_k == 0u) {
+            const float g_cur = tg_g_hist[step];
+            const float b_cur = beta_in[ulong(m) * 32ul + ulong(hv)];
+            const float v_cur = float(v_prep_in[(ulong(m) * 32ul + ulong(hv)) * 128ul + ulong(dv)]);
+
+            float decay  = g_cur;
+            float kv_add = 0.0f;
+            int32_t anc  = tg_local_parent[step];
+            while (anc >= 0) {
+                kv_add = fma(decay * tg_delta[uint(anc) * 128u + dv], tg_kk_anc[anc], kv_add);
+                decay *= tg_g_hist[anc];
+                anc    = tg_local_parent[anc];
+            }
+            const float kv_mem    = fma(decay, u0, kv_add);
+            const float delta_cur = (v_cur - kv_mem) * b_cur;
+            tg_delta[step * 128u + dv] = delta_cur;
+
+            float y_acc  = delta_cur * tg_kq_anc[step];
+            float decay2 = g_cur;
+            anc          = tg_local_parent[step];
+            while (anc >= 0) {
+                y_acc   = fma(decay2 * tg_delta[uint(anc) * 128u + dv], tg_kq_anc[anc], y_acc);
+                decay2 *= tg_g_hist[anc];
+                anc     = tg_local_parent[anc];
+            }
+            y_val = fma(decay2, w0, y_acc);
+        }
+
+        const float sq = (half_k == 0u) ? (y_val * y_val) : 0.0f;
+        const float sg_sq = simd_sum(sq);
+        if (simd_lid == 0u) tg_norm_part[simd_gid] = sg_sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float total_sq = (tg_norm_part[0] + tg_norm_part[1]) + (tg_norm_part[2] + tg_norm_part[3]) +
+                               (tg_norm_part[4] + tg_norm_part[5]) + (tg_norm_part[6] + tg_norm_part[7]);
+        const float inv_rms = rsqrt(total_sq * (1.0f / 128.0f) + params.eps);
+        if (half_k == 0u) {
+            const bfloat z_gate = z_in[ulong(m) * ld_z + ulong(hv) * 128ul + ulong(dv)];
+            out[ulong(m) * 4096ul + ulong(hv) * 128ul + ulong(dv)] =
+                sf_apply_rmsnorm_gated(y_val, z_gate, w_norm, inv_rms);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// ============================================================================
 // 3. `sf_gdn_commit`: Zero-Barrier, 100%-Coalesced Accepted-Path Commit (< 5 us)
 //    Grid: (129, num_seqs, 1) threadgroups of (256, 1, 1) threads
 //      gid.x in 0..127 -> 4 TGs per head (`hv = gid.x >> 2`, `dv_tile = gid.x & 3`),
@@ -622,17 +831,11 @@ kernel void sf_gdn_commit(
 // Four threadgroups per head allow the recurrence to occupy both GPU dies.
 // Keep the former four-way dot product order, including the two XOR sums.
 // ============================================================================
-kernel void sf_gdn_prefill_chunk(
-    const device bfloat4* q        [[buffer(0)]],
-    const device bfloat4* k        [[buffer(1)]],
-    const device bfloat*  v        [[buffer(2)]],
-    const device float*   g        [[buffer(3)]],
-    const device float*   beta     [[buffer(4)]],
-    device float4*        state    [[buffer(7)]],
-    device float*         y        [[buffer(8)]],
-    constant SfGdnParams& p        [[buffer(9)]],
-    uint2                 tg       [[threadgroup_position_in_grid]],
-    uint                  tid      [[thread_index_in_threadgroup]]
+SF_INLINE void sf_gdn_chain_tile(
+    const device bfloat4* q, const device bfloat4* k, const device bfloat* v,
+    const device float* g, const device float* beta, device float4* state,
+    device float* y, constant SfGdnParams& p, uint2 tg, uint tid,
+    uint slot, uint first, uint end
 ) {
     constexpr uint Lanes = 4u;
     constexpr uint Vectors = 32u / Lanes;
@@ -641,13 +844,13 @@ kernel void sf_gdn_prefill_chunk(
     const uint part = tid % Lanes;
     const uint qk = (hv >> 1u) * 32u + part * Vectors;
     const uint elem = hv * 128u + channel;
-    const ulong base = sf_gdn_state_offset(p.pad2, p.layer_ord, hv) / 4ul
+    const ulong base = sf_gdn_state_offset(slot, p.layer_ord, hv) / 4ul
                      + channel * 32u + part * Vectors;
     float4 s[Vectors];
     #pragma unroll
     for (uint j = 0; j < Vectors; ++j) s[j] = state[base + j];
 
-    for (uint m = 0; m < p.M; ++m) {
+    for (uint m = first; m < end; ++m) {
         const float decay = g[m * 32u + hv];
         const float gain = beta[m * 32u + hv];
         const float value = float(v[m * 4096u + elem]);
@@ -683,6 +886,40 @@ kernel void sf_gdn_prefill_chunk(
         #pragma unroll
         for (uint j = 0; j < Vectors; ++j) state[base + j] = s[j];
     }
+}
+
+kernel void sf_gdn_prefill_chunk(
+    const device bfloat4* q        [[buffer(0)]],
+    const device bfloat4* k        [[buffer(1)]],
+    const device bfloat*  v        [[buffer(2)]],
+    const device float*   g        [[buffer(3)]],
+    const device float*   beta     [[buffer(4)]],
+    device float4*        state    [[buffer(7)]],
+    device float*         y        [[buffer(8)]],
+    constant SfGdnParams& p        [[buffer(9)]],
+    uint2                 tg       [[threadgroup_position_in_grid]],
+    uint                  tid      [[thread_index_in_threadgroup]]
+) {
+    sf_gdn_chain_tile(q, k, v, g, beta, state, y, p, tg, tid, p.pad2, 0u, p.M);
+}
+
+// Multi-slot verify. The z dimension selects a contiguous chain of arbitrary
+// length. As in single-slot verify, mode 1 never commits speculative state.
+kernel void sf_gdn_verify_chains(
+    const device bfloat4* q        [[buffer(0)]],
+    const device bfloat4* k        [[buffer(1)]],
+    const device bfloat*  v        [[buffer(2)]],
+    const device float*   g        [[buffer(3)]],
+    const device float*   beta     [[buffer(4)]],
+    const device uint4*   spans    [[buffer(5)]],
+    device float4*        state    [[buffer(7)]],
+    device float*         y        [[buffer(8)]],
+    constant SfGdnParams& p        [[buffer(9)]],
+    uint3                 tg       [[threadgroup_position_in_grid]],
+    uint                  tid      [[thread_index_in_threadgroup]]
+) {
+    const uint4 span = spans[tg.z];
+    sf_gdn_chain_tile(q, k, v, g, beta, state, y, p, tg.xy, tid, span.x, span.y, span.y + span.z);
 }
 
 // One SIMD group per (token, head), after the four value tiles finish.

@@ -20,7 +20,7 @@ extern "C" {
 // Engine capability bitmask (`sf_engine_info_t::capabilities`)
 #define SF_CAP_QUANT_AFFINE      (1ULL << 0) // 4-bit / 8-bit MLX affine kernels active
 #define SF_CAP_BF16_NATIVE       (1ULL << 1) // Native BF16 kernels active
-#define SF_CAP_DFLASH2           (1ULL << 2) // Companion 5-layer DFlash2 block-8 drafter loaded
+#define SF_CAP_DFLASH2           (1ULL << 2) // Companion 5-layer DFlash2 drafter loaded
 #define SF_CAP_MTP               (1ULL << 3) // Embedded 1-layer Lightning MTP head loaded
 #define SF_CAP_SKELETON_SAM      (1ULL << 4) // O(1) identifier-renaming Suffix Automaton active
 #define SF_CAP_COPY_DRAFTER      (1ULL << 5) // Adaptive n-gram context/prompt CopyPredictionDrafter active
@@ -31,8 +31,8 @@ extern "C" {
 #define SF_SPEC_DEFAULT          0u // Inherit engine default
 #define SF_SPEC_NONE             1u // Pure M=1 target decode (no speculation)
 #define SF_SPEC_MTP              2u // Native 1-layer MTP head (+ optional SAM/Copy)
-#define SF_SPEC_DFLASH2          3u // DFlash2 block-8 (+ CandidateSelector tree + SAM/Copy)
-#define SF_SPEC_DFLASH2_TREE     4u // DFlash2 multi-branch tree (M=12..16) + SAM + Copy turbo
+#define SF_SPEC_DFLASH2          3u // DFlash2 adaptive chain + SAM/Copy
+#define SF_SPEC_DFLASH2_TREE     4u // DFlash2 probability tree (up to 16 nodes) + SAM/Copy
 
 // Per-request submission flags (`sf_req_params_t::flags`)
 #define SF_REQ_FLAG_ENABLE_THINKING  (1u << 0) // 1 = thinking ON; 0 = Qwen4 thinking-off format (oMLX bench default!)
@@ -77,7 +77,7 @@ typedef struct sf_init_cfg_t {
     const char* binary_archive_path;    // offset 56: optional on-disk `MTLBinaryArchive` cache path (NULL = `<model_path>/sf_kernels.binarch`)
     uint8_t     enable_radix_cache;     // offset 64: 1 = ON (default), 0 = OFF
     uint8_t     enable_sam_and_copy;    // offset 65: 1 = ON (default), 0 = OFF
-    uint8_t     quantize_drafter_q4;    // offset 66: 1 = quantize BF16 DFlash2 linear weights to Q4_G64 in RAM (default 1, fits SLC!)
+    uint8_t     quantize_drafter_q4;    // offset 66: 1 = quantize BF16 DFlash2 linear weights and draft LM head to Q4_G64
     uint8_t     gdn_state_bf16_ckpt;    // offset 67: 1 = compress parked Radix GDN checkpoints to BF16 (30 MiB vs 60 MiB)
     uint8_t     reserved[4];            // offset 68: must be 0
 } sf_init_cfg_t;

@@ -150,6 +150,8 @@ struct PerSlotRuntimeExt {
     sf::SfSlotDraftProposal  cached_draft{};
     int32_t                  last_copy_proposed  = 0;
     sf::spec::DFlashThroughputGate throughput{};
+    int bridge_start = 16;
+    double planned_mass = 0;
     bool mtp_contiguous = true;
     bool cpu_draft_only = false;
     bool wide_batch_seen = false;
@@ -275,83 +277,121 @@ struct sf_engine_t {
         return true;
     }
 
-    void build_spec_tree_for_slot(
-        sf::state::SfSlotState& sl,
-        PerSlotRuntimeExt& ext,
-        int32_t row_budget,
-        bool is_sole_active_stream,
-        sf::spec::SpecTreePlan& out_plan
-    ) {
-        out_plan.init_root(ext.pending_anchor, sl.committed_len, sl.ple_hist.prev1, sl.ple_hist.prev2);
+    struct Option {
+        int rows = 1;
+        bool tree = false, gpu = false;
+        double expected = 1, mass = 0;
+    };
+
+    std::vector<Option> options(sf::state::SfSlotState& sl, PerSlotRuntimeExt& ext, int budget) {
+        using namespace sf::spec;
+        std::vector<Option> out(1);
         ext.last_copy_proposed = 0;
-
-        const int32_t rem = sl.max_tokens - sl.emitted_count;
-        const int32_t max_nodes = std::min(row_budget, rem);
-        const uint32_t smode = sl.spec_mode;
-        if ((smode == SF_SPEC_NONE && !ext.cpu_draft_only) || max_nodes <= 1) return;
-
+        const int cap = std::min(budget, sl.max_tokens - sl.emitted_count);
+        if (cap <= 1 || (sl.spec_mode == SF_SPEC_NONE && !ext.cpu_draft_only)) return out;
         auto& draft = ext.cached_draft;
-        if (!draft.valid || smode == SF_SPEC_MTP) propose_cpu_chain(sl, draft);
-        if (!draft.valid || draft.primary_chain.empty()) return;
-        if (draft.source == sf::spec::kDraftCopy || draft.source == sf::spec::kDraftSam) {
-            out_plan.add_chain(0, draft.primary_chain.data(), draft.primary_chain.size(),
-                               draft.source, static_cast<size_t>(max_nodes));
-            if (draft.source == sf::spec::kDraftCopy)
-                ext.last_copy_proposed = static_cast<int32_t>(out_plan.nodes.size()) - 1;
-            return;
+        if (!draft.valid || sl.spec_mode == SF_SPEC_MTP) propose_cpu_chain(sl, draft);
+        if (!draft.valid || draft.primary_chain.empty()) return out;
+
+        auto& chain = draft.primary_chain;
+        if (draft.source != kDraftDFlash2) {
+            const int n = std::min(cap - 1, int(chain.size()));
+            if (draft.source == kDraftMtp || ext.throughput.streams > 2)
+                return {{1 + n, false, false, 1.0 + n}};
+            // Exact matches ramp up from eight rows. A longer verified streak
+            // is stronger evidence than a fresh SAM skeleton match.
+            double reach = 1, expected = 1;
+            const bool copy = draft.source == kDraftCopy;
+            for (int j = 1; j <= n; ++j) {
+                reach *= copy ? (j == 1 ? 0.85 : 0.986) : 0.84;
+                expected += reach;
+                out.push_back({1 + j, false, false, expected});
+            }
+            return out;
         }
 
-        const auto& gate = ext.throughput;
-        const bool allow_sam_copy = cfg.enable_sam_and_copy && !(sl.req_flags & SF_REQ_FLAG_NO_SAM_COPY);
-        const int32_t chain_cap = std::min(max_nodes, 8);
-        const int32_t tree_cap = std::min(max_nodes, 12);
-        int32_t keep_dflash = static_cast<int32_t>(draft.primary_chain.size());
-        if (draft.source == sf::spec::kDraftDFlash2) {
-            keep_dflash = gate.select_depth(
-                sl.sample_params.temperature <= 0.0f ? draft.survival_probs.data() : nullptr,
-                std::min(keep_dflash, chain_cap - 1));
-        }
-        std::vector<int32_t> depth_to_node;
-        depth_to_node.reserve(static_cast<size_t>(keep_dflash + 1));
-        depth_to_node.push_back(0);
-        int32_t cur = 0;
-        for (int32_t i = 0; i < keep_dflash; ++i) {
-            cur = out_plan.add_child(
-                cur,
-                ext.cached_draft.primary_chain[static_cast<size_t>(i)],
-                ext.cached_draft.source,
-                static_cast<size_t>(chain_cap)
-            );
-            if (cur < 0) break;
-            depth_to_node.push_back(cur);
-        }
-        // Attach top-confidence `CandidateSelector` forks (`M <= 12`, verified via 0-spill `sf_rt_gdn_verify_fast`!)
-        // Sparse selection uses the linear history to rank completed blocks.
-        // A fork can finish a different block, so use a chain across that boundary.
-        if (smode == SF_SPEC_DFLASH2_TREE && is_sole_active_stream && keep_dflash >= 5 &&
-            out_plan.base_pos + tree_cap <= sf::kQsaDenseBypassMaxTokens) {
-            for (const auto& br : ext.cached_draft.alt_branches) {
-                if (static_cast<int32_t>(out_plan.nodes.size()) >= tree_cap) break;
-                if (br.parent_depth < 0 || static_cast<size_t>(br.parent_depth) >= depth_to_node.size()) continue;
-                if (br.parent_depth > 2) continue;
-                int32_t pnode = depth_to_node[static_cast<size_t>(br.parent_depth)];
-                for (int32_t btok : br.tokens) {
-                    if (static_cast<int32_t>(out_plan.nodes.size()) >= tree_cap) break;
-                    pnode = out_plan.add_child(pnode, btok, sf::spec::kDraftDFlash2, static_cast<size_t>(tree_cap));
-                    if (pnode < 0) break;
-                }
+        const int positions = std::min(cap - 1, int(chain.size()));
+        // Bridge an otherwise missed copy from a predicted four-token suffix.
+        // Never train on a proposed continuation. All IDs still need verification.
+        if (positions >= 7 && cap > 8 && cfg.enable_sam_and_copy && !(sl.req_flags & SF_REQ_FLAG_NO_SAM_COPY)) {
+            auto tail = sl.copy_drafter.continuation(chain.data(), 7, std::min(24, cap - 8));
+            if (tail.size() >= 4 && std::all_of(tail.begin(), tail.end(), [](int t) {
+                    return t >= 0 && t < sf::kVocabSize;
+                })) {
+                chain.resize(7);
+                chain.insert(chain.end(), tail.begin(), tail.end());
+                ext.bridge_start = 7;
             }
         }
-        // Append non-branching tail extension from Recycler at the primary leaf if budget remains!
-        if (allow_sam_copy && keep_dflash >= 5 && cur > 0 && static_cast<int32_t>(out_plan.nodes.size()) < chain_cap) {
-            const int32_t leaf_tok  = out_plan.nodes[static_cast<size_t>(cur)].token_id;
-            const int32_t prev_tok  = (out_plan.nodes[static_cast<size_t>(cur)].parent >= 0)
-                                          ? out_plan.nodes[static_cast<size_t>(out_plan.nodes[static_cast<size_t>(cur)].parent)].token_id
-                                          : sl.ple_hist.prev1;
-            sf::spec::TargetLogitRecycler::Hint hint{};
-            if (recycler.lookup(prev_tok, leaf_tok, hint)) {
-                out_plan.add_child(cur, hint.next_tok, sf::spec::kDraftRecycler, static_cast<size_t>(chain_cap));
+        const double alpha = ext.throughput.alpha();
+        double mass = 0, survival = 1;
+        for (int i = 0; i < std::min(cap - 1, int(chain.size())); ++i) {
+            survival = i < ext.bridge_start ? safe_clamp01(draft.survival_probs[i]) : survival * 0.94;
+            mass += survival;
+            out.push_back({i + 2, false, true, 1 + std::min(double(i + 1), alpha * mass), mass});
+        }
+        // The sparse indexer ranks completed blocks along one history. It
+        // cannot share a ranking across branches at the sparse boundary.
+        if (sl.spec_mode == SF_SPEC_DFLASH2_TREE) {
+            mass = 0;
+            bool branched = false;
+            for (int i = 0; i < std::min(cap - 1, int(draft.ranked.size())); ++i) {
+                if (sl.committed_len + i + 2 > sf::kQsaDenseBypassMaxTokens) break;
+                const auto& node = draft.ranked[i];
+                branched |= node.parent != i;
+                mass += node.mass;
+                if (branched) out.push_back({i + 2, true, true, 1 + alpha * mass, mass});
             }
+        }
+        return out;
+    }
+
+    // Jointly enumerate both slots. The model charges the draft once per
+    // batch, and uses the combined row count even for a root-only peer.
+    std::vector<Option> plan_batch(const std::vector<sf::state::SfSlotState*>& slots, int budget) {
+        std::vector<Option> picks;
+        std::vector<std::vector<Option>> choices;
+        for (auto* sl : slots) {
+            auto& ext = slot_ext[sl->slot_id];
+            ext.bridge_start = 16;
+            choices.push_back(options(*sl, ext, budget));
+            picks.push_back(choices.back().back());
+        }
+        if (slots.size() > 2) return picks;
+        if (slots.size() == 1) choices.push_back({{0, false, false, 0}});
+        const auto& gate = slot_ext[slots.front()->slot_id].throughput;
+        double best = 0;
+        for (const auto& a : choices[0]) for (const auto& b : choices[1]) {
+            double ms = gate.cost(a.rows + b.rows, a.tree || b.tree);
+            // Most of the draft cost is already paid. The next proposal
+            // and commit can be skipped after a low-yield step.
+            if (a.gpu || b.gpu) {
+                const auto& payer = a.gpu ? gate : slot_ext[slots[1]->slot_id].throughput;
+                ms += 0.45 * payer.draft_ms;
+            }
+            const double rate = (a.expected + b.expected) / ms;
+            if (rate > best) {
+                best = rate;
+                picks[0] = a;
+                if (slots.size() == 2) picks[1] = b;
+            }
+        }
+        return picks;
+    }
+
+    void build_spec_tree_for_slot(sf::state::SfSlotState& sl, PerSlotRuntimeExt& ext,
+                                  const Option& pick, sf::spec::SpecTreePlan& plan) {
+        using namespace sf::spec;
+        plan.init_root(ext.pending_anchor, sl.committed_len, sl.ple_hist.prev1, sl.ple_hist.prev2);
+        const auto& d = ext.cached_draft;
+        if (pick.tree) {
+            for (int j = 0; j < pick.rows - 1; ++j)
+                plan.add_child(d.ranked[j].parent, d.ranked[j].token, d.source);
+        } else {
+            for (int j = 0; j < pick.rows - 1; ++j)
+                plan.add_child(j, d.primary_chain[j], j >= ext.bridge_start && d.source == kDraftDFlash2
+                    ? kDraftCopy : d.source);
+            if (d.source == kDraftCopy) ext.last_copy_proposed = pick.rows - 1;
         }
     }
 };
@@ -1043,10 +1083,12 @@ sf_status_t sf_engine_step(
     const bool use_gpu_drafter = decode_slots.size() < 4u;
     const bool is_c1 = decode_slots.size() == 1u;
     const int32_t budget = is_c1 ? static_cast<int32_t>(engine->cfg.max_verify_rows_c1)
+                            : decode_slots.size() == 2 ? 20
                                  : std::min<int32_t>(8, 256 / static_cast<int32_t>(decode_slots.size()));
+    std::vector<sf::SfSlotCommitTask> initial;
     for (auto* sl : decode_slots) {
         auto& ext = engine->slot_ext[static_cast<size_t>(sl->slot_id)];
-        ext.throughput.begin_batch(static_cast<uint32_t>(decode_slots.size()));
+        ext.throughput.begin_batch(static_cast<uint32_t>(decode_slots.size()), engine->runtime.is_full_bf16());
         if (!use_gpu_drafter) {
             ext.wide_batch_seen = true;
             ext.cached_draft.clear();
@@ -1063,6 +1105,19 @@ sf_status_t sf_engine_step(
                 *sl, ext.pending_anchor, sl->spec_mode, &ext.cached_draft, &draft_ms, &err);
             engine->metrics.total_draft_gpu_ms += draft_ms;
         }
+        // The first anchor already has a complete context from prefill or
+        // a restored checkpoint. Batch these proposals across new requests.
+        if (sl->emitted_count == 1 && budget > 1 && sl->max_tokens > 2 &&
+            (sl->spec_mode == SF_SPEC_DFLASH2 || sl->spec_mode == SF_SPEC_DFLASH2_TREE) &&
+            !ext.cpu_draft_only && ext.throughput.should_draft() && !ext.cached_draft.valid &&
+            !engine->propose_cpu_chain(*sl, ext.cached_draft)) {
+            auto& ct = initial.emplace_back();
+            ct.slot = sl;
+            ct.next_anchor = ext.pending_anchor;
+            ct.already_committed_in_verify = true;
+            ct.run_drafter = true;
+            ct.draft_mode = sl->spec_mode;
+        }
         // Skip the five tap projections and context KV appends in verify
         // and commit. Stay CPU-only if occupancy subsequently shrinks,
         // because the draft context now has a gap. Target KV stays intact.
@@ -1070,6 +1125,27 @@ sf_status_t sf_engine_step(
     }
 
     using StepClock = std::chrono::steady_clock;
+    if (!initial.empty()) {
+        double ms = 0;
+        std::string error;
+        std::vector<sf::SfSlotDraftProposal> drafts;
+        if (!engine->runtime.commit_and_draft_batch(initial, &drafts, &ms, &error)) {
+            std::fprintf(stderr, "[superfast] Initial draft error: %s\n", error.c_str());
+            for (const auto& ct : initial) {
+                const auto request = ct.slot->request_id;
+                engine->release_slot(ct.slot->slot_id);
+                engine->ready_tokens.push_back({request, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
+            }
+            flush_ready();
+            return SF_ERR_NUMERICAL_FAULT;
+        }
+        engine->metrics.total_draft_gpu_ms += ms;
+        for (size_t i = 0; i < initial.size(); ++i)
+            engine->slot_ext[initial[i].slot->slot_id].cached_draft = std::move(drafts[i]);
+    }
+    const auto picks = engine->plan_batch(decode_slots, budget);
+    const bool tree_batch = std::any_of(picks.begin(), picks.end(), [](auto p) { return p.tree; });
+    size_t pick_idx = 0;
     const auto verify_start = StepClock::now();
     // 2b. Build `SpecTreePlan` for each active slot & ensure physical QSA KV page capacity
     std::vector<sf::SfSlotVerifyTask> tasks;
@@ -1081,7 +1157,9 @@ sf_status_t sf_engine_step(
 
         sf::SfSlotVerifyTask task;
         task.slot = sl;
-        engine->build_spec_tree_for_slot(*sl, ext, budget, is_c1, task.plan);
+        const auto& pick = picks[pick_idx++];
+        ext.planned_mass = pick.mass;
+        engine->build_spec_tree_for_slot(*sl, ext, pick, task.plan);
 
         const int32_t m_slot = static_cast<int32_t>(task.plan.nodes.size());
         if (total_verify_rows + static_cast<uint32_t>(m_slot) > sf::kMaxBatchVerifyRows) {
@@ -1157,6 +1235,8 @@ sf_status_t sf_engine_step(
         }
 
         auto outcome = sf::spec::verify_exact_tree(task.plan, winners.data(), winners.size());
+        const bool tried = ext.cached_draft.valid && ext.cached_draft.source == sf::spec::kDraftDFlash2;
+        const bool long_draft = tried && (outcome.draft_accepted >= 7 || ext.cached_draft.survival_probs[6] > 0.5f);
         ext.cached_draft.clear();
 
         // Update CopyPredictionDrafter adaptive width & telemetry
@@ -1176,11 +1256,8 @@ sf_status_t sf_engine_step(
         if (ext.last_copy_proposed > 0) {
             sl.copy_drafter.record_outcome(ext.last_copy_proposed, copy_acc);
         }
-        if (in_place) {
-            ext.throughput.observe_single(verify_elapsed);
-        } else if (m_slot > 1 && task.plan.nodes[1].source == sf::spec::kDraftDFlash2) {
-            ext.throughput.observe_verify(outcome.draft_accepted + 1, m_slot - 1, verify_elapsed);
-        }
+        ext.throughput.observe(total_verify_rows, tree_batch, verify_elapsed,
+                               tried, ext.planned_mass, outcome.draft_accepted);
 
         // Walk `outcome.emitted_tokens` in causal order, respecting EOS & `max_tokens`!
         const bool ignore_eos     = (sl.req_flags & SF_REQ_FLAG_IGNORE_EOS) != 0u;
@@ -1291,12 +1368,11 @@ sf_status_t sf_engine_step(
             ct.already_committed_in_verify = task.in_place_single;
             const bool eligible = use_gpu_drafter && budget > 1 && sl.max_tokens - sl.emitted_count > 1;
             const bool df = sl.spec_mode == SF_SPEC_DFLASH2 || sl.spec_mode == SF_SPEC_DFLASH2_TREE;
-            const auto& sp = sl.sample_params;
-            const bool unfiltered = sp.temperature <= 0.0f || (sp.top_p == 1.0f && sp.top_k <= 0);
             ct.run_drafter = eligible &&
                 ((sl.spec_mode == SF_SPEC_MTP && ext.mtp_contiguous) ||
-                 (df && unfiltered && ext.throughput.should_draft() &&
+                 (df && ext.throughput.should_draft() &&
                   !engine->propose_cpu_chain(sl, ext.cached_draft)));
+            ct.long_draft = long_draft && budget > 8 && sl.max_tokens - sl.emitted_count > 8;
             ct.draft_mode = sl.spec_mode;
             if (ct.run_drafter || !ct.already_committed_in_verify) commits.push_back(std::move(ct));
         }
@@ -1306,22 +1382,6 @@ sf_status_t sf_engine_step(
 
     // 2e. Commit only speculative batches, optionally preparing the next draft.
     if (!commits.empty()) {
-        // All streams pay for the second dispatch. If one stream has backed
-        // off, don't let another keep adding verification rows while that
-        // stream can only make one token of progress. CPU chains and MTP
-        // retain their own scheduling and all accepted rows still commit.
-        if (!is_c1 && use_gpu_drafter) {
-            const auto drafting_df = [](const sf::SfSlotCommitTask& ct) {
-                return ct.run_drafter && (ct.draft_mode == SF_SPEC_DFLASH2 ||
-                                         ct.draft_mode == SF_SPEC_DFLASH2_TREE);
-            };
-            if (commits.size() != decode_slots.size() ||
-                !std::all_of(commits.begin(), commits.end(), drafting_df)) {
-                for (auto& ct : commits) {
-                    if (drafting_df(ct)) ct.run_drafter = false;
-                }
-            }
-        }
         const auto draft_start = StepClock::now();
         std::vector<sf::SfSlotDraftProposal> drafts;
         double draft_ms = 0.0;

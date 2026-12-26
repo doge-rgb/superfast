@@ -196,7 +196,7 @@ struct SfScratchArena {
     SfBufferSlice dflash_cand_hproj;   // [kMaxSlots * 7, 256] BF16
     SfBufferSlice dflash_top16_ids;    // [kMaxSlots * 7, 16] int32_t
     SfBufferSlice dflash_top16_logits; // [kMaxSlots * 7, 16] float
-    SfBufferSlice dflash_sel_scores;   // [kMaxSlots * 7, 16] float
+    SfBufferSlice dflash_sel_scores;   // [kMaxSlots * 7, 16, 16] float
     SfBufferSlice dflash_draft_out;    // [kMaxSlots * 64] int32_t
     SfBufferSlice dflash_alt_parents;  // [kMaxSlots * 8] int32_t
     SfBufferSlice dflash_alt_tokens;   // [kMaxSlots * 8] int32_t
