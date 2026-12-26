@@ -7,6 +7,7 @@
 #include "sf_runtime.h"
 
 #include <arm_neon.h>
+#include <mach/mach.h>
 #include <dispatch/dispatch.h>
 
 #include <algorithm>
@@ -47,7 +48,7 @@ struct SfLmGumbelRowHost {
     float    inv_temp;
     float    temp;
     uint32_t flags; // bit 0: 1 = coupled Philox4x32 Gumbel, 0 = greedy
-    uint32_t pad0;
+    uint32_t mtp_quarters; // draft-only mixture weight, in quarters
 };
 static_assert(sizeof(SfLmGumbelRowHost) == 32, "SfLmGumbelRowHost ABI");
 
@@ -2635,7 +2636,7 @@ kernel void sf_rt_moe_build_csr_tiled32(
 // UP shares gathered X between gate and value, writing SwiGLU directly in
 // CSR order. DOWN reads contiguous CSR panels and restores slot order on
 // store. M=8 uses register gathers. M=32 shares X among four SIMD groups.
-template<bool Up, bool Q4, uint Rows>
+template<bool Up, bool Q4, uint Rows, bool LL12 = false>
 SF_INLINE void sf_rt_moe_tile(
     device const bfloat* x,
     device const bfloat* bf,
@@ -2690,6 +2691,13 @@ SF_INLINE void sf_rt_moe_tile(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
+        uint4 decoded[NB];
+        if (LL12) {
+            #pragma unroll
+            for (uint j = 0; j < NB; ++j)
+                decoded[j] = sf_moe_ll12(reinterpret_cast<device const uchar*>(bf),
+                    reinterpret_cast<device const uchar*>(sb), (wn[j] >> 3u) * K + k0 + lane);
+        }
         uint packed[NB];
         bfloat2 sb0[NB], sb1[NB];
         if (Q4) {
@@ -2720,6 +2728,10 @@ SF_INLINE void sf_rt_moe_tile(
                 if (Q4) {
                     b[j] = sf_unpack_g15d_q4_tile((packed[j] >> (s * 8u)) & 0xFFu,
                         float(sb0[j].x), float(sb0[j].y), float(sb1[j].x), float(sb1[j].y));
+                } else if (LL12) {
+                    const bfloat2 pair = as_type<bfloat2>(decoded[j][s]);
+                    b[j].thread_elements()[0] = pair.x;
+                    b[j].thread_elements()[1] = pair.y;
                 } else {
                     simdgroup_load(b[j], bf + wn[j] * K + k0 + s * 8u, K, ulong2(0,0), true);
                 }
@@ -2783,6 +2795,25 @@ kernel void sf_rt_moe_up_tiled8(
     }
 }
 
+kernel void sf_rt_moe_up_ll12(
+    device const bfloat*  x          [[buffer(0)]],
+    device const bfloat*  bf         [[buffer(1)]],
+    device const uint*    sw         [[buffer(2)]],
+    device const bfloat2* sb         [[buffer(3)]],
+    device const uint4*   tiles      [[buffer(4)]],
+    device const uint*    slots      [[buffer(7)]],
+    device bfloat*        out        [[buffer(8)]],
+    constant SfMoeParams& p          [[buffer(9)]],
+    uint2                 tg         [[threadgroup_position_in_grid]],
+    uint                  sg         [[simdgroup_index_in_threadgroup]],
+    uint                  lane       [[thread_index_in_simdgroup]],
+    uint                  tid        [[thread_index_in_threadgroup]]
+) {
+    threadgroup bfloat sm_x[1];
+    const uint4 tile = tiles[tg.y];
+    sf_rt_moe_tile<true,false,8,true>(x, bf, sw, sb, slots, nullptr, out, sm_x, tile, tg.x, sg, lane, tid, uint2(0u, 512u));
+}
+
 kernel void sf_rt_moe_up_tiled32(
     device const bfloat*  x          [[buffer(0)]],
     device const bfloat*  bf         [[buffer(1)]],
@@ -2829,6 +2860,27 @@ kernel void sf_rt_moe_down_tiled8(
     } else {
         sf_rt_moe_tile<false,false,8>(x, bf, sw, sb, slots, weights, out, sm_x, tile, tg.x, sg, lane, tid, panel);
     }
+}
+
+kernel void sf_rt_moe_down_ll12(
+    device const bfloat*  x          [[buffer(0)]],
+    device const bfloat*  bf         [[buffer(1)]],
+    device const uint*    sw         [[buffer(2)]],
+    device const bfloat2* sb         [[buffer(3)]],
+    device const uint4*   tiles      [[buffer(4)]],
+    device const uint*    slots      [[buffer(6)]],
+    device const float*   weights    [[buffer(7)]],
+    device bfloat*        out        [[buffer(8)]],
+    constant SfMoeParams& p          [[buffer(9)]],
+    constant uint2&       panel      [[buffer(10)]],
+    uint2                 tg         [[threadgroup_position_in_grid]],
+    uint                  sg         [[simdgroup_index_in_threadgroup]],
+    uint                  lane       [[thread_index_in_simdgroup]],
+    uint                  tid        [[thread_index_in_threadgroup]]
+) {
+    threadgroup bfloat sm_x[1];
+    const uint4 tile = tiles[tg.y];
+    sf_rt_moe_tile<false,false,8,true>(x, bf, sw, sb, slots, weights, out, sm_x, tile, tg.x, sg, lane, tid, panel);
 }
 
 kernel void sf_rt_moe_down_tiled32(
@@ -3107,6 +3159,9 @@ struct SfRuntime::PipelineCache {
     PsoRef qmm_decode_gemv         = nil;
     PsoRef qmm_verify_splitk       = nil;
     PsoRef qmm_verify_wide         = nil;
+    bool   single_bf16             = false;
+    PsoRef ll12_gemv = nil, ll12_packed[3] = {}, lm_ll12[6] = {};
+    PsoRef bf16_packed[6]          = {};
     bool   wide_verify             = false;
     PsoRef moe_down_parallel9      = nil;
     PsoRef qmm_router_2048         = nil;
@@ -3119,6 +3174,7 @@ struct SfRuntime::PipelineCache {
     PsoRef qmm_tiled_prefill      = nil;
     PsoRef embed_lookup_4s        = nil;
     PsoRef lm_head_logits         = nil;
+    PsoRef lm_bf16[6] = {};
     PsoRef lm_greedy_stage1       = nil;
     PsoRef lm_gumbel_stage1       = nil;
     PsoRef lm_greedy_reduce       = nil;
@@ -3134,6 +3190,8 @@ struct SfRuntime::PipelineCache {
     PsoRef hc_inject_down_bf16   = nil;
     PsoRef hc_inject_down_q4     = nil;
     PsoRef hc_down_split   = nil;
+    PsoRef hc_inject_norm = nil;
+    PsoRef hc_mix8 = nil, hc_mix16 = nil, hc_mix24 = nil;
     PsoRef hc_down_silu_inj       = nil;
     PsoRef hc_up_m1_to_3          = nil;
     PsoRef hc_up_gate_mix         = nil;
@@ -3146,6 +3204,12 @@ struct SfRuntime::PipelineCache {
 
     // `kernels/sf_moe.metal` + runtime MoE PSOs
     PsoRef moe_router_topk_only   = nil;
+    PsoRef moe_ll12_up_select       = nil;
+    PsoRef moe_ll12_down_parallel9  = nil;
+    PsoRef moe_group_up_ll12        = nil;
+    PsoRef moe_group_down_ll12      = nil;
+    PsoRef rt_moe_up_ll12           = nil;
+    PsoRef rt_moe_down_ll12         = nil;
     PsoRef moe_group_small        = nil;
     PsoRef moe_group_up_bf16      = nil;
     PsoRef moe_group_down_bf16    = nil;
@@ -3156,6 +3220,7 @@ struct SfRuntime::PipelineCache {
     PsoRef moe_router_csr         = nil;
     PsoRef moe_topk_csr_fused     = nil;
     PsoRef rt_moe_topk_parallel     = nil;
+    PsoRef moe_bf16_up_select       = nil;
     PsoRef rt_moe_build_csr_fast    = nil;
     PsoRef rt_moe_build_csr_tiled32 = nil;
     PsoRef rt_moe_up_tiled8        = nil;
@@ -3208,6 +3273,7 @@ struct SfRuntime::PipelineCache {
     PsoRef dflash_extract_top16 = nil;
     PsoRef rt_dflash_top16_s1   = nil;
     PsoRef rt_dflash_top16_s2   = nil;
+    PsoRef df_top32 = nil, df_edges32 = nil;
     PsoRef dflash_cand_sel      = nil;
 };
 
@@ -3265,7 +3331,13 @@ bool SfRuntime::init(
         return false;
     }
 
+    if (!prepare_bf16_projections(out_err)) return false;
+    ll12_verify_ = false;
+    if (!prepare_bf16_lossless(out_err)) return false;
     draft_head_ = weights_.lm_head;
+    draft_head_.ll12 = {};
+    draft_head_.ll12_packed = {};
+    draft_head_.packed_bf16 = {};
     if (!quantize_drafter_q4 || !weights_.dflash.loaded || draft_head_.quant_bits != 16u)
         return ctx_.commit_residency(out_err);
 
@@ -3298,6 +3370,179 @@ bool SfRuntime::init(
     [enc dispatchThreadgroups:MTLSizeMake(elements / 8 / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc endEncoding];
     return ctx_.submit_and_wait(cb, nullptr, out_err);
+}
+
+// Optional read-only 16-byte layout for the exact four-way verify reduction.
+// Keep canonical storage for prefill, small GEMV and low-memory devices.
+bool SfRuntime::prepare_bf16_projections(std::string* out_err) {
+    if (!is_full_bf16() || weights_.lm_head.quant_bits != 16u) return true;
+    std::vector<SfWeightTensor*> projections = {&weights_.lm_head};
+    for (auto& l : weights_.layers) {
+        projections.push_back(l.is_full_attn ? &l.qsa.fused_qkv_idx : &l.gdn.fused_in_proj);
+        projections.push_back(l.is_full_attn ? &l.qsa.o_proj : &l.gdn.out_proj);
+    }
+    uint64_t bytes = 0;
+    for (auto* w : projections) {
+        if (!w->valid() || w->quant_bits != 16u || w->ndim != 2u ||
+            w->shape[0] % 8 || w->shape[1] % 128) return true;
+        bytes += w->shape[0] * w->shape[1] * 2;
+    }
+    auto device = ctx_.device();
+    constexpr uint64_t reserve = 8ULL << 30; // leave room for the draft head and other clients
+    if (bytes > device.maxBufferLength ||
+        device.currentAllocatedSize + bytes + reserve > device.recommendedMaxWorkingSetSize) return true;
+    auto pack = ctx_.get_pso("sf_pack_bf16");
+    if (!pack) return true;
+    auto slab = ctx_.alloc_buffer(bytes, false, "verify_bf16_projections");
+    if (!slab.valid()) return true;
+    if (!ctx_.commit_residency(out_err)) return false;
+    auto cb = ctx_.new_command_buffer();
+    auto enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pack];
+    uint64_t offset = 0;
+    for (auto* w : projections) {
+        const uint32_t k = w->shape[1];
+        const uint64_t len = w->shape[0] * k * 2;
+        w->packed_bf16 = slab.subslice(offset, len);
+        offset += len;
+        bind_buf(enc, w->data, pso_cache_->dummy_buf, 0);
+        bind_buf(enc, w->packed_bf16, pso_cache_->dummy_buf, 1);
+        [enc setBytes:&k length:sizeof(k) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(len / 2048, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    [enc endEncoding];
+    return ctx_.submit_and_wait(cb, nullptr, out_err);
+}
+
+// Read-only lossless overlays. Dense escape vectors read the original layout.
+// MoE has a bounded escape list per tensor, with a complete raw fallback.
+bool SfRuntime::prepare_bf16_lossless(std::string* out_err) {
+    if (!is_full_bf16() || weights_.lm_head.quant_bits != 16u ||
+        std::getenv("SF_DISABLE_LL12")) return true;
+    struct Job {
+        const SfBufferSlice* raw;
+        SfBufferSlice* codes;
+        SfBufferSlice* side;
+        uint64_t bytes;
+        uint32_t pitch;
+    };
+    std::vector<Job> jobs;
+    auto submit = [&](const char* kernel, const char* label) -> bool {
+        if (jobs.empty()) return true;
+        uint64_t bytes = 0;
+        for (const auto& j : jobs) bytes += j.bytes * 3 / 4 + (j.side ? j.bytes / 64 : 0);
+        auto device = ctx_.device();
+        constexpr uint64_t reserve = 8ULL << 30;
+        if (bytes > device.maxBufferLength ||
+            device.currentAllocatedSize + bytes + reserve > device.recommendedMaxWorkingSetSize) return true;
+        // In addition to Metal's per-process budget, avoid displacing live users.
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        vm_statistics64_data_t vm{};
+        auto host = mach_host_self();
+        auto status = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count);
+        mach_port_deallocate(mach_task_self(), host);
+        if (status != KERN_SUCCESS ||
+            (uint64_t(vm.free_count) + vm.inactive_count) * vm_page_size < bytes + reserve) return true;
+        auto pso = ctx_.get_pso(kernel);
+        if (!pso) return true;
+        auto cursors = ctx_.alloc_buffer(jobs.size() * 256, true, "ll12_cursors");
+        if (!cursors.valid()) return true;
+        std::memset(cursors.host_ptr, 0, cursors.nbytes);
+        auto slab = ctx_.alloc_buffer(bytes, false, label);
+        if (!slab.valid()) return true;
+        if (!ctx_.commit_residency(out_err)) return false;
+        auto cb = ctx_.new_command_buffer();
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        uint64_t offset = 0;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            auto& j = jobs[i];
+            *j.codes = slab.subslice(offset, j.bytes * 3 / 4);
+            offset += j.codes->nbytes;
+            bind_buf(enc, *j.raw, pso_cache_->dummy_buf, 0);
+            bind_buf(enc, *j.codes, pso_cache_->dummy_buf, 1);
+            if (j.side) {
+                *j.side = slab.subslice(offset, j.bytes / 64);
+                offset += j.side->nbytes;
+                bind_buf(enc, *j.side, pso_cache_->dummy_buf, 2);
+                bind_buf(enc, cursors.subslice(i * 256, 256), pso_cache_->dummy_buf, 3);
+                const uint32_t cfg[] = {j.pitch, uint32_t(j.side->nbytes / 16)};
+                [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+            }
+            [enc dispatchThreadgroups:MTLSizeMake(j.bytes / 2048, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        [enc endEncoding];
+        if (!ctx_.submit_and_wait(cb, nullptr, out_err)) return false;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            const auto& j = jobs[i];
+            if (!j.side) continue;
+            // One 32-bit offset per 256 weights plus one ushort per escape.
+            uint32_t used = reinterpret_cast<const uint32_t*>(cursors.host_ptr)[i * 64];
+            if (j.bytes / 128 + 2ULL * used > j.side->nbytes) {
+                *j.codes = {};
+                *j.side = {};
+            }
+        }
+        return true;
+    };
+
+    auto dense = [&](SfWeightTensor& w, bool split) {
+        if (!w.valid() || w.quant_bits != 16u || w.ndim != 2u ||
+            w.shape[0] % 8 || w.shape[1] % 512) return;
+        const uint64_t n = w.shape[0] * w.shape[1] * 2;
+        jobs.push_back({&w.data, &w.ll12, nullptr, n, 0});
+        if (split && w.packed_bf16.valid())
+            jobs.push_back({&w.packed_bf16, &w.ll12_packed, nullptr, n, 0});
+    };
+    dense(weights_.lm_head, true);
+    for (auto& l : weights_.layers) {
+        dense(l.is_full_attn ? l.qsa.fused_qkv_idx : l.gdn.fused_in_proj, true);
+        dense(l.is_full_attn ? l.qsa.o_proj : l.gdn.out_proj, false);
+    }
+    auto& mtp = weights_.mtp;
+    if (mtp.loaded) {
+        dense(mtp.fc_emb, false);
+        dense(mtp.fc_hid, false);
+        dense(mtp.layer.qsa.fused_qkv_idx, false);
+        dense(mtp.layer.qsa.o_proj, false);
+    }
+    if (!submit("sf_projection_pack12", "ll12_projections")) return false;
+
+    // The transposed expert layout is profitable only on wider batches.
+    // Allocate it last so a smaller machine can still use the direct path.
+    for (bool wide : {false, true}) {
+        jobs.clear();
+        auto expert = [&](SfWeightTensor& w) {
+            if (!w.valid() || w.quant_bits != 16u || (w.ndim != 2u && w.ndim != 3u)) return;
+            uint64_t n = w.shape[0] * w.shape[1] * 2 * (w.ndim == 3u ? w.shape[2] : 1);
+            if (n % 16384 || n > (1ULL << 31)) return;
+            jobs.push_back({&w.data, wide ? &w.ll12_moe_wide : &w.ll12_moe,
+                wide ? &w.ll12_moe_wide_side : &w.ll12_moe_side, n,
+                wide ? uint32_t(w.shape[w.ndim - 1]) : 0u});
+        };
+        for (auto& l : weights_.layers) {
+            expert(l.moe.experts_gate_up);
+            expert(l.moe.experts_down);
+            if (!wide) {
+                expert(l.moe.shared_gate_up);
+                expert(l.moe.shared_down);
+            }
+        }
+        if (!submit("sf_pack_moe_ll12", wide ? "ll12_moe_wide" : "ll12_moe")) return false;
+    }
+    // Partial overlays are safe, but use the raw planner prior unless all
+    // three allocations succeeded and the expert escape lists fit.
+    ll12_verify_ = weights_.lm_head.ll12.valid() && weights_.lm_head.ll12_packed.valid();
+    for (const auto& l : weights_.layers) {
+        const auto& moe = l.moe;
+        const auto& in = l.is_full_attn ? l.qsa.fused_qkv_idx : l.gdn.fused_in_proj;
+        ll12_verify_ &= in.ll12.valid() && in.ll12_packed.valid() &&
+            moe.experts_gate_up.ll12_moe.valid() && moe.experts_down.ll12_moe.valid() &&
+            moe.shared_gate_up.ll12_moe.valid() && moe.shared_down.ll12_moe.valid() &&
+            moe.experts_gate_up.ll12_moe_wide.valid() && moe.experts_down.ll12_moe_wide.valid();
+    }
+    return true;
 }
 
 bool SfRuntime::bind_all_weights(std::string* out_err) {
@@ -3495,6 +3740,24 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
         return pso;
     };
 
+    if (is_full_bf16() && weights_.lm_head.quant_bits == 16u) {
+        constexpr const char* names[] = {"sf_lm_bf16_1", "sf_lm_bf16_2", "sf_lm_bf16_3",
+                                         "sf_lm_bf16_4", "sf_lm_bf16_8", "sf_lm_bf16_12"};
+        for (unsigned i = 0; i < 6; ++i) pc.lm_bf16[i] = fetch(names[i], true);
+        constexpr const char* ll12_names[] = {"sf_lm_ll12_1", "sf_lm_ll12_2", "sf_lm_ll12_3",
+                                               "sf_lm_ll12_4", "sf_lm_ll12_8", "sf_lm_ll12_12"};
+        for (unsigned i = 0; i < 6; ++i) pc.lm_ll12[i] = fetch(ll12_names[i], true);
+        pc.ll12_gemv = fetch("sf_qmm_ll12_gemv", true);
+        pc.ll12_packed[0] = fetch("sf_qmm_ll12_8", true);
+        pc.ll12_packed[1] = fetch("sf_qmm_ll12_16", true);
+        pc.ll12_packed[2] = fetch("sf_qmm_ll12_24", true);
+        pc.bf16_packed[0] = fetch("sf_qmm_packed8", true);
+        pc.bf16_packed[1] = fetch("sf_qmm_packed16", true);
+        pc.bf16_packed[2] = fetch("sf_qmm_packed24", true);
+        pc.bf16_packed[3] = fetch("sf_qmm_packed32", true);
+        pc.bf16_packed[4] = fetch("sf_qmm_packed40", true);
+        pc.bf16_packed[5] = fetch("sf_qmm_packed48", true);
+    }
     pc.qmm_decode_gemv         = fetch("sf_qmm_decode_gemv", true);
     pc.qmm_verify_splitk       = fetch("sf_qmm_verify_splitk", true);
     pc.qmm_verify_wide         = fetch("sf_qmm_verify_wide", true);
@@ -3524,6 +3787,10 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.hc_inject_down_bf16    = fetch("sf_hc_inject_down_bf16", true);
     pc.hc_inject_down_q4      = fetch("sf_hc_inject_down_q4", true);
     pc.hc_down_split   = fetch("sf_hc_down_split",      true);
+    pc.hc_mix8        = fetch("sf_hc_mix8", true);
+    pc.hc_mix16       = fetch("sf_hc_mix16", true);
+    pc.hc_mix24       = fetch("sf_hc_mix24", true);
+    pc.hc_inject_norm = fetch("sf_hc_inject_norm", true);
     pc.hc_down_silu_inj       = fetch("sf_rt_hc_down_fast",           true);
     pc.hc_up_m1_to_3          = fetch("sf_rt_hc_up_m1_to_3",          true);
     pc.hc_up_gate_mix         = fetch("sf_rt_hc_up_fast",             true);
@@ -3535,6 +3802,12 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.ple_commit             = fetch("sf_ple_commit",                true);
 
     pc.moe_router_topk_only   = fetch("sf_moe_router_topk_only",      true);
+    pc.moe_ll12_up_select       = fetch("sf_moe_ll12_up_select", true);
+    pc.moe_ll12_down_parallel9  = fetch("sf_moe_ll12_down_parallel9", true);
+    pc.moe_group_up_ll12        = fetch("sf_moe_group_up_ll12", true);
+    pc.moe_group_down_ll12      = fetch("sf_moe_group_down_ll12", true);
+    pc.rt_moe_up_ll12           = fetch("sf_rt_moe_up_ll12", true);
+    pc.rt_moe_down_ll12         = fetch("sf_rt_moe_down_ll12", true);
     pc.moe_group_small        = fetch("sf_moe_group_small", true);
     pc.moe_group_up_bf16      = fetch("sf_moe_group_up_bf16", true);
     pc.moe_group_down_bf16    = fetch("sf_moe_group_down_bf16", true);
@@ -3545,6 +3818,7 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.moe_router_csr         = fetch("sf_moe_router_csr",            true);
     pc.moe_topk_csr_fused     = fetch("sf_rt_moe_topk_csr",           true);
     pc.rt_moe_topk_parallel     = fetch("sf_rt_moe_topk_parallel",      true);
+    pc.moe_bf16_up_select       = fetch("sf_moe_bf16_up_select",         true);
     pc.rt_moe_build_csr_fast    = fetch("sf_rt_moe_build_csr_fast",     true);
     pc.rt_moe_build_csr_tiled32 = fetch("sf_rt_moe_build_csr_tiled32",  true);
     pc.rt_moe_up_tiled8        = fetch("sf_rt_moe_up_tiled8",         true);
@@ -3594,6 +3868,10 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.dflash_extract_top16 = fetch("sf_dflash_extract_top16",    weights_.dflash.loaded);
     pc.rt_dflash_top16_s1   = fetch("sf_rt_dflash_top16_s1",      weights_.dflash.loaded);
     pc.rt_dflash_top16_s2   = fetch("sf_rt_dflash_top16_s2",      weights_.dflash.loaded);
+    if (weights_.dflash.loaded && is_full_bf16() && weights_.lm_head.quant_bits == 16u) {
+        pc.df_top32 = fetch("sf_df_top32", true);
+        pc.df_edges32 = fetch("sf_df_edges32", true);
+    }
     pc.dflash_cand_sel      = fetch("sf_df_edges",              weights_.dflash.loaded);
 
     return (out_err == nullptr || out_err->empty());
@@ -3620,6 +3898,7 @@ std::shared_ptr<sf::state::SfRecurrentSnapshot> SfRuntime::capture_recurrent_sna
     snap->gdn_is_bf16 = compress_gdn_bf16;
     snap->ple_hist    = slot.ple_hist;
     snap->last_h8192  = slot.last_h8192;
+    snap->hybrid_mtp_ready = slot.hybrid_mtp_len >= 0 && slot.hybrid_mtp_len >= slot.committed_len - 1;
     if (last_x_mixed) {
         snap->last_x_mixed_2048.assign(last_x_mixed, last_x_mixed + kHiddenSize);
     }
@@ -3700,6 +3979,7 @@ void SfRuntime::restore_recurrent_snapshot(
     slot.dflash_valid_from = snap->ctx_len == snap->seq_len
         ? std::max(0, snap->seq_len - kDFlashMaxContextRing) : snap->seq_len;
     slot.last_h8192  = snap->last_h8192;
+    slot.hybrid_mtp_len = slot.hybrid_mtp_len >= 0 && snap->hybrid_mtp_ready ? snap->seq_len - 1 : -1;
 
     const size_t gdn_elems = static_cast<size_t>(lay.gdn_state_f32_bytes_per_slot() / sizeof(float));
     float* gdn_dst = reinterpret_cast<float*>(
@@ -3816,6 +4096,18 @@ static void encode_qmm_impl(
         (ld_y != 0u) ? ld_y : N
     };
 
+    if (pc.single_bf16 && M >= 5u && M <= 48u && w.packed_bf16.valid()) {
+        const bool ll12 = M <= 24u && w.ll12_packed.valid();
+        [enc setComputePipelineState:ll12 ? pc.ll12_packed[(M - 1) / 8] : pc.bf16_packed[(M - 1) / 8]];
+        if (ll12) bind_buf(enc, w.ll12_packed, pc.dummy_buf, 2);
+        bind_buf(enc, x_slice, pc.dummy_buf, 0);
+        bind_buf(enc, w.packed_bf16, pc.dummy_buf, 1);
+        bind_buf(enc, y_slice, pc.dummy_buf, 3);
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+
     // The g15d kernel consumes swizzled Q4/Q8 and canonical BF16. Small
     // projections (HC injection and the shared gate) have no swizzled tiles.
     const bool can_mma = (K % 32u) == 0u && (N % 8u) == 0u;
@@ -3834,12 +4126,14 @@ static void encode_qmm_impl(
     const bool split_k = (M >= 5u || (M == 4u && K == 256u)) && (M <= 16u || wide) && aligned && can_mma &&
         (w.quant_bits == 16u || (q4 && K % 64u == 0u && w.has_swizzle()));
     MTLSize grid;
+    // The 4096-wide output projections prefer raw BF16 at one row.
+    const bool ll12 = w.ll12.valid() && M <= 4u && (M > 1u || K == 2048u);
     if (router) {
         [enc setComputePipelineState:pc.qmm_router_2048];
         grid = MTLSizeMake(N, M, 1);
     } else if (M <= 4u && aligned && K % 512u == 0u && N % 4u == 0u &&
                ((q4 && M <= 2u) || w.quant_bits == 16u)) {
-        [enc setComputePipelineState:pc.qmm_decode_gemv];
+        [enc setComputePipelineState:ll12 ? pc.ll12_gemv : pc.qmm_decode_gemv];
         grid = MTLSizeMake(N / 4u, 1, 1);
     } else if (split_k) {
         [enc setComputePipelineState:wide ? pc.qmm_verify_wide : pc.qmm_verify_splitk];
@@ -3865,7 +4159,7 @@ static void encode_qmm_impl(
     const auto& matrix = (!router && (split_k || use_regdirect) && w.quant_bits != 16u) ? w.swizzled : w.data;
     bind_buf(enc, x_slice, pc.dummy_buf, 0);
     bind_buf(enc, matrix,  pc.dummy_buf, 1);
-    bind_buf(enc, w.sb,    pc.dummy_buf, 2);
+    bind_buf(enc, ll12 && aligned ? w.ll12 : w.sb, pc.dummy_buf, 2);
     bind_buf(enc, y_slice, pc.dummy_buf, 3);
     [enc setBytes:&p length:sizeof(p) atIndex:4];
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -3884,7 +4178,9 @@ static void encode_hc_pre_impl(
     const SfBufferSlice& inj_out,
     uint32_t M,
     bool has_inject,
-    uint32_t capture_slot = 0xFFFFFFFFu
+    uint32_t capture_slot = 0xFFFFFFFFu,
+    bool fuse_hc = false,
+    bool fuse_prev = false
 ) {
     SfHcParams hp{M, has_inject ? 1u : 0u, kRmsNormEps, capture_slot};
     SfHcWeightMetaHost wm{
@@ -3915,7 +4211,11 @@ static void encode_hc_pre_impl(
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         // 1. 0-centered `group_size=2048` RMSNorm `H [M, 8192] -> U [M, 8192]` (`sc.H_alt`)
-        [enc setComputePipelineState:pc.hc_norm_8192];
+        [enc setComputePipelineState:fuse_prev ? pc.hc_inject_norm : pc.hc_norm_8192];
+        if (fuse_prev) {
+            bind_buf(enc, sc.branch_out, pc.dummy_buf, 4);
+            bind_buf(enc, sc.hc_inj_w, pc.dummy_buf, 5);
+        }
         bind_buf(enc, H_slice,        pc.dummy_buf, 0);
         bind_buf(enc, hc_w.norm.data, pc.dummy_buf, 1);
         bind_buf(enc, sc.H_alt,       pc.dummy_buf, 2);
@@ -3957,7 +4257,17 @@ static void encode_hc_pre_impl(
     }
 
     buffer_barrier(enc);
-    if (M <= 3u) {
+    if (fuse_hc && M >= 4u && M <= 24u) {
+        const uint32_t threads = M > 16u ? 512u : 128u;
+        [enc setComputePipelineState:M <= 8u ? pc.hc_mix8 : (M <= 16u ? pc.hc_mix16 : pc.hc_mix24)];
+        bind_buf(enc, sc.H_alt, pc.dummy_buf, 0);
+        bind_buf(enc, sc.hc_lowrank_tmp, pc.dummy_buf, 1);
+        bind_buf(enc, hc_w.up.data, pc.dummy_buf, 2);
+        bind_buf(enc, mixed_out, pc.dummy_buf, 4);
+        bind_buf(enc, sc.dflash_taps, pc.dummy_buf, 5);
+        [enc setBytes:&hp length:sizeof(hp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    } else if (M <= 3u) {
         [enc setComputePipelineState:pc.hc_up_m1_to_3];
         bind_buf(enc, sc.H_alt,          pc.dummy_buf, 0);
         bind_buf(enc, sc.hc_lowrank_tmp, pc.dummy_buf, 1);
@@ -4356,7 +4666,8 @@ static void encode_qsa_layer_impl(
     const SfBufferSlice& out_2048,
     uint32_t M,
     int32_t max_seq_pos,
-    bool is_prefill_chunk
+    bool is_prefill_chunk,
+    bool cache_only = false
 ) {
     SfBufferSlice qg_s, k_s, v_s, idx_s;
     uint32_t fused_ld = 0u;
@@ -4417,6 +4728,8 @@ static void encode_qsa_layer_impl(
     [enc setBytes:pool_cfg_prep length:sizeof(pool_cfg_prep) atIndex:18];
     [enc dispatchThreadgroups:MTLSizeMake(23, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+    // A one-layer MTP prefill has no downstream layer to consume attention.
+    if (cache_only) return;
     // `query_end = seq_pos + 1`: when `seq_pos >= 2051`, `completed_blks = (seq_pos + 1) / 4 >= 513 > 512`!
     buffer_barrier(enc);
     const bool need_sparse = (max_seq_pos >= static_cast<int32_t>(kQsaDenseBypassMaxTokens));
@@ -4538,7 +4851,16 @@ static void encode_moe_layer_impl(
             moe_w.experts_down.quant_bits == 4u && moe_w.experts_down.group_size == 64u &&
             moe_w.shared_gate_up.quant_bits == 4u && moe_w.shared_gate_up.group_size == 64u &&
             moe_w.shared_down.quant_bits == 4u && moe_w.shared_down.group_size == 64u;
-        if (q4_decode) {
+        // A short hybrid draft can use the fused BF16 router for its last MTP row.
+        const bool bf16_select = pc.single_bf16 && split_router &&
+            moe_w.experts_gate_up.quant_bits == 16u && moe_w.shared_gate_up.quant_bits == 16u;
+        // Beyond six rows, repeated decoding costs more than the saved reads.
+        const bool ll12 = bf16_select && M <= 6u &&
+            moe_w.experts_gate_up.ll12_moe.valid() && moe_w.experts_gate_up.ll12_moe_side.valid() &&
+            moe_w.experts_down.ll12_moe.valid() && moe_w.experts_down.ll12_moe_side.valid() &&
+            moe_w.shared_gate_up.ll12_moe.valid() && moe_w.shared_gate_up.ll12_moe_side.valid() &&
+            moe_w.shared_down.ll12_moe.valid() && moe_w.shared_down.ll12_moe_side.valid();
+        if (q4_decode || bf16_select) {
             encode_qmm_impl(enc, pc, x_slice, moe_w.router_gate, sc.moe_router_logits, M, kQmmFlagOutF32);
         } else if (split_router) {
             encode_qmm_impl(enc, pc, x_slice, moe_w.router_gate, sc.moe_router_logits, M, kQmmFlagOutF32);
@@ -4562,13 +4884,15 @@ static void encode_moe_layer_impl(
         }
 
         buffer_barrier(enc);
-        [enc setComputePipelineState:q4_decode ? pc.moe_q4_up_select : pc.moe_direct_up_all9];
+        [enc setComputePipelineState:ll12 ? pc.moe_ll12_up_select :
+            bf16_select ? pc.moe_bf16_up_select :
+            (q4_decode ? pc.moe_q4_up_select : pc.moe_direct_up_all9)];
         bind_buf(enc, x_slice,                         pc.dummy_buf, 0);
-        bind_buf(enc, moe_w.experts_gate_up.data,      pc.dummy_buf, 1);
-        bind_buf(enc, moe_w.experts_gate_up.sb,        pc.dummy_buf, 2);
+        bind_buf(enc, ll12 ? moe_w.experts_gate_up.ll12_moe : moe_w.experts_gate_up.data,      pc.dummy_buf, 1);
+        bind_buf(enc, ll12 ? moe_w.experts_gate_up.ll12_moe_side : moe_w.experts_gate_up.sb,        pc.dummy_buf, 2);
         bind_buf(enc, sc.moe_topk_ids,                 pc.dummy_buf, 3);
-        bind_buf(enc, moe_w.shared_gate_up.data,       pc.dummy_buf, 4);
-        bind_buf(enc, moe_w.shared_gate_up.sb,         pc.dummy_buf, 5);
+        bind_buf(enc, ll12 ? moe_w.shared_gate_up.ll12_moe : moe_w.shared_gate_up.data,       pc.dummy_buf, 4);
+        bind_buf(enc, ll12 ? moe_w.shared_gate_up.ll12_moe_side : moe_w.shared_gate_up.sb,         pc.dummy_buf, 5);
         bind_buf(enc, moe_w.shared_gate_scalar.data,   pc.dummy_buf, 6);
         bind_buf(enc, moe_w.shared_gate_scalar.sb,     pc.dummy_buf, 7);
         bind_buf(enc, sc.moe_swiglu_mid,               pc.dummy_buf, 8);
@@ -4576,7 +4900,7 @@ static void encode_moe_layer_impl(
         bind_buf(enc, sc.shared_gate_scalar,           pc.dummy_buf, 10);
         [enc setBytes:&mp_exp length:sizeof(mp_exp) atIndex:11];
         [enc setBytes:&sp length:sizeof(sp) atIndex:12];
-        if (q4_decode) {
+        if (q4_decode || bf16_select) {
             bind_buf(enc, sc.moe_router_logits, pc.dummy_buf, 13);
             bind_buf(enc, sc.moe_topk_weights, pc.dummy_buf, 14);
         }
@@ -4586,17 +4910,18 @@ static void encode_moe_layer_impl(
         buffer_barrier(enc);
         const bool parallel_down = (q4_decode && M == 1u) ||
             (moe_w.experts_down.quant_bits == 16u && moe_w.shared_down.quant_bits == 16u);
-        [enc setComputePipelineState:parallel_down ? pc.moe_down_parallel9 :
+        [enc setComputePipelineState:ll12 ? pc.moe_ll12_down_parallel9 :
+            parallel_down ? pc.moe_down_parallel9 :
             (q4_decode ? pc.moe_q4_down_all9 : pc.moe_direct_down_all9)];
         bind_buf(enc, sc.moe_swiglu_mid,       pc.dummy_buf, 0);
         bind_buf(enc, sc.shared_swiglu_mid,    pc.dummy_buf, 1);
         bind_buf(enc, sc.shared_gate_scalar,   pc.dummy_buf, 2);
         bind_buf(enc, sc.moe_topk_ids,         pc.dummy_buf, 3);
         bind_buf(enc, sc.moe_topk_weights,     pc.dummy_buf, 4);
-        bind_buf(enc, moe_w.experts_down.data, pc.dummy_buf, 5);
-        bind_buf(enc, moe_w.experts_down.sb,   pc.dummy_buf, 6);
-        bind_buf(enc, moe_w.shared_down.data,  pc.dummy_buf, 7);
-        bind_buf(enc, moe_w.shared_down.sb,    pc.dummy_buf, 8);
+        bind_buf(enc, ll12 ? moe_w.experts_down.ll12_moe : moe_w.experts_down.data, pc.dummy_buf, 5);
+        bind_buf(enc, ll12 ? moe_w.experts_down.ll12_moe_side : moe_w.experts_down.sb,   pc.dummy_buf, 6);
+        bind_buf(enc, ll12 ? moe_w.shared_down.ll12_moe : moe_w.shared_down.data,  pc.dummy_buf, 7);
+        bind_buf(enc, ll12 ? moe_w.shared_down.ll12_moe_side : moe_w.shared_down.sb,    pc.dummy_buf, 8);
         bind_buf(enc, out_slice,               pc.dummy_buf, 9);
         [enc setBytes:&mp_exp length:sizeof(mp_exp) atIndex:10];
         [enc setBytes:&sp length:sizeof(sp) atIndex:11];
@@ -4650,6 +4975,7 @@ static void encode_moe_layer_impl(
     [enc setBytes:&mp_router length:sizeof(mp_router) atIndex:3];
     if (grouped) {
         bind_buf(enc, sc.moe_gate_up_mid, pc.dummy_buf, 4);
+        bind_buf(enc, sc.moe_indirect_args, pc.dummy_buf, 5);
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
     } else {
         [enc dispatchThreadgroups:MTLSizeMake((M + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -4677,16 +5003,27 @@ static void encode_moe_layer_impl(
         [enc dispatchThreadgroups:MTLSizeMake(panel[1] / 512u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     };
     if (grouped) {
-        // Dispatch at most one group per slot and skip inactive entries.
+        // For single-stream verification use the exact group count produced
+        // by the router. The two indirect grids occupy 16 bytes each.
         auto project = [&](bool is_up) {
-            [enc setComputePipelineState:is_up ? pc.moe_group_up_bf16 : pc.moe_group_down_bf16];
+            const auto& w = is_up ? up : down;
+            const bool ll12 = pc.single_bf16 && w.ll12_moe.valid() && w.ll12_moe_side.valid();
+            [enc setComputePipelineState:ll12 ? (is_up ? pc.moe_group_up_ll12 : pc.moe_group_down_ll12)
+                                              : (is_up ? pc.moe_group_up_bf16 : pc.moe_group_down_bf16)];
             bind_buf(enc, is_up ? x_slice : sc.moe_swiglu_mid, pc.dummy_buf, 0);
-            bind_buf(enc, is_up ? up.data : down.data, pc.dummy_buf, 1);
+            bind_buf(enc, ll12 ? w.ll12_moe : w.data, pc.dummy_buf, 1);
+            if (ll12) bind_buf(enc, w.ll12_moe_side, pc.dummy_buf, 5);
             bind_buf(enc, sc.moe_gate_up_mid, pc.dummy_buf, 2);
             bind_buf(enc, is_up ? sc.moe_swiglu_mid : sc.moe_down_tmp, pc.dummy_buf, 3);
             if (!is_up) bind_buf(enc, sc.moe_topk_weights, pc.dummy_buf, 4);
-            [enc dispatchThreadgroups:MTLSizeMake(is_up ? 64u : 256u, 8u * M, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (pc.single_bf16) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:sc.moe_indirect_args.buffer
+                    indirectBufferOffset:sc.moe_indirect_args.offset + (is_up ? 0u : 16u)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc dispatchThreadgroups:MTLSizeMake(is_up ? 64u : 256u, 8u * M, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
         };
         project(true);
         encode_qmm_impl(enc, pc, sc.shared_swiglu_mid, moe_w.shared_down, sc.proj_qkv, M);
@@ -4718,11 +5055,15 @@ static void encode_moe_layer_impl(
     }
 
     buffer_barrier(enc);
-    [enc setComputePipelineState:use_tiled_moe ? (M < 512u ? pc.rt_moe_up_tiled8 : pc.rt_moe_up_tiled32) : pc.moe_up_swiglu];
+    const bool ll12_wide = pc.single_bf16 && bf16_tiles && M >= 16u && M <= 48u &&
+        up.ll12_moe_wide.valid() && up.ll12_moe_wide_side.valid() &&
+        down.ll12_moe_wide.valid() && down.ll12_moe_wide_side.valid();
+    [enc setComputePipelineState:ll12_wide ? pc.rt_moe_up_ll12 :
+        use_tiled_moe ? (M < 512u ? pc.rt_moe_up_tiled8 : pc.rt_moe_up_tiled32) : pc.moe_up_swiglu];
     bind_buf(enc, x_slice, pc.dummy_buf, 0);
-    bind_buf(enc, moe_w.experts_gate_up.data, pc.dummy_buf, 1);
+    bind_buf(enc, ll12_wide ? up.ll12_moe_wide : up.data, pc.dummy_buf, 1);
     bind_buf(enc, moe_w.experts_gate_up.has_swizzle() ? moe_w.experts_gate_up.swizzled : moe_w.experts_gate_up.data, pc.dummy_buf, 2);
-    bind_buf(enc, moe_w.experts_gate_up.sb,   pc.dummy_buf, 3);
+    bind_buf(enc, ll12_wide ? up.ll12_moe_wide_side : up.sb,   pc.dummy_buf, 3);
     bind_buf(enc, tile_ids,                   pc.dummy_buf, 4);
     bind_buf(enc, sc.moe_csr_offsets,         pc.dummy_buf, 5);
     bind_buf(enc, sc.moe_csr_row_indices,     pc.dummy_buf, 6);
@@ -4735,11 +5076,12 @@ static void encode_moe_layer_impl(
 
     for (uint32_t base_col = 0; base_col < 2048u; base_col += panel_cols) {
         buffer_barrier(enc);
-        [enc setComputePipelineState:use_tiled_moe ? (M < 512u ? pc.rt_moe_down_tiled8 : pc.rt_moe_down_tiled32) : pc.moe_down_accum];
+        [enc setComputePipelineState:ll12_wide ? pc.rt_moe_down_ll12 :
+            use_tiled_moe ? (M < 512u ? pc.rt_moe_down_tiled8 : pc.rt_moe_down_tiled32) : pc.moe_down_accum];
         bind_buf(enc, sc.moe_swiglu_mid,       pc.dummy_buf, 0);
-        bind_buf(enc, moe_w.experts_down.data, pc.dummy_buf, 1);
+        bind_buf(enc, ll12_wide ? down.ll12_moe_wide : down.data, pc.dummy_buf, 1);
         bind_buf(enc, moe_w.experts_down.has_swizzle() ? moe_w.experts_down.swizzled : moe_w.experts_down.data, pc.dummy_buf, 2);
-        bind_buf(enc, moe_w.experts_down.sb,   pc.dummy_buf, 3);
+        bind_buf(enc, ll12_wide ? down.ll12_moe_wide_side : down.sb,   pc.dummy_buf, 3);
         bind_buf(enc, tile_ids,                pc.dummy_buf, 4);
         bind_buf(enc, sc.moe_csr_offsets,      pc.dummy_buf, 5);
         bind_buf(enc, sc.moe_csr_expert_ids,   pc.dummy_buf, 6);
@@ -4827,7 +5169,24 @@ static void encode_lm_head_impl(
     }
 
     uint32_t num_blocks;
-    if (M <= 3u) {
+    constexpr uint32_t blocks = kVocabSize / 64;
+    static_assert(kVocabSize % 64 == 0);
+    if (pc.single_bf16 && M <= 12u && (M <= 4u || lm_w.packed_bf16.valid()) &&
+        uint64_t(blocks) * M * sizeof(float) <= sc.greedy_stage1_vals.nbytes) {
+        num_blocks = blocks;
+        const unsigned index = M <= 4u ? M - 1u : (M <= 8u ? 4u : 5u);
+        const auto& codes = M <= 4u ? lm_w.ll12 : lm_w.ll12_packed;
+        [enc setComputePipelineState:codes.valid() ? pc.lm_ll12[index] : pc.lm_bf16[index]];
+        if (codes.valid()) bind_buf(enc, codes, pc.dummy_buf, 6);
+        bind_buf(enc, x_slice, pc.dummy_buf, 0);
+        bind_buf(enc, M <= 4u ? lm_w.data : lm_w.packed_bf16, pc.dummy_buf, 1);
+        bind_buf(enc, sc.greedy_stage1_vals, pc.dummy_buf, 2);
+        bind_buf(enc, sc.greedy_Stage1_ids, pc.dummy_buf, 3);
+        bind_buf(enc, sc.lm_gumbel_rows, pc.dummy_buf, 4);
+        const uint32_t params[] = {M, use_gpu_gumbel ? 1u : 0u};
+        [enc setBytes:params length:sizeof(params) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (M <= 3u) {
         num_blocks = (static_cast<uint32_t>(kVocabSize) + 255u) / 256u;
         SfQmmParams lp{
             M,
@@ -4954,6 +5313,13 @@ static void encode_dflash_ctx_append_impl(
     }
 }
 
+// Serial prefill and standalone MTP run all stages. A short hybrid draft
+// can pair individual stages with independent work in the last DFlash layer.
+enum class MtpStage {
+    All, Embed, Normalize, Project, Combine, AttentionIn, Attention, AttentionOut,
+    ExpertsIn, Experts, ExpertsOut, Readout
+};
+
 template <typename PC>
 static void encode_mtp_forward_impl(
     id<MTLComputeCommandEncoder> enc,
@@ -4967,54 +5333,77 @@ static void encode_mtp_forward_impl(
     uint32_t M,
     int32_t max_seq_pos,
     bool is_prefill_chunk,
-    bool compute_last_row_greedy
+    bool compute_last_row_greedy,
+    const SfBufferSlice* draft_root = nullptr,
+    MtpStage stage = MtpStage::All
 ) {
     if (M == 0u || !mw.mtp.loaded) return;
 
-    // 1. Embed `next_tok_ids [M]` -> `sc.x_mixed [M, 2048]` (1-stream)
-    encode_embed_lookup_impl(enc, pc, next_tok_ids, mw.embed_tokens, sc.x_mixed, M, static_cast<uint32_t>(kHiddenSize));
-
-    // 2. `sf_mtp_input_fuse`: 0-centered `pre_norm_emb [2048]` + full-8192 `pre_norm_hid [8192]`
-    float eps = kRmsNormEps;
-    [enc setComputePipelineState:pc.mtp_input_fuse];
-    bind_buf(enc, sc.x_mixed,               pc.dummy_buf, 0);
-    bind_buf(enc, h39_in,                   pc.dummy_buf, 1);
-    bind_buf(enc, mw.mtp.pre_norm_emb.data, pc.dummy_buf, 2);
-    bind_buf(enc, mw.mtp.pre_norm_hid.data, pc.dummy_buf, 3);
-    bind_buf(enc, sc.branch_out,            pc.dummy_buf, 4); // normed_emb [M, 2048]
-    bind_buf(enc, sc.ple_tmp_8192,          pc.dummy_buf, 5); // normed_hid [M, 8192] = [4*M, 2048]
-    [enc setBytes:&M length:sizeof(M) atIndex:6];
-    [enc setBytes:&eps length:sizeof(eps) atIndex:7];
-    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-    // 3. `fc_emb(normed_emb) [M, 2048]` -> `sc.x_mixed`; `fc_hid(normed_hid) [4*M, 2048]` -> `sc.H_alt`
-    encode_qmm_impl(enc, pc, sc.branch_out,   mw.mtp.fc_emb, sc.x_mixed, M);
-    encode_qmm_impl(enc, pc, sc.ple_tmp_8192, mw.mtp.fc_hid, sc.H_alt,   4u * M);
-
-    // 4. Combine `(proj_emb[:, None, :] + proj_hid.reshape(M, 4, 2048))` -> `sc.ple_tmp_8192 [M, 8192]`
-    [enc setComputePipelineState:pc.mtp_combine];
-    bind_buf(enc, sc.x_mixed,      pc.dummy_buf, 0);
-    bind_buf(enc, sc.H_alt,        pc.dummy_buf, 1);
-    bind_buf(enc, sc.ple_tmp_8192, pc.dummy_buf, 2);
-    [enc setBytes:&M length:sizeof(M) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake((M * 2048u + 255u) / 256u, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-    // 5. Run `mtp.layers.0` (QSA `qsa_ord = 10` + 256-expert MoE) on `sc.ple_tmp_8192`
     const auto& ml = mw.mtp.layer;
-    encode_hc_pre_impl(enc, pc, sc, sc.ple_tmp_8192, ml.attn_hc, sc.x_mixed, sc.hc_inj_w, M, true);
-    encode_qsa_layer_impl(enc, pc, sc, sb, ml.qsa, ml.qsa_ord, sc.x_mixed, meta_slice, sc.branch_out, M, max_seq_pos, is_prefill_chunk);
-    encode_hc_post_impl(enc, pc, sc.ple_tmp_8192, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M, 0xFFFFFFFFu);
-
-    encode_hc_pre_impl(enc, pc, sc, sc.ple_tmp_8192, ml.mlp_hc, sc.x_mixed, sc.hc_inj_w, M, true);
-    encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, ml.moe, sc.branch_out, M);
-    encode_hc_post_impl(enc, pc, sc.ple_tmp_8192, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M, 0xFFFFFFFFu);
-
-    // 6. Optional final readout (`M = 1` on final row `M - 1`) -> `sc.greedy_out_ids[0]`
-    if (compute_last_row_greedy) {
-        SfBufferSlice last_h = sc.ple_tmp_8192.subslice(uint64_t(M - 1u) * kHcHiddenSize * 2ULL, kHcHiddenSize * 2ULL);
-        encode_hc_pre_impl(enc, pc, sc, last_h, mw.mtp.final_hc, sc.x_mixed, pc.dummy_buf, 1u, false);
-        encode_lm_head_impl(enc, pc, sc, sc.x_mixed, mw.lm_head, 1u, /*need_full=*/false, /*need_top16=*/false);
+    const bool cache_only = !draft_root && !compute_last_row_greedy;
+    constexpr uint64_t row_bytes = kHcHiddenSize * sizeof(uint16_t);
+    auto last = sc.ple_tmp_8192.subslice((M - 1u) * row_bytes, row_bytes);
+    if (stage == MtpStage::All || stage == MtpStage::Embed) {
+        // 1. Embed `next_tok_ids [M]` -> `sc.x_mixed [M, 2048]` (1-stream)
+        encode_embed_lookup_impl(enc, pc, next_tok_ids, mw.embed_tokens, sc.x_mixed, M, static_cast<uint32_t>(kHiddenSize));
+    }
+    if (stage == MtpStage::All || stage == MtpStage::Normalize) {
+        // 2. `sf_mtp_input_fuse`: 0-centered `pre_norm_emb [2048]` + full-8192 `pre_norm_hid [8192]`
+        float eps = kRmsNormEps;
+        [enc setComputePipelineState:pc.mtp_input_fuse];
+        bind_buf(enc, sc.x_mixed,               pc.dummy_buf, 0);
+        bind_buf(enc, h39_in,                   pc.dummy_buf, 1);
+        bind_buf(enc, mw.mtp.pre_norm_emb.data, pc.dummy_buf, 2);
+        bind_buf(enc, mw.mtp.pre_norm_hid.data, pc.dummy_buf, 3);
+        bind_buf(enc, sc.branch_out,            pc.dummy_buf, 4); // normed_emb [M, 2048]
+        bind_buf(enc, sc.ple_tmp_8192,          pc.dummy_buf, 5); // normed_hid [M, 8192] = [4*M, 2048]
+        [enc setBytes:&M length:sizeof(M) atIndex:6];
+        [enc setBytes:&eps length:sizeof(eps) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    if (stage == MtpStage::All || stage == MtpStage::Project) {
+        // 3. `fc_emb(normed_emb) [M, 2048]` -> `sc.x_mixed`; `fc_hid(normed_hid) [4*M, 2048]` -> `sc.H_alt`
+        encode_qmm_impl(enc, pc, sc.branch_out,   mw.mtp.fc_emb, sc.x_mixed, M);
+        encode_qmm_impl(enc, pc, sc.ple_tmp_8192, mw.mtp.fc_hid, sc.H_alt,   4u * M);
+    }
+    if (stage == MtpStage::All || stage == MtpStage::Combine) {
+        // 4. Combine `(proj_emb[:, None, :] + proj_hid.reshape(M, 4, 2048))` -> `sc.ple_tmp_8192 [M, 8192]`
+        [enc setComputePipelineState:pc.mtp_combine];
+        bind_buf(enc, sc.x_mixed,      pc.dummy_buf, 0);
+        bind_buf(enc, sc.H_alt,        pc.dummy_buf, 1);
+        bind_buf(enc, sc.ple_tmp_8192, pc.dummy_buf, 2);
+        [enc setBytes:&M length:sizeof(M) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M * 2048u + 255u) / 256u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    if (stage == MtpStage::All || stage == MtpStage::AttentionIn) {
+        // 5. Run `mtp.layers.0` (QSA `qsa_ord = 10` + 256-expert MoE) on `sc.ple_tmp_8192`
+        encode_hc_pre_impl(enc, pc, sc, sc.ple_tmp_8192, ml.attn_hc, sc.x_mixed, sc.hc_inj_w, M, true);
+    }
+    if (stage == MtpStage::All || stage == MtpStage::Attention) {
+        encode_qsa_layer_impl(enc, pc, sc, sb, ml.qsa, ml.qsa_ord, sc.x_mixed, meta_slice,
+                              sc.branch_out, M, max_seq_pos, is_prefill_chunk, cache_only);
+    }
+    if (cache_only) return;
+    if (stage == MtpStage::All || stage == MtpStage::AttentionOut) {
+        encode_hc_post_impl(enc, pc, sc.ple_tmp_8192, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M, 0xFFFFFFFFu);
+    }
+    if (stage == MtpStage::All || stage == MtpStage::ExpertsIn) {
+        // Earlier rows were needed only to populate QSA. Only the newest row
+        // needs its MoE and final mixer. The hybrid shares DFlash's projection.
+        encode_hc_pre_impl(enc, pc, sc, last, ml.mlp_hc, sc.x_mixed, sc.hc_inj_w, 1u, true);
+    }
+    if (stage == MtpStage::All || stage == MtpStage::Experts) {
+        encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, ml.moe, sc.branch_out, 1u);
+    }
+    if (stage == MtpStage::All || stage == MtpStage::ExpertsOut) {
+        encode_hc_post_impl(enc, pc, last, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, 1u, 0xFFFFFFFFu);
+    }
+    if (stage == MtpStage::All || stage == MtpStage::Readout) {
+        encode_hc_pre_impl(enc, pc, sc, last, mw.mtp.final_hc, draft_root ? *draft_root : sc.x_mixed,
+                           pc.dummy_buf, 1u, false);
+        if (compute_last_row_greedy)
+            encode_lm_head_impl(enc, pc, sc, sc.x_mixed, mw.lm_head, 1u, false, false);
     }
 }
 
@@ -5266,8 +5655,11 @@ bool SfRuntime::run_prefill_chunk(
             kHcHiddenSize * sizeof(uint16_t)
         );
 
-        // If request uses MTP (`SF_SPEC_MTP`), prime MTP's QSA KV cache across `(H[p], token[p+1])`!
-        if (weights_.mtp.loaded && slot.spec_mode == SF_SPEC_MTP) {
+        // Prime only a contiguous MTP prefix. Never guess missing history
+        // when a target-only checkpoint was reused for a hybrid request.
+        if (slot.hybrid_mtp_len != std::max(0, start_pos - 1) ||
+            (start_pos && prev_h8192.size() != kHcHiddenSize)) slot.hybrid_mtp_len = -1;
+        if (weights_.mtp.loaded && (slot.spec_mode == SF_SPEC_MTP || slot.hybrid_mtp_len >= 0)) {
             const bool has_bridge = (start_pos > 0 && prev_h8192.size() == kHcHiddenSize);
             const uint32_t mtp_m  = (has_bridge ? 1u : 0u) + ((M > 1u) ? (M - 1u) : 0u);
             if (mtp_m > 0u && mtp_m <= sc.max_m) {
@@ -5313,6 +5705,7 @@ bool SfRuntime::run_prefill_chunk(
                 double mtp_ms = 0.0;
                 if (!ctx_.submit_and_wait(mcb, &mtp_ms, out_err)) return false;
                 gpu_ms += mtp_ms;
+                if (slot.hybrid_mtp_len >= 0) slot.hybrid_mtp_len = end_pos - 1;
             }
         }
 
@@ -5351,6 +5744,7 @@ bool SfRuntime::run_verify_forward(
         // MTP and DFlash continue to use the original dispatch table.
         auto pc = *pso_cache_;
         pc.wide_verify = true;
+        pc.single_bf16 = tasks.size() == 1 && is_full_bf16() && weights_.lm_head.quant_bits == 16u;
 
         int32_t*          tok_dst     = sc.token_ids.as<int32_t>();
         SfTokenRowMeta*   meta_dst    = sc.row_meta.as<SfTokenRowMeta>();
@@ -5464,6 +5858,8 @@ bool SfRuntime::run_verify_forward(
         // 1. 4-Stream Tiled Embedding Lookup -> `H_main [total_M, 8192]`
         encode_embed_lookup_impl(enc, pc, sc.token_ids, weights_.embed_tokens, sc.H_main, total_M, static_cast<uint32_t>(kHcHiddenSize));
 
+        // Carry the residual into the next norm except across PLE, which reads H_main.
+        const bool fuse_hc = pc.single_bf16 && total_M >= 2u && total_M <= 48u;
         // 2. 40 Backbone Layers (`0 .. 39`) in ONE Single ComputeCommandEncoder!
         if (total_M == 1u) {
             // Ultra-tight `M == 1` fused HC + 3-static-dispatch Zero-Indirect MoE loop (`-78` HC dispatches + `-80` indirect stalls!)
@@ -5560,7 +5956,7 @@ bool SfRuntime::run_verify_forward(
                 buffer_barrier(enc);
                 const uint32_t attn_tap = any_dflash_active
                     ? static_cast<uint32_t>(dflash_tap_ordinal(l - 1)) : 0xFFFFFFFFu;
-                encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.attn_hc, sc.x_mixed, sc.hc_inj_w, total_M, true, attn_tap);
+                encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.attn_hc, sc.x_mixed, sc.hc_inj_w, total_M, true, attn_tap, fuse_hc, fuse_hc && l > kPleLayerIdx);
                 if (lw.is_full_attn) {
                     buffer_barrier(enc);
                     encode_qsa_layer_impl(
@@ -5577,21 +5973,25 @@ bool SfRuntime::run_verify_forward(
                         all_chains && !all_inplace_mode0
                     );
                 }
-                buffer_barrier(enc);
-                encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, total_M, 0xFFFFFFFFu);
+                if (!fuse_hc) {
+                    buffer_barrier(enc);
+                    encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, total_M, 0xFFFFFFFFu);
+                }
 
                 // MoE + Shared Expert Sublayer
                 buffer_barrier(enc);
-                encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.mlp_hc, sc.x_mixed, sc.hc_inj_w, total_M, true);
+                encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.mlp_hc, sc.x_mixed, sc.hc_inj_w, total_M, true, 0xFFFFFFFFu, fuse_hc, fuse_hc);
                 buffer_barrier(enc);
                 encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, lw.moe, sc.branch_out, total_M);
-                buffer_barrier(enc);
-                encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, total_M);
+                if (!fuse_hc || l + 1 == kPleLayerIdx) {
+                    buffer_barrier(enc);
+                    encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, total_M);
+                }
             }
 
             // 3. Final Readout Mixer (`total_M == 1u` already ran `final_hc` fused with Layer 39!)
             buffer_barrier(enc);
-            encode_hc_pre_impl(enc, pc, sc, sc.H_main, weights_.final_hc, sc.x_mixed, pc.dummy_buf, total_M, false);
+            encode_hc_pre_impl(enc, pc, sc, sc.H_main, weights_.final_hc, sc.x_mixed, pc.dummy_buf, total_M, false, 0xFFFFFFFFu, fuse_hc, fuse_hc);
         }
 
         // If `all_inplace_mode0 == true` AND DFlash2 context ring should stay synced:
@@ -5692,6 +6092,47 @@ bool SfRuntime::run_verify_forward(
 // 3. Post-Verify Accepted-Path Commit + Batched 5-Layer DFlash2 / 1-Layer MTP
 // ============================================================================
 
+static uint32_t stage_mtp_rows(const SfSlotCommitTask& ct, const SfScratchArena& sc) {
+    const auto& sl = *ct.slot;
+    // The pending PLE commit still reads ple_tmp2_8192 when this CPU copy runs.
+    uint16_t*       h_mtp_in = sc.mtp_commit_h.as<uint16_t>();
+    int32_t*        nxt_ids  = sc.next_token_ids.as<int32_t>();
+    SfTokenRowMeta* mmeta    = sc.row_meta.as<SfTokenRowMeta>();
+    uint32_t        mtp_m    = 0u;
+
+    if (!ct.already_committed_in_verify && ct.plan && !ct.accepted_rows.empty()) {
+        // Commit has advanced the slot. Gather only rows on the accepted path.
+        const uint32_t k_acc    = static_cast<uint32_t>(ct.accepted_rows.size());
+        const int32_t  base_pos = sl.committed_len - static_cast<int32_t>(k_acc);
+        for (uint32_t s = 0; s < k_acc; ++s) {
+            const int32_t loc_r  = ct.accepted_rows[s];
+            const int32_t glob_r = static_cast<int32_t>(ct.batch_row_off) + loc_r;
+            std::memcpy(
+                h_mtp_in + static_cast<size_t>(s) * kHcHiddenSize,
+                sc.H_main.as<uint16_t>() + static_cast<size_t>(glob_r) * kHcHiddenSize,
+                kHcHiddenSize * sizeof(uint16_t)
+            );
+            nxt_ids[s] = (s + 1u < k_acc)
+                             ? ct.plan->nodes[static_cast<size_t>(ct.accepted_rows[s + 1u])].token_id
+                             : ct.next_anchor;
+            mmeta[s] = SfTokenRowMeta{
+                sl.slot_id,
+                base_pos + static_cast<int32_t>(s),
+                (s == 0u) ? -1 : static_cast<int32_t>(s - 1u),
+                0, 0, 0u, 0u, 0x1u
+            };
+        }
+        mtp_m = k_acc;
+    } else if (sl.last_h8192.size() == kHcHiddenSize && sl.committed_len > 0) {
+        // First prompt anchor or an in-place single-token verify.
+        std::memcpy(h_mtp_in, sl.last_h8192.data(), kHcHiddenSize * sizeof(uint16_t));
+        nxt_ids[0] = ct.next_anchor;
+        mmeta[0]   = SfTokenRowMeta{sl.slot_id, sl.committed_len - 1, -1, 0, 0, 0u, 0u, 0x1u};
+        mtp_m      = 1u;
+    }
+    return mtp_m;
+}
+
 bool SfRuntime::commit_and_draft_batch(
     const std::vector<SfSlotCommitTask>& commits,
     std::vector<SfSlotDraftProposal>* out_drafts,
@@ -5786,6 +6227,15 @@ bool SfRuntime::commit_and_draft_batch(
         if (cb == nil) {
             if (out_err) *out_err = "Failed to allocate Commit/Draft CommandBuffer";
             return false;
+        }
+        for (const auto& ct : commits) {
+            if (ct.anchor_cow.empty()) continue;
+            const auto& sl = *ct.slot;
+            ctx_.sync_slot_page_table(sl.slot_id, sl.page_table.data(), sl.page_table.size());
+            if (!ctx_.encode_cow_kv_page_copies(cb, ct.anchor_cow)) {
+                if (out_err) *out_err = "Failed to copy the MTP anchor page";
+                return false;
+            }
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) {
@@ -5909,6 +6359,16 @@ bool SfRuntime::commit_and_draft_batch(
         const uint32_t L = B_df <= 2 && std::any_of(dflash_draft_indices.begin(),
             dflash_draft_indices.end(), [&](size_t i) { return commits[i].long_draft; }) ? 16u : 8u;
         const uint32_t D = L - 1;
+        // Single-stream BF16 uses up to 15 x 32 x 32 scores. The standard
+        // multi-slot buffers hold 448 x 16 x 16. Reuse the inactive logits
+        // tail for two alternating pairs of 512-way reduction lists.
+        constexpr uint64_t list_bytes = uint64_t((kVocabSize + 511) / 512) * 32 * 15 * sizeof(float);
+        // The masked block-8 hybrid adds one MTP row to the draft projection.
+        const uint64_t tail = uint64_t(L) * kVocabSize * sizeof(float);
+        const bool single = commits.size() == 1 && !commits.front().multi_stream;
+        const uint32_t K = single && pc.df_top32 && tail + 4 * list_bytes <= sc.logits_f32.nbytes ? 32u : 16u;
+        static_assert(kMaxSlots * kDFlashDraftTokens * kDFlashCandidateTopK * kDFlashCandidateTopK
+                      >= 15 * 32 * 32, "DFlash score arena too small");
         if (B_df > 0u) {
             int32_t* df_aslots = sc.dflash_act_slots.as<int32_t>();
             int32_t* df_alens  = sc.dflash_act_lens.as<int32_t>();
@@ -5930,6 +6390,58 @@ bool SfRuntime::commit_and_draft_batch(
             const uint32_t draft_rows = B_df * D;
             constexpr float kDFlashAttnScale = 0.08838834764831845f;
             float eps = kRmsNormEps;
+
+            auto* df_gr = sc.lm_gumbel_rows.as<SfLmGumbelRowHost>();
+            for (uint32_t b = 0; b < B_df; ++b) {
+                const auto& ct = commits[dflash_draft_indices[b]];
+                const auto& sp = ct.slot->sample_params;
+                const bool use_g = std::isfinite(sp.temperature) && sp.temperature > 0;
+                const float inv_t = use_g ? (1.0f / sp.temperature) : 0.0f;
+                const float cur_t = use_g ? sp.temperature : 0.0f;
+                for (uint32_t p_idx = 0; p_idx < D; ++p_idx) {
+                    df_gr[b * D + p_idx] = SfLmGumbelRowHost{
+                        sp.seed,
+                        static_cast<uint64_t>(ct.slot->committed_len + static_cast<int32_t>(p_idx)),
+                        inv_t,
+                        cur_t,
+                        use_g ? 1u : 0u,
+                        0u
+                    };
+                }
+            }
+
+            uint32_t mtp_rows = 0;
+            int32_t mtp_pos = 0;
+            bool blend = false;
+            // Keep the masked block intact. Greedy and long drafts use MTP at
+            // row zero. For sampled block-8 drafts, project an eighth row to
+            // interpolate both root logits before applying the shared noise.
+            if (K == 32u && B_df == 1u && weights_.mtp.loaded) {
+                const auto& ct = commits[dflash_draft_indices[0]];
+                auto& sl = *ct.slot;
+                const int32_t rows = ct.already_committed_in_verify ? 1 : int32_t(ct.accepted_rows.size());
+                if (rows > 0 && sl.hybrid_mtp_len >= 0 && sl.hybrid_mtp_len == sl.committed_len - rows &&
+                    stage_mtp_rows(ct, sc) == static_cast<uint32_t>(rows)) {
+                    blend = D == 7 && df_gr[0].flags != 0;
+                    mtp_rows = rows;
+                    mtp_pos = sl.committed_len - 1;
+                    sl.hybrid_mtp_len = sl.committed_len;
+                    df_gr[0].mtp_quarters = blend ? 3u : 4u;
+                } else {
+                    sl.hybrid_mtp_len = -1;
+                }
+            }
+
+            auto root = sc.dflash_blk_norm.subslice(blend ? D * kHiddenSize * 2 : 0, kHiddenSize * 2);
+            // The context append and MTP share proj_qkv. Wait until it has
+            // completed before interleaving independent scratch allocations.
+            const bool parallel = mtp_rows > 0 && mtp_rows <= 3 && L == 8;
+            auto mtp_pc = pc;
+            mtp_pc.single_bf16 = parallel;
+            auto mtp_stage = [&](MtpStage stage) {
+                encode_mtp_forward_impl(enc, mtp_pc, sc, sb, weights_, sc.mtp_commit_h, sc.next_token_ids,
+                                        sc.row_meta, mtp_rows, mtp_pos, false, false, &root, stage);
+            };
 
             // 1. Target `embed_tokens` lookup on `[anchor, MASK x (L-1)]` -> `dflash_blk_h [B*L, 2048]`
             encode_embed_lookup_impl(
@@ -5972,6 +6484,19 @@ bool SfRuntime::commit_and_draft_batch(
                 [enc dispatchThreadgroups:MTLSizeMake((BL * 2048u + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+                // Each pair has disjoint inputs and outputs. Order consecutive
+                // pairs explicitly. Other batches keep the serial encoder.
+                const bool pair = parallel && dl == kDFlashNumLayers - 1;
+                if (pair) {
+                    [enc endEncoding];
+                    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    mtp_stage(MtpStage::Embed);
+                }
+                auto next_pair = [&](MtpStage stage) {
+                    if (!pair) return;
+                    buffer_barrier(enc);
+                    mtp_stage(stage);
+                };
                 SfBufferSlice q_s, k_s, v_s;
                 uint32_t qkv_stride = 0u;
                 if (df.qkv_fused.valid()) {
@@ -5989,6 +6514,7 @@ bool SfRuntime::commit_and_draft_batch(
                     encode_qmm_impl(enc, pc, sc.dflash_blk_prep, df.v_proj, v_s, BL);
                 }
 
+                next_pair(MtpStage::Normalize);
                 [enc setComputePipelineState:pc.dflash_attn_blk8];
                 bind_buf(enc, q_s,                 pc.dummy_buf, 0);
                 bind_buf(enc, k_s,                 pc.dummy_buf, 1);
@@ -6004,8 +6530,10 @@ bool SfRuntime::commit_and_draft_batch(
                 [enc setBytes:&qkv_stride length:sizeof(qkv_stride) atIndex:11];
                 [enc dispatchThreadgroups:MTLSizeMake(16, L, B_df) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+                next_pair(MtpStage::Project);
                 encode_qmm_impl(enc, pc, sc.dflash_blk_norm, df.o_proj, sc.dflash_blk_sub, BL);
 
+                next_pair(MtpStage::Combine);
                 [enc setComputePipelineState:pc.dflash_conv_fin];
                 bind_buf(enc, sc.dflash_blk_sub,     pc.dummy_buf, 0);
                 bind_buf(enc, sc.dflash_conv_dyn,    pc.dummy_buf, 1);
@@ -6017,6 +6545,7 @@ bool SfRuntime::commit_and_draft_batch(
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 // --- MLP Sublayer ---
+                next_pair(MtpStage::AttentionIn);
                 [enc setComputePipelineState:pc.dflash_rmsnorm];
                 bind_buf(enc, sc.dflash_blk_h,    pc.dummy_buf, 0);
                 bind_buf(enc, df.post_norm.data,  pc.dummy_buf, 1);
@@ -6025,8 +6554,10 @@ bool SfRuntime::commit_and_draft_batch(
                 [enc setBytes:&eps length:sizeof(eps) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(BL, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+                next_pair(MtpStage::Attention);
                 encode_qmm_impl(enc, pc, sc.dflash_blk_norm, df.mlp_conv_proj, sc.dflash_conv_dyn, BL);
 
+                next_pair(MtpStage::AttentionOut);
                 [enc setComputePipelineState:pc.dflash_conv_prep];
                 bind_buf(enc, sc.dflash_blk_norm,   pc.dummy_buf, 0);
                 bind_buf(enc, sc.dflash_conv_dyn,   pc.dummy_buf, 1);
@@ -6036,6 +6567,7 @@ bool SfRuntime::commit_and_draft_batch(
                 [enc dispatchThreadgroups:MTLSizeMake((BL * 2048u + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+                next_pair(MtpStage::ExpertsIn);
                 SfBufferSlice gate_s, up_s;
                 uint32_t gu_stride = 0u;
                 if (df.mlp_gate_up.valid()) {
@@ -6051,6 +6583,7 @@ bool SfRuntime::commit_and_draft_batch(
                     encode_qmm_impl(enc, pc, sc.dflash_blk_prep, df.mlp_up,   up_s,   BL);
                 }
 
+                next_pair(MtpStage::Experts);
                 uint32_t gu_cfg[2] = {BL, gu_stride};
                 [enc setComputePipelineState:pc.dflash_swiglu];
                 bind_buf(enc, gate_s,                pc.dummy_buf, 0);
@@ -6060,8 +6593,10 @@ bool SfRuntime::commit_and_draft_batch(
                 [enc dispatchThreadgroups:MTLSizeMake((BL * 6144u + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+                next_pair(MtpStage::ExpertsOut);
                 encode_qmm_impl(enc, pc, sc.dflash_blk_mlp_mid, df.mlp_down, sc.dflash_blk_sub, BL);
 
+                if (pair) buffer_barrier(enc);
                 [enc setComputePipelineState:pc.dflash_conv_fin];
                 bind_buf(enc, sc.dflash_blk_sub,    pc.dummy_buf, 0);
                 bind_buf(enc, sc.dflash_conv_dyn,   pc.dummy_buf, 1);
@@ -6071,9 +6606,13 @@ bool SfRuntime::commit_and_draft_batch(
                 [enc setBytes:&dfp length:sizeof(dfp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake((BL * 2048u + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (pair) {
+                    [enc endEncoding];
+                    enc = [cb computeCommandEncoder];
+                }
             }
 
-            // 3. Readout Norm (`[B*D, 2048]`) + Top-16 (+ Coupled Philox4x32 Gumbel!) + `CandidateSelector`
+            // 3. Normalize, select the best draft candidates and score transitions.
             uint32_t out_norm_cfg[2] = {draft_rows, D};
             [enc setComputePipelineState:pc.dflash_rmsnorm];
             bind_buf(enc, sc.dflash_blk_h,               pc.dummy_buf, 0);
@@ -6083,24 +6622,8 @@ bool SfRuntime::commit_and_draft_batch(
             [enc setBytes:&eps length:sizeof(eps) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(draft_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            auto* df_gr = sc.lm_gumbel_rows.as<SfLmGumbelRowHost>();
-            for (uint32_t b = 0; b < B_df; ++b) {
-                const auto& ct = commits[dflash_draft_indices[b]];
-                const auto& sp = ct.slot->sample_params;
-                const bool use_g = std::isfinite(sp.temperature) && sp.temperature > 0;
-                const float inv_t = use_g ? (1.0f / sp.temperature) : 0.0f;
-                const float cur_t = use_g ? sp.temperature : 0.0f;
-                for (uint32_t p_idx = 0; p_idx < D; ++p_idx) {
-                    df_gr[b * D + p_idx] = SfLmGumbelRowHost{
-                        sp.seed,
-                        static_cast<uint64_t>(ct.slot->committed_len + static_cast<int32_t>(p_idx)),
-                        inv_t,
-                        cur_t,
-                        use_g ? 1u : 0u,
-                        0u
-                    };
-                }
-            }
+            // Readout and the DFlash final norm both write dflash_blk_norm.
+            if (mtp_rows) mtp_stage(parallel ? MtpStage::Readout : MtpStage::All);
 
             // Consecutive slots with equal vocabulary coverage share a projection.
             // The serial encoder permits reuse of logits after each extraction.
@@ -6115,7 +6638,7 @@ bool SfRuntime::commit_and_draft_batch(
                 const uint32_t count = b * D - first_row;
                 const uint32_t scored = compact ? spec::kDraftHeadRows : uint32_t(kVocabSize);
                 constexpr uint64_t bytes = kDFlashHiddenSize * 2;
-                const auto input = sc.dflash_blk_norm.subslice(first_row * bytes, count * bytes);
+                const auto input = sc.dflash_blk_norm.subslice(first_row * bytes, (count + blend) * bytes);
                 auto project_range = [&](uint32_t first, uint32_t rows, uint32_t col) {
                     SfWeightTensor head = draft_head_;
                     head.shape[0] = rows;
@@ -6126,23 +6649,45 @@ bool SfRuntime::commit_and_draft_batch(
                     }
                     const uint64_t offset = uint64_t(col) * sizeof(float);
                     const auto out = sc.logits_f32.subslice(offset, sc.logits_f32.nbytes - offset);
-                    encode_qmm_impl(enc, pc, input, head, out, count, kQmmFlagOutF32, 0, scored);
+                    encode_qmm_impl(enc, pc, input, head, out, count + blend, kQmmFlagOutF32, 0, scored);
                 };
                 if (compact) {
                     project_range(0, spec::kDraftCommonRows, 0);
                     project_range(spec::kDraftTailStart, kVocabSize - spec::kDraftTailStart, spec::kDraftCommonRows);
                 } else project_range(0, scored, 0);
-                uint32_t topk_cfg[4] = {count, scored, compact ? spec::kDraftCommonRows : scored, kVocabSize};
-                [enc setComputePipelineState:pc.dflash_extract_top16];
-                bind_buf(enc, sc.logits_f32,          pc.dummy_buf, 0);
-                bind_buf(enc, sc.dflash_top16_ids.subslice(first_row * 64, count * 64),    pc.dummy_buf, 1);
-                bind_buf(enc, sc.dflash_top16_logits.subslice(first_row * 64, count * 64), pc.dummy_buf, 2);
-                [enc setBytes:topk_cfg length:sizeof(topk_cfg) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
-
+                if (K == 32u) {
+                    uint32_t n = scored;
+                    for (uint32_t pass = 0; n > K; ++pass) {
+                        const uint32_t blocks = (n + 511) / 512;
+                        auto tmp = [&](uint32_t which) {
+                            return sc.logits_f32.subslice(tail + which * list_bytes, list_bytes);
+                        };
+                        const uint32_t dst = 2 * (pass & 1u);
+                        const uint32_t src = dst ^ 2u;
+                        [enc setComputePipelineState:pc.df_top32];
+                        bind_buf(enc, pass ? tmp(src) : sc.logits_f32, pc.dummy_buf, 0);
+                        bind_buf(enc, pass ? tmp(src + 1) : pc.dummy_buf, pc.dummy_buf, 1);
+                        bind_buf(enc, blocks == 1 ? sc.dflash_top16_logits : tmp(dst), pc.dummy_buf, 2);
+                        bind_buf(enc, blocks == 1 ? sc.dflash_top16_ids : tmp(dst + 1), pc.dummy_buf, 3);
+                        // Source 0 is a merge, 1 is raw logits, 2 includes the extra root.
+                        const uint32_t source = pass ? 0u : (blend ? 2u : 1u);
+                        const uint32_t cfg[4] = {n, source, compact ? spec::kDraftCommonRows : scored, kVocabSize};
+                        [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(blocks, count, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        n = blocks * K;
+                    }
+                } else {
+                    uint32_t topk_cfg[4] = {count, scored, compact ? spec::kDraftCommonRows : scored, kVocabSize};
+                    [enc setComputePipelineState:pc.dflash_extract_top16];
+                    bind_buf(enc, sc.logits_f32,          pc.dummy_buf, 0);
+                    bind_buf(enc, sc.dflash_top16_ids.subslice(first_row * 64, count * 64),    pc.dummy_buf, 1);
+                    bind_buf(enc, sc.dflash_top16_logits.subslice(first_row * 64, count * 64), pc.dummy_buf, 2);
+                    [enc setBytes:topk_cfg length:sizeof(topk_cfg) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+                }
             }
             encode_qmm_impl(enc, pc, sc.dflash_blk_norm, weights_.dflash.cand_hproj, sc.dflash_cand_hproj, draft_rows);
-            [enc setComputePipelineState:pc.dflash_cand_sel];
+            [enc setComputePipelineState:K == 32u ? pc.df_edges32 : pc.dflash_cand_sel];
             bind_buf(enc, sc.dflash_top16_ids,             pc.dummy_buf, 0);
             bind_buf(enc, sc.dflash_top16_logits,          pc.dummy_buf, 1);
             bind_buf(enc, sc.dflash_cand_hproj,            pc.dummy_buf, 2);
@@ -6152,7 +6697,7 @@ bool SfRuntime::commit_and_draft_batch(
             bind_buf(enc, sc.lm_gumbel_rows,               pc.dummy_buf, 6);
             bind_buf(enc, sc.dflash_sel_scores,            pc.dummy_buf, 7);
             [enc setBytes:&D length:sizeof(D) atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(draft_rows, 16, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(draft_rows, K, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
         }
 
         [enc endEncoding];
@@ -6167,14 +6712,14 @@ bool SfRuntime::commit_and_draft_batch(
                 auto& draft = (*out_drafts)[dflash_draft_indices[b]];
                 draft.valid = true;
                 draft.source = spec::kDraftDFlash2;
-                const auto* ids = sc.dflash_top16_ids.as<int32_t>() + b * D * 16;
-                const auto* prob = sc.dflash_sel_scores.as<float>() + b * D * 256;
+                const auto* ids = sc.dflash_top16_ids.as<int32_t>() + b * D * K;
+                const auto* prob = sc.dflash_sel_scores.as<float>() + b * D * K * K;
                 int rank = 0;
                 float survival = 1.f;
                 for (uint32_t p = 0; p < D; ++p) {
-                    const float* q = prob + p * 256 + rank * 16;
-                    rank = int(std::max_element(q, q + 16) - q);
-                    draft.primary_chain.push_back(ids[p * 16 + rank]);
+                    const float* q = prob + p * K * K + rank * K;
+                    rank = int(std::max_element(q, q + K) - q);
+                    draft.primary_chain.push_back(ids[p * K + rank]);
                     draft.survival_probs[p] = (survival *= q[rank]);
                 }
                 if (commits[dflash_draft_indices[b]].draft_mode != SF_SPEC_DFLASH2_TREE || B_df > 2) continue;
@@ -6185,12 +6730,12 @@ bool SfRuntime::commit_and_draft_batch(
                 struct Edge { int parent; uint32_t depth, rank; float mass; };
                 auto lower = [](const Edge& a, const Edge& b) { return a.mass < b.mass; };
                 std::vector<Edge> heap;
-                heap.reserve(256);
+                heap.reserve(K * 16);
                 Edge node{0, 0, 0, 1.f};
                 for (int i = 0; i < 15; ++i) {
                     if (node.depth < D) {
-                        const auto* q = prob + node.depth * 256 + node.rank * 16;
-                        for (unsigned r = 0; r < 16; ++r) {
+                        const auto* q = prob + node.depth * K * K + node.rank * K;
+                        for (unsigned r = 0; r < K; ++r) {
                             heap.push_back({i, node.depth + 1, r, node.mass * q[r]});
                             std::push_heap(heap.begin(), heap.end(), lower);
                         }
@@ -6198,7 +6743,7 @@ bool SfRuntime::commit_and_draft_batch(
                     std::pop_heap(heap.begin(), heap.end(), lower);
                     node = heap.back();
                     heap.pop_back();
-                    draft.ranked.push_back({node.parent, ids[(node.depth - 1) * 16 + node.rank], node.mass});
+                    draft.ranked.push_back({node.parent, ids[(node.depth - 1) * K + node.rank], node.mass});
                 }
             }
         }
@@ -6210,49 +6755,14 @@ bool SfRuntime::commit_and_draft_batch(
             sf::state::SfSlotState& sl = *ct.slot;
             ctx_.sync_slot_page_table(sl.slot_id, sl.page_table.data(), sl.page_table.size());
 
-            uint16_t*       h_mtp_in = sc.ple_tmp2_8192.as<uint16_t>();
-            int32_t*        nxt_ids  = sc.next_token_ids.as<int32_t>();
-            SfTokenRowMeta* mmeta    = sc.row_meta.as<SfTokenRowMeta>();
-            uint32_t        mtp_m    = 0u;
-
-            if (!ct.already_committed_in_verify && ct.plan && !ct.accepted_rows.empty()) {
-                // `sl.committed_len` was already incremented by `k_acc` above!
-                const uint32_t k_acc    = static_cast<uint32_t>(ct.accepted_rows.size());
-                const int32_t  base_pos = sl.committed_len - static_cast<int32_t>(k_acc);
-                for (uint32_t s = 0; s < k_acc; ++s) {
-                    const int32_t loc_r  = ct.accepted_rows[s];
-                    const int32_t glob_r = static_cast<int32_t>(ct.batch_row_off) + loc_r;
-                    std::memcpy(
-                        h_mtp_in + static_cast<size_t>(s) * kHcHiddenSize,
-                        sc.H_main.as<uint16_t>() + static_cast<size_t>(glob_r) * kHcHiddenSize,
-                        kHcHiddenSize * sizeof(uint16_t)
-                    );
-                    nxt_ids[s] = (s + 1u < k_acc)
-                                     ? ct.plan->nodes[static_cast<size_t>(ct.accepted_rows[s + 1u])].token_id
-                                     : ct.next_anchor;
-                    mmeta[s] = SfTokenRowMeta{
-                        sl.slot_id,
-                        base_pos + static_cast<int32_t>(s),
-                        (s == 0u) ? -1 : static_cast<int32_t>(s - 1u),
-                        0, 0, 0u, 0u, 0x1u
-                    };
-                }
-                mtp_m = k_acc;
-            } else if (sl.last_h8192.size() == kHcHiddenSize && sl.committed_len > 0) {
-                // Standalone MTP draft right after prefill (`pos = prompt_len - 1`)
-                std::memcpy(h_mtp_in, sl.last_h8192.data(), kHcHiddenSize * sizeof(uint16_t));
-                nxt_ids[0] = ct.next_anchor;
-                mmeta[0]   = SfTokenRowMeta{sl.slot_id, sl.committed_len - 1, -1, 0, 0, 0u, 0u, 0x1u};
-                mtp_m      = 1u;
-            }
-
+            const uint32_t mtp_m = stage_mtp_rows(ct, sc);
             if (mtp_m > 0u) {
                 id<MTLCommandBuffer> mcb = ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> menc = [mcb computeCommandEncoder];
                 encode_mtp_forward_impl(
                     menc, pc, sc, sb, weights_,
-                    sc.ple_tmp2_8192, sc.next_token_ids, sc.row_meta,
-                    mtp_m, mmeta[mtp_m - 1u].seq_pos,
+                    sc.mtp_commit_h, sc.next_token_ids, sc.row_meta,
+                    mtp_m, sl.committed_len - 1,
                     /*is_prefill_chunk=*/false,
                     /*compute_last_row_greedy=*/true
                 );

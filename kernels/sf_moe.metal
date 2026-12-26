@@ -1069,13 +1069,14 @@ SF_INLINE float sf_moe_dot4_bf16(float4 x, float4 w) {
     return fma(x.x, w.x, fma(x.y, w.y, fma(x.z, w.z, x.w * w.w)));
 }
 
-template <uint K, bool GateUp>
+template <uint K, bool GateUp, bool LL12 = false>
 SF_INLINE float4 sf_moe_bf16_columns(
-    device const bfloat* x, device const uchar* weights, uint row, uint lane
+    device const bfloat* x, device const uchar* weights, uint row, uint lane,
+    device const bfloat2* side = nullptr
 ) {
     constexpr uint stride = K / 8u;
     device const uint4* xs = reinterpret_cast<device const uint4*>(x);
-    device const uint4* w = reinterpret_cast<device const uint4*>(weights) + row * stride;
+    device const uint4* w = reinterpret_cast<device const uint4*>(weights);
     float4 acc(0.0f);
     #pragma unroll 2
     for (uint k = lane; k < stride; k += 32u) {
@@ -1085,7 +1086,9 @@ SF_INLINE float4 sf_moe_bf16_columns(
         #pragma unroll
         for (uint j = 0; j < (GateUp ? 4u : 2u); ++j) {
             const uint offset = (j & 1u) + (j >> 1u) * 512u;
-            const uint4 v = w[offset * stride + k];
+            const uint4 v = LL12
+                ? sf_moe_ll12(weights, reinterpret_cast<device const uchar*>(side), (row + offset) * stride + k)
+                : w[(row + offset) * stride + k];
             acc[j] += sf_moe_dot4_bf16(a, float4(as_type<bfloat4>(v.xy)))
                     + sf_moe_dot4_bf16(b, float4(as_type<bfloat4>(v.zw)));
         }
@@ -1659,7 +1662,8 @@ kernel void sf_moe_direct_down_all9(
 // per routed TG recovers the requested rank from cached logits while the
 // shared expert runs independently. Only x=0 of the first routed
 // slot publishes all weights and IDs for the subsequent down pass.
-kernel void sf_moe_q4_up_select(
+template <uint Bits>
+kernel void sf_moe_up_select(
     device const bfloat*           x              [[buffer(0)]],
     device const uchar*            experts_gu_rm  [[buffer(1)]],
     device const bfloat2*          experts_gu_sb  [[buffer(2)]],
@@ -1703,10 +1707,16 @@ kernel void sf_moe_q4_up_select(
     }
     const uint g = expert * 1024u + d;
     float g0, g1, u0, u1;
-    sf_moe_dot4_gate_up_single_x(xi,
-        routed ? experts_gu_rm : sh_gate_up_rm,
-        routed ? experts_gu_sb : sh_gate_up_sb, g, true, g + 512u,
-        2048u, 4u, 64u, lane, g0, g1, u0, u1);
+    if (Bits == 12u) {
+        const float4 v = sf_moe_bf16_columns<2048, true, true>(xi,
+            routed ? experts_gu_rm : sh_gate_up_rm, g, lane, routed ? experts_gu_sb : sh_gate_up_sb);
+        g0 = v.x; g1 = v.y; u0 = v.z; u1 = v.w;
+    } else {
+        sf_moe_dot4_gate_up_single_x(xi,
+            routed ? experts_gu_rm : sh_gate_up_rm,
+            routed ? experts_gu_sb : sh_gate_up_sb, g, true, g + 512u,
+            2048u, Bits, 64u, lane, g0, g1, u0, u1);
+    }
     if (lane == 0u) {
         device bfloat* dst = (routed ? routed_mid_out + slot * 512u
                                      : shared_mid_out + row * 512u) + d;
@@ -1721,6 +1731,24 @@ kernel void sf_moe_q4_up_select(
         if (lane == 0u) sh_scale_out[row] = float(bfloat(sf_sigmoid(dot[0])));
     }
 }
+
+template [[host_name("sf_moe_q4_up_select")]]
+kernel void sf_moe_up_select<4>(device const bfloat*, device const uchar*, device const bfloat2*,
+    device uint*, device const uchar*, device const bfloat2*, device const uchar*, device const bfloat2*,
+    device bfloat*, device bfloat*, device float*, constant SfMoeParams&, constant SfSharedExpertParams&,
+    device const float*, device float*, uint2, uint, uint);
+
+template [[host_name("sf_moe_bf16_up_select")]]
+kernel void sf_moe_up_select<16>(device const bfloat*, device const uchar*, device const bfloat2*,
+    device uint*, device const uchar*, device const bfloat2*, device const uchar*, device const bfloat2*,
+    device bfloat*, device bfloat*, device float*, constant SfMoeParams&, constant SfSharedExpertParams&,
+    device const float*, device float*, uint2, uint, uint);
+
+template [[host_name("sf_moe_ll12_up_select")]]
+kernel void sf_moe_up_select<12>(device const bfloat*, device const uchar*, device const bfloat2*,
+    device uint*, device const uchar*, device const bfloat2*, device const uchar*, device const bfloat2*,
+    device bfloat*, device bfloat*, device float*, constant SfMoeParams&, constant SfSharedExpertParams&,
+    device const float*, device float*, uint2, uint, uint);
 
 // Q4_G64 decode has exactly 512 reduction elements, 16 per SIMD lane.
 // Specializing the dot eliminates the second tail loop and variable
@@ -1770,7 +1798,8 @@ kernel void sf_moe_q4_down_all9(
 // Grid = (1024, M, 1), 288 threads/TG. All nine weight streams can be
 // in flight together even at M=1. Only partials touch threadgroup memory,
 // preserving the shared-first, ascending-slot accumulation order.
-kernel void sf_moe_down_parallel9(
+template <bool LL12>
+kernel void sf_moe_down_parallel_impl(
     device const bfloat*  routed_mid    [[buffer(0)]],
     device const bfloat*  shared_mid    [[buffer(1)]],
     device const float*   sh_scale      [[buffer(2)]],
@@ -1798,7 +1827,10 @@ kernel void sf_moe_down_parallel9(
     device const bfloat* x = routed ? routed_mid + slot * 512u : shared_mid + row * 512u;
     device const uchar* weights = routed ? experts_dn_rm : sh_down_rm;
     float2 value;
-    if (bits == 16u) {
+    if (LL12) {
+        value = sf_moe_bf16_columns<512, false, true>(x, weights, n, lane,
+            routed ? experts_dn_sb : sh_down_sb).xy;
+    } else if (bits == 16u) {
         value = sf_moe_bf16_columns<512, false>(x, weights, n, lane).xy;
     } else {
         float a, b;
@@ -1822,6 +1854,18 @@ kernel void sf_moe_down_parallel9(
     }
 }
 
+template [[host_name("sf_moe_down_parallel9")]]
+kernel void sf_moe_down_parallel_impl<false>(device const bfloat*, device const bfloat*,
+    device const float*, device const uint*, device const float*, device const uchar*, device const bfloat2*,
+    device const uchar*, device const bfloat2*, device bfloat2*, constant SfMoeParams&,
+    constant SfSharedExpertParams&, uint2, uint, uint);
+
+template [[host_name("sf_moe_ll12_down_parallel9")]]
+kernel void sf_moe_down_parallel_impl<true>(device const bfloat*, device const bfloat*,
+    device const float*, device const uint*, device const float*, device const uchar*, device const bfloat2*,
+    device const uchar*, device const bfloat2*, device bfloat2*, constant SfMoeParams&,
+    constant SfSharedExpertParams&, uint2, uint, uint);
+
 // M <= 15. Select all rows in one threadgroup. Entries contain the expert,
 // count, and up to four byte-sized original slot indices. Slot order inside
 // a group is immaterial: both projections scatter to the original slots.
@@ -1831,6 +1875,7 @@ kernel void sf_moe_group_small(
     device float* weights [[buffer(2)]],
     constant SfMoeParams& p [[buffer(3)]],
     device uint4* groups [[buffer(4)]],
+    device uint4* indirect [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]],
     uint row [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -1866,16 +1911,22 @@ kernel void sf_moe_group_small(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) groups[0].x = atomic_load_explicit(&next, memory_order_relaxed);
+    if (tid == 0u) {
+        const uint count = atomic_load_explicit(&next, memory_order_relaxed);
+        groups[0].x = count;
+        // Four SIMD groups per TG, each yielding two adjacent columns.
+        indirect[0] = uint4(512u / 8u, count, 1u, 0u);
+        indirect[1] = uint4(2048u / 8u, count, 1u, 0u);
+    }
 }
 
 // Each SIMD group produces two adjacent columns. Split the batch into
 // groups of 1, 2, or 3–4 rows so these rows share the same weight loads
 // without paying an eight-row matrix multiply for singleton experts.
-template <bool Up, uint Rows>
+template <bool Up, uint Rows, bool LL12>
 SF_INLINE void sf_moe_group_dot(
     device const bfloat* x, device const uint4* w, device const float* weights,
-    device bfloat2* y, uint4 group, uint col, uint lane
+    device bfloat2* y, uint4 group, uint col, uint lane, device const uchar* side
 ) {
     constexpr uint K = Up ? 2048u : 512u;
     constexpr uint N = Up ? 1024u : 2048u;
@@ -1894,7 +1945,8 @@ SF_INLINE void sf_moe_group_dot(
         #pragma unroll
         for (uint j = 0; j < C; ++j) {
             const uint n = group.x * N + col + (j & 1u) + (j >> 1u) * 512u;
-            words[j] = w[(n * K + k) / 8u];
+            const uint idx = (n * K + k) / 8u;
+            words[j] = LL12 ? sf_moe_ll12(reinterpret_cast<device const uchar*>(w), side, idx) : w[idx];
         }
         #pragma unroll
         for (uint i = 0; i < Rows; ++i) {
@@ -1925,17 +1977,18 @@ SF_INLINE void sf_moe_group_dot(
     }
 }
 
-template <bool Up>
+template <bool Up, bool LL12 = false>
 SF_INLINE void sf_moe_grouped(
     device const bfloat* x, device const uint4* w, device const uint4* groups,
-    device const float* weights, device bfloat2* y, uint2 tg, uint sg, uint lane
+    device const float* weights, device bfloat2* y, uint2 tg, uint sg, uint lane,
+    device const uchar* side = nullptr
 ) {
     if (tg.y >= groups[0].x) return;
     const uint4 g = groups[tg.y + 1u];
     const uint col = tg.x * 8u + sg * 2u;
-    if (g.y == 1u) sf_moe_group_dot<Up, 1>(x, w, weights, y, g, col, lane);
-    else if (g.y == 2u) sf_moe_group_dot<Up, 2>(x, w, weights, y, g, col, lane);
-    else sf_moe_group_dot<Up, 4>(x, w, weights, y, g, col, lane);
+    if (g.y == 1u) sf_moe_group_dot<Up, 1, LL12>(x, w, weights, y, g, col, lane, side);
+    else if (g.y == 2u) sf_moe_group_dot<Up, 2, LL12>(x, w, weights, y, g, col, lane, side);
+    else sf_moe_group_dot<Up, 4, LL12>(x, w, weights, y, g, col, lane, side);
 }
 
 kernel void sf_moe_group_up_bf16(
@@ -1961,4 +2014,97 @@ kernel void sf_moe_group_down_bf16(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     sf_moe_grouped<false>(x, w, groups, weights, y, tg, sg, lane);
+}
+
+kernel void sf_moe_group_up_ll12(
+    device const bfloat* x    [[buffer(0)]],
+    device const uint4* w     [[buffer(1)]],
+    device const uint4* groups [[buffer(2)]],
+    device bfloat2* y         [[buffer(3)]],
+    device const uchar* side   [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    sf_moe_grouped<true, true>(x, w, groups, nullptr, y, tg, sg, lane, side);
+}
+
+kernel void sf_moe_group_down_ll12(
+    device const bfloat* x      [[buffer(0)]],
+    device const uint4* w       [[buffer(1)]],
+    device const uint4* groups  [[buffer(2)]],
+    device bfloat2* y           [[buffer(3)]],
+    device const float* weights [[buffer(4)]],
+    device const uchar* side   [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    sf_moe_grouped<false, true>(x, w, groups, weights, y, tg, sg, lane, side);
+}
+
+// LL12 stores 256 BF16 words in 384 bytes. Keep sign and mantissa
+// verbatim, reserving exponent nibble 15 for an exact (index, exponent)
+// pair. The first 4 bytes per tile in side index those variable-length lists.
+kernel void sf_pack_moe_ll12(
+    device const uint4* raw [[buffer(0)]],
+    device uchar* main [[buffer(1)]],
+    device uchar* side [[buffer(2)]],
+    device atomic_uint* cursor [[buffer(3)]],
+    constant uint2& cfg [[buffer(4)]],
+    uint i [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint size [[threads_per_grid]]
+) {
+    // cfg.x is zero for ordinary GEMV rows, or K for transposed 8x8 tiles.
+    uint4 v;
+    if (cfg.x) {
+        const uint K = cfg.x;
+        const uint base = (i % K & ~31u) + sf_g15d_row(lane);
+        const uint col = i / K * 8u + sf_g15d_col0(lane);
+        device const ushort* src = reinterpret_cast<device const ushort*>(raw);
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j)
+            v[j] = as_type<uint>(ushort2(src[col*K+base+8u*j], src[(col+1u)*K+base+8u*j]));
+    } else {
+        v = raw[i];
+    }
+
+    const uint tile = i >> 5;
+    device uchar* p = main + tile * 384u;
+    uint2 sm = 0u;
+    uint code = 0u, escapes = 0u;
+    uint exp[8];
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint w = v[j >> 1] >> ((j & 1u) * 16u);
+        exp[j] = (w >> 7) & 255u;
+        sm[j & 1u] |= (((w >> 8) & 128u) | (w & 127u)) << (8u * (j >> 1));
+        const uint nib = min(exp[j] - 110u, 15u);
+        code |= nib << (j * 4u);
+        escapes += nib == 15u;
+    }
+    reinterpret_cast<device uint2*>(p)[lane] = sm;
+    reinterpret_cast<device uint*>(p + 256u)[lane] = code;
+
+    const uint count = simd_sum(escapes);
+    if (!count) return;
+    const uint header_bytes = (size >> 5) * 4u;
+    const uint capacity = cfg.y * 16u;
+    uint base = 0u;
+    if (lane == 0u) base = atomic_fetch_add_explicit(cursor, count, memory_order_relaxed);
+    base = simd_broadcast_first(base);
+    // The host rejects the entire view on overflow. Never touch side outside the reservation.
+    if (header_bytes > capacity || base + count > (capacity - header_bytes) / 2u) return;
+    const uint offset = header_bytes + base * 2u;
+    if (lane == 0u) reinterpret_cast<device uint*>(side)[tile] = offset;
+    uint dest = offset + 2u * simd_prefix_exclusive_sum(escapes);
+    if (escapes) {
+        for (uint j = 0u; j < 8u; ++j) {
+            if (exp[j] - 110u >= 15u) {
+                side[dest++] = uchar(lane * 8u + j);
+                side[dest++] = uchar(exp[j]);
+            }
+        }
+    }
 }

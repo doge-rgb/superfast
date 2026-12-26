@@ -187,6 +187,9 @@ struct SfSlotState {
     int32_t  prefill_cursor  = 0;   // < prompt_len while chunked prefill is in progress
     int32_t  prompt_len      = 0;
     int32_t  dflash_valid_from = 0; // first position of contiguous draft KV coverage
+    // The MTP row at p consumes (H[p], token[p+1]). A prompt checkpoint
+    // therefore covers one fewer MTP row than target rows. -1 disables it.
+    int32_t  hybrid_mtp_len  = -1;
     int32_t  emitted_count   = 0;
     int32_t  max_tokens      = 0;
     uint32_t req_flags       = 0u;
@@ -215,6 +218,7 @@ struct SfSlotState {
         prefill_cursor = 0;
         prompt_len = 0;
         dflash_valid_from = 0;
+        hybrid_mtp_len = -1;
         emitted_count = 0;
         max_tokens = 0;
         req_flags = 0u;
@@ -231,12 +235,15 @@ struct SfSlotState {
     bool ensure_capacity_for_append(
         int32_t target_len,
         SfKvPageAllocator& alloc,
-        std::vector<std::pair<int32_t, int32_t>>* out_cow_copies = nullptr
+        std::vector<std::pair<int32_t, int32_t>>* out_cow_copies = nullptr,
+        bool write_previous = false
     ) {
         if (target_len <= 0) return true;
-        // If current tail page is partially filled AND shared (refcount > 1), CoW-clone it!
-        if ((committed_len % static_cast<int32_t>(kKvPageTokens)) != 0 && !page_table.empty()) {
-            const size_t tail_idx = page_table.size() - 1u;
+        // The MTP bridge writes position L-1, even when L is page-aligned.
+        // A previous speculative verify can have allocated unused pages past L.
+        if (committed_len > 0 && (write_previous || committed_len % kKvPageTokens != 0)) {
+            const size_t tail_idx = static_cast<size_t>(committed_len - 1) / kKvPageTokens;
+            if (tail_idx >= page_table.size()) return false;
             const int32_t old_pid = page_table[tail_idx];
             if (alloc.refcount(old_pid) > 1u) {
                 const int32_t new_pid = alloc.alloc_page();
@@ -270,6 +277,7 @@ struct SfSlotState {
 // ============================================================================
 struct SfRecurrentSnapshot {
     int32_t               seq_len      = 0;
+    bool                  hybrid_mtp_ready = false; // KV through seq_len-2, never the next anchor
     bool                  gdn_is_bf16  = true; // true = 30 MiB BF16, false = 60 MiB FP32
     SfPleHistory          ple_hist{};
     std::vector<uint8_t>  gdn_state;           // [30, 32, 128, 128] BF16 (31,457,280 B) or FP32 (62,914,560 B)

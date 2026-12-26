@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -435,9 +436,10 @@ sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine)
     eng->model_name_str = derive_model_display_name(eng->model_path_str);
 
     // 1. Load zero-dependency C++20 Qwen4 Tokenizer
-    const std::string tok_path = (cfg->tokenizer_path && cfg->tokenizer_path[0] != '\0')
-                                     ? std::string(cfg->tokenizer_path)
-                                     : eng->model_path_str;
+    // Allow a deterministic tokenizer path when deployments keep multiple packs together.
+    const char* tokenizer = cfg->tokenizer_path;
+    if (!tokenizer || !*tokenizer) tokenizer = std::getenv("SF_TOKENIZER_PATH");
+    const std::string tok_path = tokenizer && *tokenizer ? tokenizer : eng->model_path_str;
     std::string err;
     if (!eng->tokenizer.load(tok_path, &err)) {
         std::fprintf(stderr, "[superfast] Tokenizer load failed (%s): %s\n", tok_path.c_str(), err.c_str());
@@ -737,6 +739,11 @@ sf_status_t sf_engine_submit(
     sl.sample_params.top_p      = (params->top_p > 0.0f && params->top_p <= 1.0f) ? params->top_p : 1.0f;
     sl.sample_params.top_k      = params->top_k;
     sl.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
+    if (engine->runtime.is_full_bf16() && engine->runtime.has_mtp() &&
+        (sl.spec_mode == SF_SPEC_DFLASH2 || sl.spec_mode == SF_SPEC_DFLASH2_TREE) &&
+        std::getenv("SF_DISABLE_MTP_HYBRID") == nullptr) {
+        sl.hybrid_mtp_len = 0;
+    }
 
     // Prediction hints are borrowed only during submit. The owned prompt
     // can be indexed after first-token emission, including on a full hit.
@@ -974,7 +981,8 @@ sf_status_t sf_engine_step(
 
         const bool is_final_chunk = (sl.prefill_cursor + chunk_len == sl.prompt_len);
         std::vector<std::pair<int32_t, int32_t>> cow_copies;
-        if (!sl.ensure_capacity_for_append(sl.prefill_cursor + chunk_len, engine->kv_alloc, &cow_copies)) {
+        if (!sl.ensure_capacity_for_append(sl.prefill_cursor + chunk_len, engine->kv_alloc, &cow_copies,
+                                           sl.hybrid_mtp_len >= 0)) {
             const uint64_t rid = sl.request_id;
             engine->release_slot(prefill_slot_id);
             engine->ready_tokens.push_back({rid, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
@@ -1088,7 +1096,10 @@ sf_status_t sf_engine_step(
     std::vector<sf::SfSlotCommitTask> initial;
     for (auto* sl : decode_slots) {
         auto& ext = engine->slot_ext[static_cast<size_t>(sl->slot_id)];
-        ext.throughput.begin_batch(static_cast<uint32_t>(decode_slots.size()), engine->runtime.is_full_bf16());
+        ext.throughput.begin_batch(static_cast<uint32_t>(decode_slots.size()), engine->runtime.is_full_bf16(),
+                                   engine->runtime.has_ll12_verify());
+        // Never resume a history with a gap after a multi-stream interval.
+        if (!is_c1) sl->hybrid_mtp_len = -1;
         if (!use_gpu_drafter) {
             ext.wide_batch_seen = true;
             ext.cached_draft.clear();
@@ -1114,9 +1125,15 @@ sf_status_t sf_engine_step(
             auto& ct = initial.emplace_back();
             ct.slot = sl;
             ct.next_anchor = ext.pending_anchor;
+            ct.multi_stream = !is_c1;
             ct.already_committed_in_verify = true;
             ct.run_drafter = true;
             ct.draft_mode = sl->spec_mode;
+            if (sl->hybrid_mtp_len >= 0 &&
+                !sl->ensure_capacity_for_append(sl->committed_len, engine->kv_alloc, &ct.anchor_cow, true)) {
+                // The regular DFlash proposal is still usable under page pressure.
+                sl->hybrid_mtp_len = -1;
+            }
         }
         // Skip the five tap projections and context KV appends in verify
         // and commit. Stay CPU-only if occupancy subsequently shrinks,
@@ -1372,6 +1389,7 @@ sf_status_t sf_engine_step(
                 ((sl.spec_mode == SF_SPEC_MTP && ext.mtp_contiguous) ||
                  (df && ext.throughput.should_draft() &&
                   !engine->propose_cpu_chain(sl, ext.cached_draft)));
+            ct.multi_stream = !is_c1;
             ct.long_draft = long_draft && budget > 8 && sl.max_tokens - sl.emitted_count > 8;
             ct.draft_mode = sl.spec_mode;
             if (ct.run_drafter || !ct.already_committed_in_verify) commits.push_back(std::move(ct));
@@ -1405,7 +1423,8 @@ sf_status_t sf_engine_step(
         for (size_t ci = 0; ci < commits.size() && ci < drafts.size(); ++ci) {
             if (!commits[ci].run_drafter) continue;
             auto& ext = engine->slot_ext[static_cast<size_t>(commits[ci].slot->slot_id)];
-            ext.throughput.draft_ms = draft_elapsed;
+            if (!ext.throughput.bf16 || ext.throughput.streams != 1)
+                ext.throughput.draft_ms = draft_elapsed;
             ext.cached_draft = std::move(drafts[ci]);
         }
     }

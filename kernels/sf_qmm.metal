@@ -137,9 +137,47 @@ SF_INLINE void sf_qmm_write_elem(
     }
 }
 
+// Each 256-element tile stores three 128-byte planes. A lane reconstructs
+// its original 16-byte vector from two sign/mantissa words and eight
+// exponent nibbles. The existing canonical layout is the escape table.
+kernel void sf_projection_pack12(
+    device const uint4* raw [[buffer(0)]],
+    device uint* packed [[buffer(1)]],
+    uint index [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint4 v = raw[index];
+    const uint4 exp = (v >> 7) & 0x00ff00ffu;
+    const uint4 sm = (v & 0x007f007fu) | ((v >> 8) & 0x00800080u);
+    // Unsigned subtraction maps both tails to the escape code.
+    const uint4 lo = min((exp & 255u) - 110u, 15u);
+    const uint4 hi = min((exp >> 16) - 110u, 15u);
+    const uint4 n = lo | (hi << 16);
+    device uint* tile = packed + (index >> 5) * 96u;
+    tile[lane] = sm.x | (sm.y << 8);
+    tile[32 + lane] = sm.z | (sm.w << 8);
+    tile[64 + lane] = n.x | (n.y << 4) | (n.z << 8) | (n.w << 12);
+}
+
+SF_INLINE uint4 sf_projection_load12(
+    device const uint* packed, device const uint4* raw, uint index
+) {
+    device const uint* tile = packed + (index >> 5) * 96u + (index & 31u);
+    const uint n = tile[64];
+    const uint2 s(tile[0], tile[32]);
+    const uint4 sm = uint4(s.x, s.x >> 8, s.y, s.y >> 8) & 0x00ff00ffu;
+    const uint4 e = (uint4(n) >> uint4(0, 4, 8, 12)) & 0x000f000fu;
+    const uint4 out = sm + (sm & 0x00800080u) * 255u + ((e + 0x006e006eu) << 7);
+    const uint mask = n & (n >> 1);
+    if (mask & (mask >> 2) & 0x11111111u) return raw[index];
+    return out;
+}
+
+
 // Helper: 1-simdgroup (32-lane) 2-output-row (`n0, n1`) x `1..8` input-row register-resident Row-Major dot!
 // Uses compile-time `#pragma unroll` indices `0..7` so `acc0[0..7]` and `acc1[0..7]` NEVER spill to stack,
 // and overlaps 2 output rows (`n0, n1`) per simdgroup for 2x DRAM memory-level parallelism + 2x X register reuse!
+template<bool Lossless = false>
 SF_INLINE void sf_rowmajor_dot2_1_to_8(
     device const bfloat* x_base,
     uint ld_x,
@@ -153,7 +191,8 @@ SF_INLINE void sf_rowmajor_dot2_1_to_8(
     uint group_size,
     uint lane,
     thread float (&acc0)[8],
-    thread float (&acc1)[8]
+    thread float (&acc1)[8],
+    device const uint* codes = nullptr
 ) {
     #pragma unroll
     for (uint m = 0u; m < 8u; ++m) {
@@ -324,10 +363,22 @@ SF_INLINE void sf_rowmajor_dot2_1_to_8(
         for (uint k_wave = 0u; k_wave < K; k_wave += 256u) {
             const uint k0 = k_wave + lane * 8u;
             if (k0 < K) {
-                bfloat4 w00 = *reinterpret_cast<device const bfloat4*>(w_row0 + k0 + 0u);
-                bfloat4 w01 = *reinterpret_cast<device const bfloat4*>(w_row0 + k0 + 4u);
-                bfloat4 w10 = has_n1 ? *reinterpret_cast<device const bfloat4*>(w_row1 + k0 + 0u) : bfloat4(bfloat(0.0f));
-                bfloat4 w11 = has_n1 ? *reinterpret_cast<device const bfloat4*>(w_row1 + k0 + 4u) : bfloat4(bfloat(0.0f));
+                bfloat4 w00, w01, w10, w11;
+                if (Lossless) {
+                    device const uint4* raw = reinterpret_cast<device const uint4*>(w_rm);
+                    const uint idx = uint((n0 * K + k0) >> 3);
+                    const uint4 a = sf_projection_load12(codes, raw, idx);
+                    const uint4 b = sf_projection_load12(codes, raw, idx + K / 8);
+                    w00 = as_type<bfloat4>(a.xy);
+                    w01 = as_type<bfloat4>(a.zw);
+                    w10 = as_type<bfloat4>(b.xy);
+                    w11 = as_type<bfloat4>(b.zw);
+                } else {
+                    w00 = *reinterpret_cast<device const bfloat4*>(w_row0 + k0 + 0u);
+                    w01 = *reinterpret_cast<device const bfloat4*>(w_row0 + k0 + 4u);
+                    w10 = has_n1 ? *reinterpret_cast<device const bfloat4*>(w_row1 + k0 + 0u) : bfloat4(bfloat(0.0f));
+                    w11 = has_n1 ? *reinterpret_cast<device const bfloat4*>(w_row1 + k0 + 4u) : bfloat4(bfloat(0.0f));
+                }
                 #pragma unroll
                 for (uint m = 0u; m < 8u; ++m) {
                     if (m < m_cnt) {
@@ -506,7 +557,7 @@ SF_INLINE float sf_qmm_dot4(float4 a, float4 b) {
     return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w)));
 }
 
-template <uint Rows>
+template <uint Rows, bool Lossless>
 SF_INLINE void sf_qmm_decode_rows(
     device const uint4* x, device const uint* w, device const bfloat2* sb,
     device uchar* y, constant SfQmmParams& p, uint n, uint lane
@@ -514,11 +565,12 @@ SF_INLINE void sf_qmm_decode_rows(
     float acc[Rows] = {};
     const uint width = p.K >> 3;
     const uint stride = p.ld_x >> 3;
-    if (p.quant_bits == 16u) {
+    if (Lossless || p.quant_bits == 16u) {
         device const uint4* row = reinterpret_cast<device const uint4*>(w) + n * width;
         #pragma unroll 2
         for (uint k = lane; k < width; k += 32u) {
-            const uint4 v = row[k];
+            const uint4 v = Lossless ? sf_projection_load12(reinterpret_cast<device const uint*>(sb),
+                reinterpret_cast<device const uint4*>(w), n * width + k) : row[k];
             const float4 lo = float4(as_type<bfloat4>(v.xy));
             const float4 hi = float4(as_type<bfloat4>(v.zw));
             #pragma unroll
@@ -568,6 +620,7 @@ SF_INLINE void sf_qmm_decode_rows(
     }
 }
 
+template<bool Lossless>
 kernel void sf_qmm_decode_gemv(
     device const uint4*   x  [[buffer(0)]],
     device const uint*    w  [[buffer(1)]],
@@ -580,12 +633,17 @@ kernel void sf_qmm_decode_gemv(
 ) {
     const uint n = tg * 4u + sg;
     switch (p.M) {
-        case 1: sf_qmm_decode_rows<1>(x, w, sb, y, p, n, lane); break;
-        case 2: sf_qmm_decode_rows<2>(x, w, sb, y, p, n, lane); break;
-        case 3: sf_qmm_decode_rows<3>(x, w, sb, y, p, n, lane); break;
-        case 4: sf_qmm_decode_rows<4>(x, w, sb, y, p, n, lane); break;
+        case 1: sf_qmm_decode_rows<1, Lossless>(x, w, sb, y, p, n, lane); break;
+        case 2: sf_qmm_decode_rows<2, Lossless>(x, w, sb, y, p, n, lane); break;
+        case 3: sf_qmm_decode_rows<3, Lossless>(x, w, sb, y, p, n, lane); break;
+        case 4: sf_qmm_decode_rows<4, Lossless>(x, w, sb, y, p, n, lane); break;
     }
 }
+
+template [[host_name("sf_qmm_decode_gemv")]] kernel void sf_qmm_decode_gemv<false>(
+    device const uint4*, device const uint*, device const bfloat2*, device uchar*, constant SfQmmParams&, uint, uint, uint);
+template [[host_name("sf_qmm_ll12_gemv")]] kernel void sf_qmm_decode_gemv<true>(
+    device const uint4*, device const uint*, device const bfloat2*, device uchar*, constant SfQmmParams&, uint, uint, uint);
 
 // Narrow Q8 and BF16 projections, notably the 256-expert router. Instead
 // of 32 threadgroups for a whole batch, split each 2048-element dot over
@@ -1970,3 +2028,166 @@ kernel void sf_lm_head_top16_gumbel_stage1(
         }
     }
 }
+
+// Optional exact prepack for streaming 16-byte contiguous loads.
+kernel void sf_pack_bf16(device const bfloat* w [[buffer(0)]], device uint4* packed [[buffer(1)]],
+     constant uint& K [[buffer(2)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint strip = i/(K);
+    const uint base = ((i%K)>>5u)*32u+sf_g15d_row(lane);
+    const uint col = strip*8u+sf_g15d_col0(lane);
+    uint4 t;
+    #pragma unroll
+    for (uint j = 0; j<4; j++)t[j] = as_type<uint>(bfloat2(w[col*K+base+8u*j], w[(col+1u)*K+base+8u*j]));
+    packed[i] = t;
+}
+template<uint Tiles, bool Head, bool Lossless>
+SF_INLINE void sf_qmm_packed(device const bfloat* x, device const bfloat* w, device uchar* y,
+    uint rows, uint K, uint stride_x, uint stride_y, uint flags, uint tg, uint sg, uint lane, threadgroup float2* partial, threadgroup float* scores,
+    device const uint* codes) {
+    constexpr uint Splits = 4;
+    const uint m = sf_g15d_row(lane), c = sf_g15d_col0(lane);
+    const uint n = tg*8u+c;
+    uint xi[Tiles];
+    simdgroup_matrix<float, 8, 8> acc[Tiles];
+    #pragma unroll
+    for (uint r = 0; r<Tiles; r++) {
+        xi[r] = min(rows-1u, m+8u*r)*stride_x+c;
+        acc[r] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+    }
+    device const bfloat* wt = w+tg*8u*K;
+    for (uint k = sg*32u; k<K; k += Splits*32u) {
+        const uint4 vec = Lossless ?
+            sf_projection_load12(codes, reinterpret_cast<device const uint4*>(w), tg*K+k+lane) :
+            reinterpret_cast<device const uint4*>(wt)[k+lane];
+        #pragma unroll
+        for (uint t = 0; t<32; t += 8) {
+            simdgroup_matrix<bfloat, 8, 8> b;
+            bfloat2 bp = as_type<bfloat2>(vec[t>>3u]);
+            b.thread_elements()[0] = bp.x;
+            b.thread_elements()[1] = bp.y;
+            #pragma unroll
+            for (uint r = 0; r<Tiles; r++) {
+                simdgroup_matrix<bfloat, 8, 8> a;
+                bfloat2 v = *reinterpret_cast<device const bfloat2*>(x+xi[r]+k+t);
+                a.thread_elements()[0] = v.x;
+                a.thread_elements()[1] = v.y;
+                simdgroup_multiply_accumulate(acc[r], a, b, acc[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r<Tiles; r++) {
+        partial[(r*Splits+sg)*32u+lane] = float2(acc[r].thread_elements()[0], acc[r].thread_elements()[1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint tile = sg; tile < Tiles && m + tile * 8u < rows; tile += 4u) {
+        threadgroup float2* t = partial+tile*Splits*32u+lane;
+        float2 a = (t[0]+t[32])+(t[64]+t[96]);
+        if (Head) {
+            const uint offset = (m + 8 * tile) * 64 + (tg % 8) * 8 + c;
+            scores[offset] = a.x;
+            scores[offset + 1] = a.y;
+        } else {
+            const uint idx = (m + 8 * tile) * stride_y + n;
+            sf_qmm_write_elem(y, idx, a.x, flags);
+            sf_qmm_write_elem(y, idx + 1, a.y, flags);
+        }
+    }
+}
+#define SF_PACKED(T, N, LL) \
+kernel void N(device const bfloat* x [[buffer(0)]], device const bfloat* w [[buffer(1)]], \
+    device const uint* codes [[buffer(2)]], device uchar* y [[buffer(3)]], \
+    constant SfQmmParams& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\
+    threadgroup float2 tmp[T*4*32]; \
+    sf_qmm_packed<T, false, LL>(x, w, y, p.M, p.K, p.ld_x, p.ld_y, p.flags, tg, sg, lane, tmp, nullptr, codes); }
+SF_PACKED(1, sf_qmm_packed8, false)
+SF_PACKED(2, sf_qmm_packed16, false)
+SF_PACKED(3, sf_qmm_packed24, false)
+SF_PACKED(4, sf_qmm_packed32, false)
+SF_PACKED(5, sf_qmm_packed40, false)
+SF_PACKED(6, sf_qmm_packed48, false)
+SF_PACKED(1, sf_qmm_ll12_8, true)
+SF_PACKED(2, sf_qmm_ll12_16, true)
+SF_PACKED(3, sf_qmm_ll12_24, true)
+#undef SF_PACKED
+
+// One 64-token block per threadgroup. Preserve the reduction used by each
+// original row count, then apply sampling noise keyed by the global token ID.
+template<uint Rows, bool Lossless>
+kernel void sf_lm_bf16(
+    device const bfloat* x [[buffer(0)]], device const bfloat* w [[buffer(1)]],
+    device float* val [[buffer(2)]], device int* id [[buffer(3)]],
+    device const SfLmGumbelRow* g [[buffer(4)]], constant uint2& p [[buffer(5)]],
+    device const uint* codes [[buffer(6)]], uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float scores[Rows][64];
+    if (Rows <= 3) {
+        for (uint n = 2*sg; n<64; n += 8) {
+            float a[8], b[8];
+            sf_rowmajor_dot2_1_to_8<Lossless>(x, 2048, Rows, reinterpret_cast<device const uchar*>(w),
+                reinterpret_cast<device const bfloat2*>(w), tg*64+n, true, 2048, 16, 64, lane, a, b, codes);
+            if (!lane) for (uint i = 0; i<Rows; i++) {
+                scores[i][n] = a[i];
+                scores[i][n+1] = b[i];
+            }
+        }
+    } else if (Rows == 4) {
+        for (uint n = sg; n<64; n += 4) {
+            float acc[Rows] = {};
+            for (uint k = lane; k<256; k += 32) {
+                device const uint4* raw = reinterpret_cast<device const uint4*>(w);
+                const uint idx = (tg*64+n)*256+k;
+                uint4 v = Lossless ? sf_projection_load12(codes, raw, idx) : raw[idx];
+                float4 lo = float4(as_type<bfloat4>(v.xy)), hi = float4(as_type<bfloat4>(v.zw));
+                #pragma unroll
+                for (uint i = 0; i<Rows; i++) {
+                    uint4 u = reinterpret_cast<device const uint4*>(x)[i*256+k];
+                    acc[i] += sf_qmm_dot4(float4(as_type<bfloat4>(u.xy)), lo)+sf_qmm_dot4(float4(as_type<bfloat4>(u.zw)), hi);
+                }
+            }
+            for (uint i = 0; i<Rows; i++) {
+                float a = simd_sum(acc[i]);
+                if (!lane)scores[i][n] = a;
+            }
+        }
+    } else {
+        constexpr uint Tiles = (Rows+7)/8;
+        threadgroup float2 partial[Tiles*128];
+        for (uint strip = 0; strip < 8; ++strip) {
+            sf_qmm_packed<Tiles, true, Lossless>(x, w, nullptr, p.x, 2048, 2048, 0, 0, tg * 8 + strip,
+                                       sg, lane, partial, &scores[0][0], codes);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint m = sg; m<p.x; m += 4) {
+        float a = scores[m][lane], b = scores[m][lane+32];
+        uint n = tg*64+lane;
+        if (p.y && (g[m].flags&1u)) {
+            SfLmGumbelRow gr = g[m];
+            a = fma(a, gr.inv_temp, sf_philox4x32_gumbel(gr.seed, gr.seq_pos, n));
+            b = fma(b, gr.inv_temp, sf_philox4x32_gumbel(gr.seed, gr.seq_pos, n+32));
+        }
+        float mx = simd_max(max(a, b));
+        int winner = simd_min(a == mx?int(n):(b == mx?int(n+32):0x7fffffff));
+        if (!lane) {
+            val[m * 3880 + tg] = mx;
+            id[m * 3880 + tg] = winner;
+        }
+    }
+}
+#define SF_LM_BF16(R, NAME, LL) template [[host_name(NAME)]] kernel void sf_lm_bf16<R, LL>(device const bfloat*, device const bfloat*, device float*, device int*, device const SfLmGumbelRow*, constant uint2&, device const uint*, uint, uint, uint, uint);
+SF_LM_BF16(1, "sf_lm_bf16_1", false)
+SF_LM_BF16(1, "sf_lm_ll12_1", true)
+SF_LM_BF16(2, "sf_lm_bf16_2", false)
+SF_LM_BF16(2, "sf_lm_ll12_2", true)
+SF_LM_BF16(3, "sf_lm_bf16_3", false)
+SF_LM_BF16(3, "sf_lm_ll12_3", true)
+SF_LM_BF16(4, "sf_lm_bf16_4", false)
+SF_LM_BF16(4, "sf_lm_ll12_4", true)
+SF_LM_BF16(8, "sf_lm_bf16_8", false)
+SF_LM_BF16(8, "sf_lm_ll12_8", true)
+SF_LM_BF16(12, "sf_lm_bf16_12", false)
+SF_LM_BF16(12, "sf_lm_ll12_12", true)
+#undef SF_LM_BF16

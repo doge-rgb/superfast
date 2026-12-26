@@ -28,6 +28,10 @@ struct SfWeightTensor {
     SfBufferSlice     sb;
     SfBufferSlice     bias;
     SfBufferSlice     swizzled;
+    SfBufferSlice     packed_bf16;
+    SfBufferSlice     ll12, ll12_packed;
+    SfBufferSlice     ll12_moe, ll12_moe_side;
+    SfBufferSlice     ll12_moe_wide, ll12_moe_wide_side;
     sf::pack::SfDType dtype      = sf::pack::SF_DTYPE_BF16;
     uint32_t          flags      = 0u;
     uint32_t          group_size = 0u;
@@ -209,6 +213,9 @@ struct SfSlotCommitTask {
     bool                          run_drafter   = false;
     uint32_t                      draft_mode    = SF_SPEC_NONE;
     bool                          long_draft    = false;
+    bool                          multi_stream  = false; // one draft may remain in a wider batch
+    // A fresh anchor can follow a shared prompt page before the first verify.
+    std::vector<std::pair<int32_t, int32_t>> anchor_cow;
 };
 
 class SfRuntime {
@@ -239,6 +246,7 @@ public:
     bool has_dflash2() const noexcept { return weights_.dflash.loaded; }
     bool has_g15d_swizzle() const noexcept { return loader_.has_g15d_swizzle(); }
     bool is_quant_affine() const noexcept { return loader_.is_quant_affine(); }
+    bool has_ll12_verify() const noexcept { return ll12_verify_; }
     bool is_full_bf16() const noexcept { return loader_.is_full_bf16(); }
     uint64_t target_bytes_mapped() const noexcept { return loader_.target_mapped_bytes(); }
     uint64_t draft_bytes_mapped() const noexcept { return loader_.draft_mapped_bytes(); }
@@ -312,6 +320,8 @@ public:
     );
 
 private:
+    bool prepare_bf16_lossless(std::string* out_err);
+    bool prepare_bf16_projections(std::string* out_err);
     bool bind_all_weights(std::string* out_err);
     bool compile_runtime_helper_kernels(std::string* out_err);
 
@@ -319,6 +329,7 @@ private:
     sf::pack::SfMmapLoader   loader_;
     SfModelWeights           weights_{};
     SfWeightTensor           draft_head_{};
+    bool                     ll12_verify_ = false;
 
     struct PipelineCache;
     std::unique_ptr<PipelineCache> pso_cache_;

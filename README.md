@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Zero-framework **Qwen4-35B-A3B** GPU inference engine for Apple Silicon — raw **Metal 4.1**, C++20/ObjC++, and a `std`-only Rust HTTP/SSE server (no MLX, oMLX, MPSGraph, PyTorch, or llama.cpp). Supports **Full BF16** (105.5 GiB) and **4-bit** (46.6 GiB) `.sfpack` zero-copy weights, 5-layer **DFlash2** (`L=8/16`) + **Substitution Copy/SAM** speculative decoding, **Radix GDN+QSA** prefix cache, and **64 concurrent slots** at **128K** context.
+Zero-framework **Qwen4-35B-A3B** GPU inference engine for Apple Silicon — raw **Metal 4.1**, C++20/ObjC++, and a `std`-only Rust HTTP/SSE server (no MLX, oMLX, MPSGraph, PyTorch, or llama.cpp). Supports **Full BF16** (105.5 GiB, with runtime bit-exact lossless 12-bit exponent compression `LL12`) and **4-bit** (46.6 GiB) `.sfpack` zero-copy weights, native **MTP + 5-layer DFlash2** (`L=8/16`, top-32 tree) + **Substitution Copy/SAM** speculative decoding, **Radix GDN+QSA** prefix cache, and **64 concurrent slots** at **128K** context.
 
 ## Benchmarks vs oMLX 0.8.9 (M3 Ultra · 80 GPU · 512 GiB)
 
@@ -12,23 +12,23 @@ Zero-framework **Qwen4-35B-A3B** GPU inference engine for Apple Silicon — raw 
 
 | Workload | superfast | oMLX 0.8.9 | Speedup |
 | --- | ---: | ---: | ---: |
-| Story decode (`C=1`), tok/s | **88.29** | 73.33 | **1.20×** |
-| Code rename decode (`C=1` / `C=2`), tok/s | **705.89** *(direct **710.8 / 731.0**)* | 216.35 | **3.26×** |
-| C++20 refactor decode (`C=1` / `C=2`), tok/s | **409.54 / 623.28** | — | — |
-| New Python decode (`C=1` / `C=2`), tok/s | **159.99 / 232.89** | — | — |
-| `C=1` sum / wall, tok/s | **110.37 / 106.32** | 86.76 / 83.09 | **1.27× / 1.28×** |
-| `C=2` sum / wall, tok/s | **146.33 / 122.49** | 100.04 / 92.33 | **1.46× / 1.33×** |
-| `C=4` sum / wall, tok/s | **173.08 / 170.45** | 149.24 / 130.41 | **1.16× / 1.31×** |
-| `C=8` sum / wall, tok/s | **233.51 / 228.29** | 220.41 / 166.12 | **1.06× / 1.37×** |
-| `C=16` sum / wall, tok/s | **416.75 / 415.75** | — *(max C=8)* | **2.50×** vs C=8 wall |
-| `C=32` sum / wall, tok/s | **707.19 / 705.44** | — *(max C=8)* | **4.25×** vs C=8 wall |
-| `C=64` sum / wall, tok/s | **683.13 / 680.75** | — *(max C=8)* | **4.10×** vs C=8 wall |
-| Cold prefill `7.5k`, tok/s | **2,954.63** | 2,823.31 | **1.05×** |
-| Cold prefill `29.3k`, tok/s | **2,960.88** | 2,765.18 | **1.07×** |
-| `29.3k` Cold TTFT, ms | **9,891.45** | 10,601.34 | **1.07×** |
-| `29.3k` Exact repeat TTFT, ms | **2.75** | 516.72 | **188.2×** |
-| `29.3k` Changed question TTFT, ms | **144.28** | 876.67 | **6.08×** |
-| `29.3k` Follow-up TTFT, ms | **91.15** | 447.58 | **4.91×** |
+| Story decode (`C=1`), tok/s | **112.72** *(direct **112.4 / 143.5**)* | 73.33 | **1.54×** |
+| Code rename decode (`C=1` / `C=2`), tok/s | **844.01** *(direct **841.7 / 728.9**)* | 216.35 | **3.90×** |
+| C++20 refactor decode (`C=1` / `C=2`), tok/s | **474.64 / 631.13** | — | — |
+| New Python decode (`C=1` / `C=2`), tok/s | **172.52 / 233.28** | — | — |
+| `C=1` sum / wall, tok/s | **139.74 / 133.28** | 86.76 / 83.09 | **1.61× / 1.60×** |
+| `C=2` sum / wall, tok/s | **155.87 / 144.37** | 100.04 / 92.33 | **1.56× / 1.56×** |
+| `C=4` sum / wall, tok/s | **179.26 / 175.19** | 149.24 / 130.41 | **1.20× / 1.34×** |
+| `C=8` sum / wall, tok/s | **233.60 / 228.48** | 220.41 / 166.12 | **1.06× / 1.38×** |
+| `C=16` sum / wall, tok/s | **416.41 / 415.41** | — *(max C=8)* | **2.50×** vs C=8 wall |
+| `C=32` sum / wall, tok/s | **706.65 / 704.87** | — *(max C=8)* | **4.24×** vs C=8 wall |
+| `C=64` sum / wall, tok/s | **681.98 / 679.63** | — *(max C=8)* | **4.09×** vs C=8 wall |
+| Cold prefill `7.5k`, tok/s | **2,920.83** | 2,823.31 | **1.03×** |
+| Cold prefill `29.3k`, tok/s | **2,917.29** | 2,765.18 | **1.06×** |
+| `29.3k` Cold TTFT, ms | **10,040.23** | 10,601.34 | **1.06×** |
+| `29.3k` Exact repeat TTFT, ms | **2.77** | 516.72 | **186.5×** |
+| `29.3k` Changed question TTFT, ms | **145.50** | 876.67 | **6.03×** |
+| `29.3k` Follow-up TTFT, ms | **91.22** | 447.58 | **4.91×** |
 
 ### 2. 4-bit (`Qwen4-35B-A3B-Unbound` + DFlash2)
 
@@ -80,10 +80,10 @@ make all cli && bin/superfast-serve --mock-test && make test
 
 ## Architecture
 
-- **Single-`MTLBuffer` `mmap`:** `.sfpack` maps target weights, 5-layer DFlash2 drafter, and BPE tokenizer zero-copy; MSL 4.1 kernels cache to `MTLBinaryArchive`.
-- **Kernels ([kernels/](kernels/)):** Serial encoder for `M ≤ 12`, Wide Split-K SIMD matrix tiles for `M = 17–48`, 64×64 prefill tiles, unique-expert / grouped MoE overlapped with the shared expert, and dual-chain tiled GatedDeltaNet + QSA FlashAttention.
-- **Speculation ([src/sf_engine.mm](src/sf_engine.mm)):** Joint `C=1/C=2` `E[tok]/ms` planner selecting between direct decode, 5-layer `L=8/16` DFlash2 (tapping layers `{20, 24, 28, 32, 36}` with Q4 draft head & coupled Philox Gumbel probability trees), and learned edit-substitution Copy/SAM continuations (`up to 48 rows`).
-- **Radix Cache ([include/sf_state.hpp](include/sf_state.hpp)):** 64-token QSA pages + GDN/conv snapshots + pre-suffix checkpoints + 4 KiB final mixer vectors (~2 ms exact replay TTFT).
+- **Single-`MTLBuffer` `mmap` + Lossless `LL12` BF16:** `.sfpack` maps target weights, native MTP, 5-layer DFlash2, and BPE tokenizer zero-copy; on 512 GiB hosts, bandwidth-bound BF16 tensors pack on GPU at startup into bit-exact 12-bit exponent planes (`LL12`, 0 ULP error).
+- **Kernels ([kernels/](kernels/)):** Multi-row fused HC (`inject + norm + up/mix`), 4-way Split-K `LL12` / packed projections through `M = 48`, fused BF16 router selection (`M ≤ 12`), indirect grouped (`M = 13–15`) & tiled `LL12` MoE (`M ≥ 16`), 3,880-TG zero-logits-write LM head, and dual-chain tiled GDN + QSA FlashAttention.
+- **Speculation ([src/sf_engine.mm](src/sf_engine.mm)):** Deterministic cost-calibrated `E[tok]/ms` planner fusing native 1-layer BF16 **MTP** (`H_39` + anchor) with 5-layer `L=8/16` **DFlash2** (`{20, 24, 28, 32, 36}` taps, hierarchical top-32 selector, coupled Philox Gumbel probability trees) and learned edit-substitution Copy/SAM continuations (`up to 48 rows`).
+- **Radix Cache ([include/sf_state.hpp](include/sf_state.hpp)):** 64-token CoW QSA + MTP KV pages, GDN/conv snapshots, pre-suffix checkpoints, and 4 KiB final mixer vectors (~2.7 ms exact replay TTFT).
 
 ## Reproduce Benchmarks
 

@@ -637,6 +637,7 @@ bool SfMetalContext::allocate_state_and_scratch_pools(std::string* out_err) {
 
     ArenaPlanner ap;
     const auto a_tok       = ap.reserve(uint64_t(max_m) * sizeof(int32_t));
+    const auto a_mtp_h = ap.reserve(uint64_t(kMaxTreeVerifyRows) * kHcHiddenSize * sizeof(uint16_t));
     const auto a_next_tok  = ap.reserve(uint64_t(max_m) * sizeof(int32_t));
     const auto a_meta      = ap.reserve(uint64_t(max_m) * sizeof(SfTokenRowMeta));
     const auto a_seq_lens  = ap.reserve(uint64_t(kMaxSlots) * sizeof(int32_t));
@@ -752,6 +753,7 @@ bool SfMetalContext::allocate_state_and_scratch_pools(std::string* out_err) {
     scratch_.total_bytes = arena_buf.nbytes;
 
     scratch_.token_ids           = ArenaPlanner::bind(arena_buf, a_tok);
+    scratch_.mtp_commit_h        = ArenaPlanner::bind(arena_buf, a_mtp_h);
     scratch_.next_token_ids      = ArenaPlanner::bind(arena_buf, a_next_tok);
     scratch_.row_meta            = ArenaPlanner::bind(arena_buf, a_meta);
     scratch_.slot_seq_lens       = ArenaPlanner::bind(arena_buf, a_seq_lens);

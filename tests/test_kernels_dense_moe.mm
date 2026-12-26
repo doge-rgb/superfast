@@ -177,6 +177,24 @@ int main() {
         const std::string root = "kernels/";
         auto compileLib = [&](const char* fname) -> id<MTLLibrary> {
             std::string src = load_metal_with_common(root + "sf_common.h", root + fname);
+            // Call the production decoders directly. Using uint4 preserves
+            // NaN payloads and signed zero even under Metal fast math.
+            if (std::strcmp(fname, "sf_qmm.metal") == 0) src += R"MSL(
+kernel void test_projection_unpack(device const uint* packed [[buffer(0)]],
+                                   device const uint4* raw [[buffer(1)]],
+                                   device uint4* output [[buffer(2)]],
+                                   uint i [[thread_position_in_grid]]) {
+    output[i] = sf_projection_load12(packed, raw, i);
+}
+)MSL";
+            if (std::strcmp(fname, "sf_moe.metal") == 0) src += R"MSL(
+kernel void test_expert_unpack(device const uchar* packed [[buffer(0)]],
+                               device const uchar* side [[buffer(1)]],
+                               device uint4* output [[buffer(2)]],
+                               uint i [[thread_position_in_grid]]) {
+    output[i] = sf_moe_ll12(packed, side, i);
+}
+)MSL";
             MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
             opts.languageVersion = MTLLanguageVersion4_1;
             opts.mathMode = MTLMathModeFast;
@@ -220,6 +238,69 @@ int main() {
         };
 
         SplitMix64 rng(0x53463431ULL);
+        // Exercise every possible BF16 payload and an equal number of
+        // randomized in-range words so whole-vector escapes can't mask an
+        // incorrect fast path. Also check the expert SIMD tile permutation.
+        {
+            constexpr uint32_t count = 2 * 65536, k = 2048, vectors = count / 8;
+            SplitMix64 bits;
+            std::vector<uint16_t> words(count);
+            for (uint32_t i = 0; i < count / 2; ++i) {
+                words[i] = uint16_t(i);
+                const auto sm = bits.next() & 0x807fu;
+                words[count / 2 + i] = uint16_t(sm | ((110u + bits.next() % 15) << 7));
+            }
+            auto raw = mkBuf(words.data(), 2 * count);
+            auto packed = mkBuf(nullptr, 12 * vectors);
+            auto side = mkBuf(nullptr, 4 * count);
+            auto cursor = mkBuf(nullptr, 16);
+            auto output = mkBuf(nullptr, 2 * count);
+            for (int mode = 0; mode < 3; ++mode) {
+                const bool experts = mode != 0;
+                const uint32_t cfg[] = {mode == 2 ? k : 0, vectors};
+                std::memset(cursor.contents, 0, 16);
+                std::memset(output.contents, 0, 2 * count);
+                auto cb = [queue commandBuffer];
+                auto enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:experts ? getPSO(libMoe, "sf_pack_moe_ll12")
+                                                     : getPSO(libQmm, "sf_projection_pack12")];
+                [enc setBuffer:raw offset:0 atIndex:0];
+                [enc setBuffer:packed offset:0 atIndex:1];
+                if (experts) {
+                    [enc setBuffer:side offset:0 atIndex:2];
+                    [enc setBuffer:cursor offset:0 atIndex:3];
+                    [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+                }
+                [enc dispatchThreads:MTLSizeMake(vectors, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:experts ? getPSO(libMoe, "test_expert_unpack")
+                                                     : getPSO(libQmm, "test_projection_unpack")];
+                [enc setBuffer:packed offset:0 atIndex:0];
+                [enc setBuffer:experts ? side : raw offset:0 atIndex:1];
+                [enc setBuffer:output offset:0 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(vectors, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                assert(cb.status == MTLCommandBufferStatusCompleted);
+                auto decoded = static_cast<const uint16_t*>(output.contents);
+                for (uint32_t j = 0; j < count; ++j) {
+                    uint32_t src = j;
+                    if (mode == 2) {
+                        const uint32_t i = j / 8, lane = i % 32;
+                        const uint32_t row = (i / k) * 8 + ((lane >> 3) & 1) * 4 + (lane & 1) * 2 + (j & 1);
+                        const uint32_t col = (i % k & ~31u) + (lane >> 4) * 4 + ((lane >> 1) & 3) + (j / 2 % 4) * 8;
+                        src = row * k + col;
+                    }
+                    if (decoded[j] != words[src]) {
+                        std::fprintf(stderr, "LL12 mode %d word %u got %04x expected %04x\n",
+                                     mode, j, decoded[j], words[src]);
+                        return 1;
+                    }
+                }
+            }
+            std::puts("PASS LL12 projection, direct expert and tiled expert BF16 bit patterns");
+        }
+
 
         // ====================================================================
         // TEST 1: sf_qmm.metal — All 3 Regimes x {Q4_G32, Q4_G64, Q8_G64, Q8_G128, BF16} + Epilogues
@@ -1222,6 +1303,7 @@ int main() {
             auto ids = mkBuf(nullptr, rows * 8 * 4);
             auto weights = mkBuf(nullptr, rows * 8 * 4);
             auto groups = mkBuf(nullptr, (1 + rows * 8) * 16);
+            auto indirect = mkBuf(nullptr, 2 * 16);
             auto grouper = getPSO(libMoe, "sf_moe_group_small");
             for (uint32_t m : {2u, 4u, 8u, 10u, 11u, 12u, 13u, 14u, 15u}) {
                 SfMoeParams mp{m, 256, 8, hidden, inter, 0, 16, 16};
@@ -1233,6 +1315,7 @@ int main() {
                 [enc setBuffer:weights offset:0 atIndex:2];
                 [enc setBytes:&mp length:sizeof(mp) atIndex:3];
                 [enc setBuffer:groups offset:0 atIndex:4];
+                [enc setBuffer:indirect offset:0 atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
                 [enc endEncoding];
                 [cb commit];
@@ -1241,6 +1324,9 @@ int main() {
                 assert(!std::memcmp(ids.contents, expected.data(), m * 8 * 4));
                 const auto* desc = static_cast<const uint32_t*>(groups.contents);
                 assert(desc[0] <= m * 8);
+                const auto* dims = static_cast<const uint32_t*>(indirect.contents);
+                assert(dims[0] == inter / 8 && dims[1] == desc[0] && dims[2] == 1);
+                assert(dims[4] == hidden / 8 && dims[5] == desc[0] && dims[6] == 1);
                 std::vector<int> seen(m * 8, 0);
                 for (uint32_t i = 1; i <= desc[0]; ++i) {
                     const auto* g = desc + 4 * i;
@@ -1275,7 +1361,7 @@ int main() {
                 [enc setBuffer:groups offset:0 atIndex:2];
                 [enc setBuffer:up ? mid : out offset:0 atIndex:3];
                 if (!up) [enc setBuffer:weights offset:0 atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(up ? 64 : 256, rows * 8, 1)
+                [enc dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:(up ? 0 : 16)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 [enc endEncoding];
                 [cb commit];
@@ -1375,6 +1461,69 @@ int main() {
                 }
             }
             std::printf("[PASS] BF16 direct experts and parallel down, all columns exact\n");
+
+            // Tied logits over the first eight experts yield reverse ID order
+            // and exact 1/8 weights. Represent the one-hot matrices in Q4_G64
+            // too, so both fused selectors must reproduce the prior BF16 rows.
+            std::vector<float> logits(rows * 256, -200.f);
+            for (uint32_t m = 0; m < rows; ++m)
+                std::fill_n(logits.data() + m * 256, 8, 0.f);
+            auto scores = mkBuf(logits.data(), logits.size() * sizeof(float));
+            const uint32_t expert_size = 2 * inter * hidden;
+            auto packed = mkBuf(nullptr, 9 * expert_size / 2);
+            std::memset(packed.contents, 0, packed.length);
+            for (uint32_t e = 0; e < 9; ++e) {
+                for (uint32_t j = 0; j < 2 * inter; ++j) {
+                    const uint32_t col = (j * 131u + e * 27u) % hidden;
+                    const uint32_t i = e * expert_size + j * hidden + col;
+                    static_cast<uint8_t*>(packed.contents)[i / 2] = 1u << (4u * (i & 1u));
+                }
+            }
+            std::vector<uint32_t> pairs(9 * expert_size / 64, f32_to_bf16(1.f));
+            auto sb = mkBuf(pairs.data(), pairs.size() * sizeof(uint32_t));
+            for (bool q4 : {false, true}) {
+                const uint32_t bits = q4 ? 4 : 16;
+                const uint32_t gs = q4 ? 64 : 0;
+                SfMoeParams params{rows, 256, 8, hidden, inter, gs, 16, bits};
+                SfSharedExpertParamsHost sh{rows, hidden, inter, 16, 0, bits, gs, 8};
+                auto w = q4 ? packed : gate_up;
+                auto out = mkBuf(nullptr, mid.length);
+                auto sh_out = mkBuf(nullptr, shared.length);
+                auto sh_scale = mkBuf(nullptr, scale.length);
+                auto selected = mkBuf(nullptr, bi.length);
+                auto probs = mkBuf(nullptr, bw.length);
+                auto cmd = [queue commandBuffer];
+                auto ce = [cmd computeCommandEncoder];
+                [ce setComputePipelineState:getPSO(libMoe, q4 ? "sf_moe_q4_up_select" : "sf_moe_bf16_up_select")];
+                id<MTLBuffer> buf[] = {bx, w, sb, selected, w, sb, zero, zero, out, sh_out, sh_scale};
+                for (uint32_t i = 0; i < 11; ++i) {
+                    const uint32_t offset = i == 4 ? bits * expert_size : i == 5 ? 8 * expert_size / 64 * 4 : 0;
+                    [ce setBuffer:buf[i] offset:offset atIndex:i];
+                }
+                [ce setBytes:&params length:sizeof(params) atIndex:11];
+                [ce setBytes:&sh length:sizeof(sh) atIndex:12];
+                [ce setBuffer:scores offset:0 atIndex:13];
+                [ce setBuffer:probs offset:0 atIndex:14];
+                [ce dispatchThreadgroups:MTLSizeMake(64, 9 * rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [ce endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status == MTLCommandBufferStatusCompleted);
+                assert(!std::memcmp(shared.contents, sh_out.contents, shared.length));
+                assert(!std::memcmp(scale.contents, sh_scale.contents, scale.length));
+                for (uint32_t i = 0; i < rows * 8; ++i) {
+                    const uint32_t expected = 7 - i % 8;
+                    assert(static_cast<const uint32_t*>(selected.contents)[i] == expected);
+                    assert(static_cast<const float*>(probs.contents)[i] == 0.125f);
+                    auto* base = ids + i / 8 * 8;
+                    const auto prior = std::find(base, base + 8, expected);
+                    assert(prior != base + 8);
+                    assert(!std::memcmp(static_cast<const uint16_t*>(out.contents) + i * inter,
+                                        static_cast<const uint16_t*>(mid.contents) + (prior - ids) * inter,
+                                        inter * sizeof(uint16_t)));
+                }
+            }
+            std::printf("[PASS] BF16 and Q4 fused expert selection, ties and all columns exact\n");
         }
 
         // ====================================================================

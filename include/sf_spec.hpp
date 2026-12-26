@@ -397,19 +397,21 @@ inline bool draft_head_covers_recent(const std::vector<int32_t>& tokens) noexcep
 // Refit M3 Ultra wall time priors online by shape and occupancy.
 struct DFlashThroughputGate {
     uint32_t streams = 0;
-    bool bf16 = false;
+    bool bf16 = false, ll12 = false;
     int cooldown = 0, probes = 0, backoff = 12;
     double draft_ms = 1.2;
     double predicted = 0, observed = 0, tokens = 0, elapsed = 0;
     std::array<double, 2> scale{1, 1};
     double root_ms = 0;
 
-    void begin_batch(uint32_t count, bool full = false) noexcept {
-        if (streams == count && bf16 == full) return;
+    void begin_batch(uint32_t count, bool full = false, bool compressed = false) noexcept {
+        const bool use_ll12 = full && count == 1 && compressed;
+        if (streams == count && bf16 == full && ll12 == use_ll12) return;
         *this = {};
         streams = count;
         bf16 = full;
-        draft_ms = count == 1 ? 1.2 : 1.8;
+        ll12 = use_ll12;
+        draft_ms = count == 1 ? (full ? 2.2 : 1.2) : 1.8;
         root_ms = prior(count, false);
     }
     bool should_draft() const noexcept {
@@ -419,12 +421,18 @@ struct DFlashThroughputGate {
         static constexpr unsigned width[] = {1, 2, 4, 8, 12, 16, 24, 32, 40, 48};
         static constexpr double q4[] = {6.6, 8.3, 9.8, 13.4, 17.4, 17.9, 22, 26, 30, 34};
         static constexpr double bf[] = {13, 16.3, 18.2, 23.4, 28.7, 30, 35, 38.5, 43, 47};
-        const auto* t = bf16 ? bf : q4;
+        // M3 Ultra, single-stream BF16. Preserve the established wide-copy costs.
+        static constexpr double single[] = {12.4, 14.3, 17.3, 21.8, 25.8, 29.7, 35.1, 38.5, 43, 47};
+        // Fixed 40-layer plans on M3 Ultra. A different expert kernel at
+        // M=16 makes that width slightly cheaper than M=12.
+        static constexpr double packed[] = {11.8, 13.0, 16.7, 21.3, 25.4, 25.0, 29.8, 35.1, 40.0, 44.8};
+        const auto* t = ll12 ? packed : bf16 ? (streams == 1 ? single : bf) : q4;
         unsigned i = 1;
         while (i < 9 && width[i] < m) ++i;
         const double base = t[i-1] + (t[i]-t[i-1]) * (double(m)-width[i-1]) / (width[i]-width[i-1]);
         const double extra = streams > 1 && m > 2 ? (bf16 ? 0.30 : 0.10) * (m-2) : 0;
-        return base + extra + (tree ? 0.10 * m : 0);
+        const double branch = bf16 && streams == 1 ? 0.15 : 0.10 * m;
+        return base + extra + (tree ? branch : 0);
     }
     double cost(unsigned m, bool tree) const noexcept {
         return m == streams ? root_ms : prior(m, tree) * scale[tree];
@@ -433,6 +441,16 @@ struct DFlashThroughputGate {
         return std::clamp((observed + 6.0) / (predicted + 7.0), 0.25, 1.35);
     }
     void observe(unsigned rows, bool tree, double ms, bool tried, double mass, int accepted) noexcept {
+        // Timing jitter can otherwise change verify shape and BF16 rounding
+        // across cache hits. Adapt to observed acceptance, keep prices stable
+        // and reconsider speculation on every single-stream BF16 step.
+        if (bf16 && streams == 1) {
+            if (tried) {
+                predicted = predicted * 0.92 + mass;
+                observed = observed * 0.92 + accepted;
+            }
+            return;
+        }
         if (cooldown > 0) --cooldown;
         if (rows == streams) root_ms = 0.85 * root_ms + 0.15 * std::min(ms, 1.5 * root_ms);
         else scale[tree] = 0.85 * scale[tree] + 0.15 * std::clamp(ms / prior(rows, tree), 0.65, 1.6);

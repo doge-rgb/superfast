@@ -1,5 +1,6 @@
 // clang++ -std=c++20 -O2 -Iinclude tests/test_spec.cpp -o build/test_spec
 #include "sf_spec.hpp"
+#include "sf_state.hpp"
 
 #include <array>
 #include <cassert>
@@ -89,6 +90,22 @@ void test_throughput_gate() {
     assert(!gate.should_draft() && gate.alpha() < before);
     for (int i = 0; i < 12; ++i) gate.observe(1, false, 6.5, false, 0, 0);
     assert(gate.should_draft());
+    gate.begin_batch(1, true);
+    const double initial_cost = gate.cost(4, false);
+    for (int i = 0; i < 24; ++i) gate.observe(4, false, 20, true, 1.8, 0);
+    assert(gate.should_draft() && gate.alpha() < before);
+    assert(gate.cost(4, false) == initial_cost && gate.draft_ms == 2.2);
+    gate.begin_batch(1, true, true);
+    assert(gate.cost(4, false) < initial_cost && gate.cost(16, false) < gate.cost(12, false));
+    gate.begin_batch(1, true, false);
+    assert(gate.cost(4, false) == initial_cost);
+    gate.begin_batch(2, true, true);
+    assert(!gate.ll12);
+    gate.begin_batch(2, true);
+    for (int i = 0; i < 6; ++i) gate.observe(4, false, 20, true, 1.8, 0);
+    assert(!gate.should_draft());
+    gate.begin_batch(1, true);
+    assert(gate.should_draft());
     gate.begin_batch(2, true);
     assert(gate.should_draft() && gate.root_ms > 15);
     gate.observe(4, false, 19, true, 1, 0);
@@ -97,6 +114,29 @@ void test_throughput_gate() {
     for (uint32_t c : {4u, 8u, 64u}) {
         gate.begin_batch(c);
         assert(!gate.should_draft());
+    }
+}
+
+void test_mtp_anchor_cow() {
+    using namespace sf::state;
+    for (int len : {63, 64, 65, 128}) {
+        SfKvPageAllocator alloc(5);
+        SfSlotState sl;
+        assert(sl.ensure_capacity_for_append(len + 64, alloc));
+        sl.committed_len = len;
+        const size_t tail = (len - 1) / sf::kKvPageTokens;
+        const int original = sl.page_table[tail];
+        const int spare = sl.page_table.back();
+        alloc.retain_page(original);
+        std::vector<std::pair<int32_t, int32_t>> copies;
+        assert(sl.ensure_capacity_for_append(len, alloc, &copies, true));
+        assert(copies.size() == 1 && copies[0].first == original && copies[0].second == sl.page_table[tail]);
+        assert(alloc.refcount(original) == 1 && alloc.refcount(sl.page_table[tail]) == 1);
+        assert(sl.page_table.back() == spare);
+        assert(sl.ensure_capacity_for_append(len, alloc, &copies, true) && copies.size() == 1);
+        sl.reset(alloc);
+        alloc.release_page(original);
+        assert(alloc.used_pages() == 0);
     }
 }
 
@@ -234,6 +274,7 @@ void test_copy_substitution() {
 int main() {
     test_filtered_sampling();
     test_throughput_gate();
+    test_mtp_anchor_cow();
     test_draft_vocabulary();
     test_copy_edit();
     test_copy_substitution();

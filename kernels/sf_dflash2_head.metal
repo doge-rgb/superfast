@@ -1017,7 +1017,7 @@ kernel void sf_df_swizzle(const device uchar* src [[buffer(0)]], device uint* ds
 struct SfDraftNoise {
     ulong seed, pos;
     float inv_temp, temp;
-    uint flags, pad;
+    uint flags, mtp_quarters;
 };
 
 // One group per (position, predecessor). The perturbation is keyed by
@@ -1054,5 +1054,84 @@ kernel void sf_df_edges(const device int* ids [[buffer(0)]],
         float e = exp(v - simd_max(v));
         float p = e / simd_sum(e);
         if (lane < 16) probs[(row * 16 + prev_rank) * 16 + lane] = p;
+    }
+}
+
+// Intermediate lists are sorted by (logit desc, global token ID asc).
+// Hierarchical exact top-K, one SIMD group per slice of 512 values per position.
+kernel void sf_df_top32(const device float* logits [[buffer(0)]], const device int* ids [[buffer(1)]],
+        device float* out [[buffer(2)]], device int* oi [[buffer(3)]], constant uint4& cfg [[buffer(4)]],
+        uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint K = 32;
+    float v[16];
+    int id[16];
+    uint begin = tg.x*512u+lane;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    #pragma unroll
+    for (uint i = 0; i<16; i++) {
+        uint col = begin+i*32u;
+        uint j = tg.y*cfg.x+col;
+        v[i] = col<cfg.x?logits[j]:-INFINITY;
+        if (cfg.y == 2 && tg.y == 0 && col < cfg.x) v[i] = mix(v[i], logits[7*cfg.x+j], 0.75f);
+        id[i] = col<cfg.x?(cfg.y?int(col<cfg.z?col:col+cfg.w-cfg.x):ids[j]):0x7fffffff;
+        if (sf_df_better(v[i], id[i], bv, bi)) {bv = v[i]; bi = id[i];}
+    }
+    const uint offset = (tg.y*((cfg.x+511u)>>9)+tg.x)*K;
+    for (uint t = 0; t<K; t++) {
+        float mv = simd_max(bv);
+        int mi = simd_min(bv == mv?bi:0x7fffffff);
+        if (lane == 0) { out[offset+t] = mv; oi[offset+t] = mi; }
+        if (mi == bi) {
+            bv = -INFINITY;
+            bi = 0x7fffffff;
+            #pragma unroll
+            for (uint i = 0; i<16; i++) {
+                if (id[i] == mi) {v[i] = -INFINITY; id[i] = 0x7fffffff;}
+                if (sf_df_better(v[i], id[i], bv, bi)) {bv = v[i]; bi = id[i];}
+            }
+        }
+    }
+}
+
+// Score one predecessor and K possible successors, matching sf_df_edges.
+kernel void sf_df_edges32(const device int* ids [[buffer(0)]],
+                        const device float* logits [[buffer(1)]],
+                        const device bfloat* proj [[buffer(2)]],
+                        const device int* anchors [[buffer(3)]],
+                        const device bfloat* pred [[buffer(4)]],
+                        const device bfloat* succ [[buffer(5)]],
+                        const device SfDraftNoise* noise [[buffer(6)]],
+                        device float* probs [[buffer(7)]], constant uint& width [[buffer(8)]],
+                        uint2 group [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint K = 32;
+    threadgroup float scores[32];
+    uint row = group.x, prev_rank = group.y;
+    bool first = row%width == 0;
+    if (first && prev_rank != 0)return;
+    int prev = first?anchors[row/width]:ids[(row-1)*K+prev_rank];
+    for (uint j = sg; j<K; j += 16) {
+        int cid = ids[row*K+j];
+        float s = logits[row*K+j];
+        // The transition correction belongs only to the DFlash component.
+        // Successors use the actual predecessor ID selected from the mixture.
+        const float df_weight = 1.f - 0.25f * float(noise[row].mtp_quarters);
+        if (df_weight > 0.f) {
+            float acc = 0;
+            for (uint d = lane; d < 256; d += 32)
+                acc = fma(float(pred[prev*256+d]) * float(proj[row*256+d]), float(succ[cid*256+d]), acc);
+            s += df_weight * simd_sum(acc);
+        }
+        if (lane == 0) {
+            SfDraftNoise g = noise[row];
+            scores[j] = g.flags?fma(s, g.inv_temp, sf_philox4x32_gumbel(g.seed, g.pos, uint(cid))):s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float x = scores[lane];
+        float e = exp(x - simd_max(x));
+        probs[(row * K + prev_rank) * K + lane] = e / simd_sum(e);
     }
 }

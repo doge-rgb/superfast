@@ -100,6 +100,7 @@ struct SfScratchArena {
 
     // Input token & tree/batch routing metadata
     SfBufferSlice token_ids;           // [max_m] int32_t
+    SfBufferSlice mtp_commit_h;        // [kMaxTreeVerifyRows, 8192] staged accepted H for MTP
     SfBufferSlice next_token_ids;      // [max_m] int32_t (for MTP next-token pairing)
     SfBufferSlice row_meta;            // [max_m] SfTokenRowMeta
     SfBufferSlice slot_seq_lens;       // [kMaxSlots] int32_t
