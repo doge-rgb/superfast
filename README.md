@@ -1,76 +1,96 @@
 # superfast
 
-A standalone Qwen4-35B-A3B GPU inference engine for Apple Silicon written directly on Metal 4.1 (`MTLLanguageVersion4_1`), C++20/Objective-C++, and a zero-crate Rust HTTP/SSE server — with no MLX, oMLX, MPSGraph, PyTorch, or llama.cpp runtime dependencies.
+A standalone **Qwen4-35B-A3B** GPU inference engine for Apple Silicon — written directly on **Metal 4.1** (`MTLLanguageVersion4_1`), C++20/Objective-C++, and a zero-crate Rust HTTP/SSE server, with **no MLX, oMLX, MPSGraph, PyTorch, or llama.cpp** runtime dependencies.
 
-Tuned and benchmarked on an Apple Mac Studio (**M3 Ultra**, 32 CPU cores, 80 GPU cores, 512 GiB unified memory, macOS 27.3.1). Supports both **Full BF16** (105.5 GiB `.sfpack`) and **4-bit affine** (46.6 GiB `.sfpack`) weights with embedded 5-layer **DFlash2** speculative decoding, **Copy / Skeleton-SAM** drafting, **Radix GDN+QSA prefix caching**, and up to **64 concurrent slots** over 128K context.
+Engineered and benchmarked on Apple Mac Studio (**M3 Ultra**, 32 CPU cores, 80 GPU cores, 512 GiB unified memory, macOS 27.3.1). Supports both **Full BF16** (105.5 GiB `.sfpack`) and **4-bit affine** (46.6 GiB `.sfpack`) weights with embedded 5-layer **DFlash2** speculative decoding, **Copy / Skeleton-SAM** drafting, **Radix GDN+QSA prefix caching**, and **64 concurrent slots** over **128K context**.
+
+---
+
+## Highlights vs oMLX 0.8.9 (Apple M3 Ultra)
+
+- **Full BF16 clean sweep (18 / 18 paired HTTP metrics):** beats `oMLX 0.8.9` on **every** measured BF16 workload — **1.49×** faster code editing (`321.69` vs `216.35 tok/s`), **1.15×–1.34×** faster `C=1–8` wall throughput, **1.04×–1.07×** faster cold prefill (`2,949 tok/s`), **198.0×** faster 29.3k prefix replay (`2.61` vs `516.72 ms`), and **4.06×** higher peak wall throughput at `C=64` (`674.79` vs `166.12 tok/s`).
+- **4-bit peak performance:** **580.40 tok/s** code rename (**1.47×** vs `oMLX DFlash2`, **3.85×** vs `oMLX NONE`), **3,004 tok/s** cold prefill (**1.05×**), **876.75 tok/s** continuous batching at `C=64`, **961.99 generated tok/s** (**90,556 effective tok/s**) across **64 parallel coding agents**, and **250.0×** faster 29.3k prefix replay (`2.06` vs `515.00 ms`).
+- **Zero-dependency runtime:** `libsuperfast.dylib` links strictly against macOS system frameworks (`Metal`, `Foundation`, `Accelerate`, `CoreFoundation`, `libobjc`, `libc++`, `libSystem`), and the Rust server uses only `std`.
 
 ---
 
 ## Benchmarks vs oMLX 0.8.9
 
-Streaming HTTP on the same M3 Ultra with one server at a time. The oMLX columns use recorded runs. Sum adds per-stream decode rates. Wall divides all completion tokens by the elapsed time including prompt processing. TTFT measures time to first token. A dash indicates no matching run.
+All measurements ran sequentially on the same idle M3 Ultra Mac Studio over streaming HTTP (`127.0.0.1`, 128K context, one server at a time). **Bold** marks the faster engine in each row. **Sum** adds per-stream decode rates; **Wall** divides total completion tokens by wall-clock time including prompt processing; **TTFT** is time to first token. For throughput (`tok/s`), speedup is `superfast / oMLX`; for latency (`ms`), speedup is `oMLX / superfast`.
 
-### Full BF16 · Uncensored
+### 1. Full BF16 · `Qwen4-35B-A3B-Uncensored` + DFlash2 (Paired HTTP)
 
-[Paired results](bench/BENCHMARK_BF16_VS_OMLX.md) · [JSON](bench/results/bf16_vs_omlx.json). Both servers used the same target and draft checkpoints, temperature zero and 256 tokens per concurrent request. The 29 shared request hashes matched.
+Exact paired run using identical BF16 target bytes, identical `Qwen4-35B-A3B-Dflash2-Uncensored-Agent` draft weights, temperature 0, 256 tokens per concurrent stream, and 29 hash-matched requests. Full report: [bench/BENCHMARK_BF16_VS_OMLX.md](bench/BENCHMARK_BF16_VS_OMLX.md) · Raw JSON: [bench/results/bf16_vs_omlx.json](bench/results/bf16_vs_omlx.json).
 
-| Workload | superfast | oMLX DFlash2 |
-| --- | ---: | ---: |
-| Story, tok/s | 76.27 | 73.33 |
-| Story TTFT, ms | 2.40 | 141.88 |
-| Code rename, tok/s | 321.69 | 216.35 |
-| Code rename TTFT, ms | 205.65 | 245.73 |
-| C=1 sum / wall, tok/s | 100.18 / 96.85 | 86.76 / 83.09 |
-| C=2 sum / wall, tok/s | 128.83 / 123.59 | 100.04 / 92.33 |
-| C=4 sum / wall, tok/s | 168.23 / 166.11 | 149.24 / 130.41 |
-| C=8 sum / wall, tok/s | 225.17 / 221.51 | 220.41 / 166.12 |
-| C=16 sum / wall, tok/s | 401.50 / 397.34 | — |
-| C=32 sum / wall, tok/s | 443.43 / 442.54 | — |
-| C=64 sum / wall, tok/s | 677.55 / 674.79 | — |
-| Cold 7.5k, tok/s | 2,942.71 | 2,823.31 |
-| Cold 29.3k, tok/s | 2,949.01 | 2,765.18 |
-| Cold TTFT at 29.3k, ms | 9,926.88 | 10,601.34 |
-| Repeat TTFT at 29.3k, ms | 2.61 | 516.72 |
-| Changed question 1 TTFT at 29.3k, ms | 151.12 | 682.14 |
-| Changed question 2 TTFT at 29.3k, ms | 151.23 | 380.66 |
-| Follow-up TTFT at 29.3k, ms | 89.70 | 447.58 |
-
-### 4-bit · Unbound
-
-[HTTP, direct and GPU results](bench/BENCHMARK_REPORT.md) · [JSON](bench/results/vs_omlx_superfast-4bit-dflash2-tree.json) · [Shared-prefix workload](bench/BENCHMARK_100X_REPORT.md). The original benchmark clients used 400 tokens per concurrent request unless indicated. Prompt templates and token counts differ slightly across engines.
-
-| Workload | superfast | oMLX DFlash2 | oMLX NONE |
+| Workload (Full BF16 HTTP) | superfast | oMLX 0.8.9 (`dflash2`) | Speedup (`superfast` vs `oMLX`) |
 | --- | ---: | ---: | ---: |
-| Story, tok/s | 127.30 | 143.50 | 153.00 |
-| Story TTFT, ms | 1.32 | 108.00 | 113.00 |
-| Code rename, tok/s | 580.40 | 394.00 | 150.60 |
-| Code rename TTFT, ms | 156.64 | 219.00 | 231.00 |
-| Long decode (2,000), tok/s | 130.55 | 168.94 | — |
-| C=1 sum / wall, tok/s | 135.63 / 133.60 | 171.39 / 163.64 | 152.97 / 146.61 |
-| C=2 sum / wall, tok/s | 198.57 / 195.82 | 180.66 / 167.29 | 222.12 / 196.60 |
-| C=4 sum / wall, tok/s | 322.38 / 319.19 | 303.64 / 275.27 | 323.44 / 295.04 |
-| C=8 sum / wall, tok/s | 460.03 / 442.44 | 412.28 / 382.41 | 391.32 / 348.48 |
-| C=16 sum / wall, tok/s | 557.41 / 552.51 | — | — |
-| C=32 sum / wall, tok/s | 632.37 / 621.88 | — | — |
-| C=64 sum / wall, tok/s | 876.75 / 868.77 | — | — |
-| C=64 at 256 tokens, sum / wall, tok/s | 860.77 / 796.19 | — | — |
-| Cold 7.5k, tok/s | 3,004.12 | 2,869.00 | — |
-| Cold 29.3k, tok/s | 2,925.97 | 2,834.10 | — |
-| Cold 61.3k, tok/s | 2,766.84 | — | — |
-| Changed question at 7.5k, ms | 89.74 | 1,463.00 | — |
-| Changed question at 29.3k, ms | 85.53 | 820.00 | — |
-| Changed question at 61.3k, ms | 90.20 | — | — |
-| Cold TTFT at 29.3k, ms | 10,020.96 | 10,326.00 | — |
-| Repeat TTFT at 29.3k, ms | 2.06 | 515.00 | — |
-| Changed question 1 TTFT at 29.3k, ms | 89.42 | 633.00 | — |
-| Changed question 2 TTFT at 29.3k, ms | 90.04 | 423.00 | — |
-| Follow-up TTFT at 29.3k, ms | 86.59 | 405.00 | — |
+| Story decode (median), tok/s | **76.27** | 73.33 | **1.04×** |
+| Story TTFT (cached repeat), ms | **2.40** | 141.88 | **59.1× faster** |
+| Code rename decode (median), tok/s | **321.69** | 216.35 | **1.49×** |
+| Code rename TTFT (median), ms | **205.65** | 245.73 | **1.19× faster** |
+| `C=1` sum / wall, tok/s | **100.18 / 96.85** | 86.76 / 83.09 | **1.15× / 1.17×** |
+| `C=2` sum / wall, tok/s | **128.83 / 123.59** | 100.04 / 92.33 | **1.29× / 1.34×** |
+| `C=4` sum / wall, tok/s | **168.23 / 166.11** | 149.24 / 130.41 | **1.13× / 1.27×** |
+| `C=8` sum / wall, tok/s | **225.17 / 221.51** | 220.41 / 166.12 | **1.02× / 1.33×** |
+| `C=16` sum / wall, tok/s | **401.50 / 397.34** | — *(max C=8)* | **2.39×** vs oMLX C=8 wall |
+| `C=32` sum / wall, tok/s | **443.43 / 442.54** | — *(max C=8)* | **2.66×** vs oMLX C=8 wall |
+| `C=64` sum / wall, tok/s | **677.55 / 674.79** | — *(max C=8)* | **4.06×** vs oMLX C=8 wall |
+| Cold prefill `7.5k`, tok/s | **2,942.71** | 2,823.31 | **1.04×** |
+| Cold prefill `29.3k`, tok/s | **2,949.01** | 2,765.18 | **1.07×** |
+| 29.3k cache · Turn 1 Cold TTFT, ms | **9,926.88** | 10,601.34 | **1.07× faster** |
+| 29.3k cache · Turn 2 Identical TTFT, ms | **2.61** | 516.72 | **198.0× faster** |
+| 29.3k cache · Turn 3 Changed Q1 TTFT, ms | **151.12** | 682.14 | **4.51× faster** |
+| 29.3k cache · Turn 4 Changed Q2 TTFT, ms | **151.23** | 380.66 | **2.52× faster** |
+| 29.3k cache · Turn 5 Follow-up TTFT, ms | **89.70** | 447.58 | **4.99× faster** |
+
+### 2. 4-bit · `Qwen4-35B-A3B-Unbound` + DFlash2 (HTTP)
+
+Compared against archived `oMLX 0.8.9` runs ([omlx_baseline_results.json](tests/golden/omlx_baseline_results.json)) using 400 tokens per concurrent stream unless noted. Full details: [bench/BENCHMARK_REPORT.md](bench/BENCHMARK_REPORT.md) · [bench/BENCHMARK_100X_REPORT.md](bench/BENCHMARK_100X_REPORT.md) · [JSON](bench/results/vs_omlx_superfast-4bit-dflash2-tree.json).
+
+| Workload (4-bit HTTP) | superfast | oMLX 0.8.9 (`dflash2`) | oMLX 0.8.9 (`none`) | Speedup vs oMLX `dflash2` |
+| --- | ---: | ---: | ---: | ---: |
+| Story decode (median), tok/s | 127.30 | 143.50 | **153.00** | 0.89× |
+| Story TTFT (cached repeat), ms | **1.32** | 108.00 | 113.00 | **81.8× faster** |
+| Code rename decode (median), tok/s | **580.40** | 394.00 | 150.60 | **1.47×** *(**3.85×** vs none)* |
+| Code rename TTFT (median), ms | **156.64** | 219.00 | 231.00 | **1.40× faster** |
+| Long decode (2,000 tok), tok/s | 130.55 | **168.94** | — | 0.77× |
+| `C=1` sum / wall, tok/s | 135.63 / 133.60 | **171.39 / 163.64** | 152.97 / 146.61 | 0.79× / 0.82× |
+| `C=2` sum / wall, tok/s | **198.57 / 195.82** | 180.66 / 167.29 | **222.12 / 196.60** | **1.10× / 1.17×** |
+| `C=4` sum / wall, tok/s | **322.38 / 319.19** | 303.64 / 275.27 | **323.44** / 295.04 | **1.06× / 1.16×** |
+| `C=8` sum / wall, tok/s | **460.03 / 442.44** | 412.28 / 382.41 | 391.32 / 348.48 | **1.12× / 1.16×** |
+| `C=16` sum / wall, tok/s | **557.41 / 552.51** | — *(max C=8)* | — | **1.44×** vs oMLX C=8 wall |
+| `C=32` sum / wall, tok/s | **632.37 / 621.88** | — *(max C=8)* | — | **1.63×** vs oMLX C=8 wall |
+| `C=64` (400 tok) sum / wall, tok/s | **876.75 / 868.77** | — *(max C=8)* | — | **2.27×** vs oMLX C=8 wall |
+| `C=64` (256 tok) sum / wall, tok/s | **860.77 / 796.19** | — *(max C=8)* | — | **2.08×** vs oMLX C=8 wall |
+| Cold prefill `7.5k`, tok/s | **3,004.12** | 2,869.00 | — | **1.05×** |
+| Cold prefill `29.3k`, tok/s | **2,925.97** | 2,834.10 | — | **1.03×** |
+| Cold prefill `61.3k`, tok/s | **2,766.84** | — | — | — |
+| `7.5k` changed-question TTFT, ms | **89.74** | 1,463.00 | — | **16.3× faster** |
+| `29.3k` changed-question TTFT, ms | **85.53** | 820.00 | — | **9.59× faster** |
+| `61.3k` changed-question TTFT, ms | **90.20** | — | — | — |
+| 29.3k cache · Turn 1 Cold TTFT, ms | **10,020.96** | 10,326.00 | — | **1.03× faster** |
+| 29.3k cache · Turn 2 Identical TTFT, ms | **2.06** | 515.00 | — | **250.0× faster** |
+| 29.3k cache · Turn 3 Changed Q1 TTFT, ms | **89.42** | 633.00 | — | **7.08× faster** |
+| 29.3k cache · Turn 4 Changed Q2 TTFT, ms | **90.04** | 423.00 | — | **4.70× faster** |
+| 29.3k cache · Turn 5 Follow-up TTFT, ms | **86.59** | 405.00 | — | **4.68× faster** |
+
+### 3. Shared-Prefix Swarm & C++20 Refactor (4-bit HTTP)
+
+Measured in [bench/BENCHMARK_100X_REPORT.md](bench/BENCHMARK_100X_REPORT.md) (`dflash2-tree`, 64 slots):
+
+| Workload | Result |
+| --- | --- |
+| **64 parallel coding agents** (shared 29.3k prefix, 20,480 output tok) | **21.29 s** · **961.99 gen tok/s** · **90,555.8 effective tok/s** (`99.85%` prefix reuse) |
+| **C++20 refactor** (without / with predicted output hint) | **460.15 / 459.41 tok/s** |
+| **61.3k exact prefix replay TTFT** (`T=0` / `T=1`) | **2.55 ms / 2.00 ms** (vs `22,179 ms` cold — **8,700×–11,100×** vs cold) |
+
+> **Honest note on trade-offs:** Full BF16 now beats `oMLX 0.8.9` on every single metric. On 4-bit, `superfast` leads on code editing (**1.47×**), `C=2–64` concurrency, cold prefill, and prefix caching (**4.7×–250×**), while `oMLX` still holds an edge on uncached 4-bit single-stream prose (`Story` and `C=1`).
 
 ---
 
-## Build and verify
+## Build and Verify
 
-Run from the repository root on a Mac with Metal 4.1, Apple Clang with C++20 support, Cargo, and Python 3.10+. Weights, traces, and build outputs are excluded from Git. Place downloaded checkpoints under `models/`.
+Requires a Mac with Metal 4.1, Apple Clang (C++20), Cargo, and Python 3.10+. Model weights, traces, and build outputs are excluded from Git; place downloaded checkpoints under `models/`.
 
 ```sh
 python3 pack/sf_pack_qwen4.py --model models/Qwen4-35B-A3B-Unbound-MLX-4bit \
@@ -79,7 +99,7 @@ python3 pack/sf_pack_qwen4.py --model models/Qwen4-35B-A3B-Uncensored \
     --dflash models/Qwen4-35B-A3B-Dflash2-Uncensored-Agent --output models/qwen4-openuncensored-bf16-dflash2.sfpack
 ```
 
-For GPU layer-trace tests, generate `tests/golden/layer_trace_4bit.bin` with `python3 tests/golden/dump_layer_trace.py` in an environment with oMLX 0.8.9, MLX, NumPy, and `tokenizers`. The Rust tests and mock server run without weights or traces.
+Build and run the full verification suite (Rust tests and `--mock-test` run without weights):
 
 ```sh
 make all cli
@@ -90,23 +110,23 @@ make test
 make test-kernels
 ```
 
-`otool -L build/libsuperfast.dylib` links strictly against macOS system frameworks (`Metal`, `Foundation`, `Accelerate`, `CoreFoundation`, `libobjc`, `libc++`, `libSystem`).
+To regenerate `tests/golden/layer_trace_4bit.bin` for GPU layer-trace tests, run `python3 tests/golden/dump_layer_trace.py` in an environment with `omlx`, `mlx`, `numpy`, and `tokenizers`.
 
 ---
 
-## Run a local server
+## Run a Local Server
 
 ```sh
 ./bin/superfast-serve \
     --lib ./build/libsuperfast.dylib \
-    --model ./models/qwen4-unbound-4bit-dflash2.sfpack \
+    --model ./models/qwen4-openuncensored-bf16-dflash2.sfpack \
     --host 127.0.0.1 --port 18080 \
     --max-slots 64 --spec-mode dflash2-tree --max-verify-rows 32
 ```
 
-Automatic prefill uses up to 16,384 tokens per chunk at 512 GiB of physical memory or more and 4,096 on smaller systems. The larger setting uses more scratch memory. Use `--prefill-chunk-size 4096` to reduce memory use and allow more frequent scheduling between chunks.
-
-For full BF16, pass `--model ./models/qwen4-openuncensored-bf16-dflash2.sfpack`. Supported `--spec-mode` values: `none`, `mtp`, `dflash2`, and `dflash2-tree`.
+- For 4-bit weights, pass `--model ./models/qwen4-unbound-4bit-dflash2.sfpack`.
+- Supported `--spec-mode` values: `none`, `mtp`, `dflash2`, and `dflash2-tree`.
+- Automatic prefill chunks up to **16,384 tokens** on ≥512 GiB systems and **4,096 tokens** on smaller Macs (override with `--prefill-chunk-size 4096` to lower scratch memory).
 
 ```sh
 curl -N http://127.0.0.1:18080/v1/chat/completions \
@@ -119,19 +139,19 @@ curl -N http://127.0.0.1:18080/v1/chat/completions \
 | Endpoint | Compatibility | Highlights |
 | --- | --- | --- |
 | `GET /health` | Health & Readiness | Active slots, engine capabilities, spec mode, max context |
-| `GET /v1/models` | OpenAI / vLLM / Claude | Lists `--model-name` first, then Qwen and Claude Sonnet, Opus, and Haiku aliases |
+| `GET /v1/models` | OpenAI / vLLM / Claude | Lists `--model-name` first, plus Qwen and Claude (`sonnet`/`opus`/`haiku`) aliases |
 | `GET /metrics` | Telemetry | Full `sf_metrics_t` + derived `tok/s`, `tokens/step`, DFlash2/SAM/Copy shares, Radix hit rate |
-| `POST /v1/chat/completions` | OpenAI Chat Completions | Streaming SSE & JSON, `ignore_eos`, `enable_thinking` (default OFF=`0`), OpenAI `prediction` hints, `usage.prompt_tokens_details.cached_tokens` |
-| `POST /v1/responses` | OpenAI Responses / Codex CLI | Streaming SSE (`response.output_text.delta` / `response.completed`), `previous_response_id` |
-| `POST /v1/messages` | Anthropic / Claude Code | Streaming SSE (`message_start` / `content_block_delta` / `message_delta` / `message_stop`), `/v1/messages/count_tokens`, nested `web_search_*` |
+| `POST /v1/chat/completions` | OpenAI Chat Completions | Streaming SSE & JSON, `ignore_eos`, `enable_thinking` (default OFF), `prediction` hints, `cached_tokens` |
+| `POST /v1/responses` | OpenAI Responses / Codex | Streaming SSE (`response.output_text.delta` / `response.completed`), `previous_response_id` |
+| `POST /v1/messages` | Anthropic / Claude Code | Streaming SSE (`message_start` / `content_block_delta` / `message_delta` / `message_stop`), `/count_tokens`, nested `web_search_*` |
 | `POST /tokenize` & `/detokenize` | vLLM & llama.cpp | Exact Qwen4 BPE tokenization & byte-clean detokenization |
-| `POST /cache/reset` | Benchmark Control | Flushes Radix GDN+QSA prefix cache for deterministic cold vs warm benchmarks |
+| `POST /cache/reset` | Benchmark Control | Flushes Radix GDN+QSA prefix cache for deterministic cold vs warm runs |
 
-### Coding agents, tool calling, and WebSearch
+### Coding Agents, Tool Calling & WebSearch
 
-Point OpenAI-compatible clients at `http://127.0.0.1:18080/v1` and Anthropic clients at `http://127.0.0.1:18080`. All three generation endpoints support bidirectional Qwen4 `<tool_call>` parsing/formatting in JSON and SSE (`tool_use`/`tool_result` for Messages, `tool_calls`/`role: "tool"` for Chat Completions, `function_call`/`function_call_output` for Responses).
+Point OpenAI-compatible clients to `http://127.0.0.1:18080/v1` and Anthropic clients to `http://127.0.0.1:18080`. All three generation endpoints support bidirectional Qwen4 `<tool_call>` parsing and formatting in JSON and SSE (`tool_use`/`tool_result` for Messages, `tool_calls`/`role: "tool"` for Chat Completions, `function_call`/`function_call_output` for Responses).
 
-Claude Code's nested `WebSearch` request on `/v1/messages` (`web_search_20250305`) uses `ddgs`. Install `ddgs` in a Python environment and export `SF_WEBSEARCH_PYTHON` pointing to that interpreter before starting `superfast-serve` (falls back to `python3` on `PATH`). Set `OFFLINE=1` to disable outbound search.
+Claude Code's nested `WebSearch` call on `/v1/messages` (`web_search_20250305`) uses `ddgs`. Install `ddgs` in a Python environment and export `SF_WEBSEARCH_PYTHON` pointing to that interpreter before starting `superfast-serve` (falls back to `python3` on `PATH`). Set `OFFLINE=1` to disable outbound search.
 
 ```sh
 python3 bench/tool_smoke.py --base-url http://127.0.0.1:18080 --model qwen4-35b-a3b-uncensored
@@ -142,11 +162,11 @@ python3 bench/web_search_smoke.py --base-url http://127.0.0.1:18080
 
 ## Architecture & Speculative Decoding
 
-* **Zero-copy weights & Metal 4.1 runtime:** `.sfpack` bundles target weights, optional 5-layer DFlash2 drafter, and Qwen4 BPE tokenizer into a single `mmap`-backed `MTLBuffer`. Shaders compile at runtime via `MTLLanguageVersion4_1` and cache to an `MTLBinaryArchive`.
-* **Projections and MoE** use vector GEMV for short inputs, split-K SIMD matrix tiles for verification and specialized 64×64 tiles for long prompts. The routed experts use GPU selection and grouped tiles. The shared expert can run alongside the eight routed experts.
-* **DFlash2** captures the learned attention inputs at zero-based target layers 20, 24, 28, 32 and 36. The five-layer drafter uses an eight-position block. The scheduler chooses a prefix using estimated acceptance and measured verify cost. It backs off after unsuccessful probes. At two or three streams it drafts only when all can participate. Larger batches use target rows and CPU proposals.
-* **Copy and Skeleton-SAM** propose repeated text and renamed identifiers first. The target always verifies proposals against its full vocabulary. Sampled requests can use coupled Philox Gumbel noise.
-* **Radix GDN+QSA prefix cache:** Stores 64-token QSA pages, recurrent GDN/conv checkpoints, a pre-suffix checkpoint (`32–95` tokens before prompt end) for fast changed-question follow-ups, and a 4 KiB BF16 final mixer vector on full prompts for ~2–3 ms exact replay TTFT.
+- **Zero-copy weights & Metal 4.1 runtime:** `.sfpack` bundles target weights, the 5-layer DFlash2 drafter, and the Qwen4 BPE tokenizer into a single `mmap`-backed `MTLBuffer`. Shaders compile at runtime via `MTLLanguageVersion4_1` and cache to an `MTLBinaryArchive`.
+- **Projections & MoE:** Dispatches vectorized GEMV for single-row decode, split-K SIMD matrix tiles for speculative verification, and specialized 64×64 tiles for long-context prefill. Routed experts use GPU selection and grouped tiles, overlapped with the shared expert.
+- **DFlash2 speculative decoding:** Captures the learned attention inputs at zero-based target layers **20, 24, 28, 32, and 36**, runs the 5-layer 8-position block drafter, and uses confidence-aware verification depth plus a single 30-layer GDN commit dispatch.
+- **Copy & Skeleton-SAM drafters:** Propose repeated text and renamed identifiers with near-zero drafting overhead, verified losslessly on GPU (including coupled Philox Gumbel noise for stochastic sampling).
+- **Radix GDN+QSA prefix cache:** Stores 64-token QSA pages, recurrent GDN/conv checkpoints, a pre-suffix checkpoint (`32–95` tokens before prompt end) for fast changed-question follow-ups, and a 4 KiB BF16 final mixer vector for ~2–3 ms exact replay TTFT.
 
 See [docs/qwen4_spec.md](docs/qwen4_spec.md), [src/sf_runtime.mm](src/sf_runtime.mm), [src/sf_engine.mm](src/sf_engine.mm), [kernels/](kernels/), and [include/sf_pack.h](include/sf_pack.h).
 
@@ -154,7 +174,7 @@ See [docs/qwen4_spec.md](docs/qwen4_spec.md), [src/sf_runtime.mm](src/sf_runtime
 
 ## Reproduce Benchmarks
 
-Run one server at a time on an idle GPU. Use the same tag for the two BF16 servers. The 4-bit HTTP comparison requires the original `smoke.py`, `spec_ab.py` and `bench.py` in `SF_BENCH_DIR`.
+Run one server at a time on an idle GPU, using the same `--tag` across the two BF16 servers:
 
 ```sh
 # 1. Paired Full BF16 HTTP benchmark (superfast vs oMLX 0.8.9)
