@@ -217,6 +217,10 @@ sf_status_t sf_engine_submit(
     uint32_t* out_cached_tokens
 ) {
     if (!engine || !params || (!prompt_tokens && prompt_len > 0)) return SF_ERR_INVALID_ARG;
+    if (params->max_tokens <= 0) return SF_ERR_INVALID_ARG;
+    if (prompt_len + (size_t)params->max_tokens + 64u > engine->info.max_model_len) {
+        return SF_ERR_INVALID_ARG;
+    }
     int slot_idx = -1;
     for (uint32_t i = 0; i < engine->info.max_slots; ++i) {
         if (!engine->slots[i].active) {
@@ -982,6 +986,19 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     );
     assert_eq!(cd, 200);
     assert!(!bd.contains("\"type\":\"thinking\""), "disabled thinking must omit thinking block: {bd}");
+
+    // Verify Claude Desktop `claude-opus-5-5` Max effort with `max_tokens: 128000` + large system prompt
+    // clamps `max_tokens` to remaining context (`131072 - 64 - prompt_len`) instead of rejecting with 529!
+    let big_sys = "S".repeat(6000);
+    let max_payload = format!(
+        "{{\"model\":\"claude-opus-5-5\",\"max_tokens\":128000,\"stream\":true,\
+          \"thinking\":{{\"type\":\"adaptive\"}},\"output_config\":{{\"effort\":\"max\"}},\
+          \"system\":[{{\"type\":\"text\",\"text\":\"{big_sys}\"}}],\
+          \"messages\":[{{\"role\":\"user\",\"content\":\"你好\"}}]}}"
+    );
+    let (cm, bm) = raw_http_call(port, "POST", "/v1/messages", Some(&max_payload));
+    assert_eq!(cm, 200, "128k max_tokens + system prompt must clamp and succeed, not 529: {bm}");
+    assert!(bm.contains("\"type\":\"thinking_delta\""), "Max effort must stream thinking_delta: {bm}");
 
     test_tool_roundtrips(port)?;
 

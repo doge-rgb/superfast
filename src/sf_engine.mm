@@ -691,9 +691,13 @@ sf_status_t sf_engine_submit(
     if (engine->req_to_slot.find(params->request_id) != engine->req_to_slot.end()) {
         return SF_ERR_INVALID_ARG;
     }
-    if (prompt_len + static_cast<size_t>(params->max_tokens) + 64u > engine->cfg.max_model_len) {
+    if (prompt_len + 64u >= engine->cfg.max_model_len) {
         return SF_ERR_INVALID_ARG;
     }
+    const int32_t max_gen_tokens = static_cast<int32_t>(
+        engine->cfg.max_model_len - prompt_len - 64u
+    );
+    const int32_t clamped_max_tokens = std::min<int32_t>(params->max_tokens, max_gen_tokens);
 
     // Validate token IDs in [0, kVocabSize)
     for (size_t i = 0; i < prompt_len; ++i) {
@@ -716,7 +720,7 @@ sf_status_t sf_engine_submit(
 
     // Check minimum KV page availability before admitting
     const uint32_t max_needed_pages = static_cast<uint32_t>(
-        (prompt_len + static_cast<size_t>(params->max_tokens) + sf::kKvPageTokens) / sf::kKvPageTokens
+        (prompt_len + static_cast<size_t>(clamped_max_tokens) + sf::kKvPageTokens) / sf::kKvPageTokens
     );
     if (engine->kv_alloc.free_pages() < std::min<uint32_t>(max_needed_pages, 4u)) {
         return SF_ERR_OUT_OF_MEMORY;
@@ -731,7 +735,7 @@ sf_status_t sf_engine_submit(
     sl.request_id               = params->request_id;
     sl.cache_salt_hash          = params->cache_salt_hash;
     sl.prompt_len               = static_cast<int32_t>(prompt_len);
-    sl.max_tokens               = params->max_tokens;
+    sl.max_tokens               = clamped_max_tokens;
     sl.req_flags                = params->flags;
     sl.spec_mode                = engine->resolve_slot_spec_mode(params->spec_mode_override);
     sl.sample_params.seed       = params->seed;

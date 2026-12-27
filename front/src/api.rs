@@ -864,6 +864,27 @@ fn parse_common_sampling(
     })
 }
 
+const ENGINE_CONTEXT_HEADROOM_TOKENS: u32 = 64;
+
+/// Clamps `max_tokens` to fit within the remaining context window (`max_model_len - 64 - prompt_len`)
+/// so clients like Claude Desktop / Claude Code that always send `max_tokens: 128000` (or `64000`)
+/// with multi-thousand-token system + tool prompts admit cleanly rather than hitting `SF_ERR_INVALID_ARG`.
+fn clamp_max_tokens_for_prompt(
+    ctx: &ServerContext,
+    prompt_len: u32,
+    requested_max_tokens: i32,
+) -> Result<i32, String> {
+    let max_model_len = ctx.handle.engine().info().max_model_len;
+    let max_prompt_len = max_model_len.saturating_sub(ENGINE_CONTEXT_HEADROOM_TOKENS);
+    if prompt_len >= max_prompt_len {
+        return Err(format!(
+            "prompt is too long: {prompt_len} tokens > {max_prompt_len} maximum"
+        ));
+    }
+    let avail = (max_prompt_len - prompt_len).min(i32::MAX as u32) as i32;
+    Ok(requested_max_tokens.min(avail).max(1))
+}
+
 fn handle_openai_chat_completions(
     ctx: &ServerContext,
     req: &HttpRequest,
@@ -941,6 +962,14 @@ fn handle_openai_chat_completions(
         }
     };
     let prompt_len = prompt_tokens.len() as u32;
+    let max_tokens = match clamp_max_tokens_for_prompt(ctx, prompt_len, sampling.max_tokens) {
+        Ok(n) => n,
+        Err(msg) => {
+            let err = openai_error_json(&msg, "invalid_request_error", "context_length_exceeded");
+            write_json_response(stream, "400 Bad Request", &err, req.keep_alive)?;
+            return Ok(false);
+        }
+    };
 
     let prediction_tokens = match extract_prediction_text(&root) {
         Some(pred_str) => ctx.handle.engine().tokenize(&pred_str).unwrap_or_default(),
@@ -960,7 +989,7 @@ fn handle_openai_chat_completions(
         temperature: sampling.temperature,
         top_p: sampling.top_p,
         top_k: sampling.top_k,
-        max_tokens: sampling.max_tokens,
+        max_tokens,
         flags: sampling.flags,
         spec_mode_override: sampling.spec_mode_override,
         prompt_tokens,
@@ -1357,6 +1386,14 @@ fn handle_openai_responses(
         }
     };
     let prompt_len = prompt_tokens.len() as u32;
+    let max_tokens = match clamp_max_tokens_for_prompt(ctx, prompt_len, sampling.max_tokens) {
+        Ok(n) => n,
+        Err(msg) => {
+            let err = openai_error_json(&msg, "invalid_request_error", "context_length_exceeded");
+            write_json_response(stream, "400 Bad Request", &err, req.keep_alive)?;
+            return Ok(false);
+        }
+    };
 
     let req_id = ctx.handle.next_request_id();
     let resp_id = format!("resp_sf_{req_id}");
@@ -1372,7 +1409,7 @@ fn handle_openai_responses(
         temperature: sampling.temperature,
         top_p: sampling.top_p,
         top_k: sampling.top_k,
-        max_tokens: sampling.max_tokens,
+        max_tokens,
         flags: sampling.flags,
         spec_mode_override: sampling.spec_mode_override,
         prompt_tokens,
@@ -1384,12 +1421,17 @@ fn handle_openai_responses(
         Ok(StreamEvent::Admitted { cached_tokens }) => cached_tokens,
         Ok(StreamEvent::AdmitError { status }) => {
             req_guard.mark_completed();
+            let (http_code, err_type) = if status == ffi::SF_ERR_INVALID_ARG {
+                ("400 Bad Request", "invalid_request_error")
+            } else {
+                ("503 Service Unavailable", "server_error")
+            };
             let err = openai_error_json(
                 &format!("Engine rejected request: {}", ffi::status_name(status)),
-                "server_error",
+                err_type,
                 "admission_failed",
             );
-            write_json_response(stream, "503 Service Unavailable", &err, req.keep_alive)?;
+            write_json_response(stream, http_code, &err, req.keep_alive)?;
             return Ok(false);
         }
         _ => {
@@ -1674,6 +1716,14 @@ fn handle_anthropic_messages(
         }
     };
     let prompt_len = prompt_tokens.len() as u32;
+    let max_tokens = match clamp_max_tokens_for_prompt(ctx, prompt_len, sampling.max_tokens) {
+        Ok(n) => n,
+        Err(msg) => {
+            let err = anthropic_error_json("invalid_request_error", &msg);
+            write_json_response(stream, "400 Bad Request", &err, req.keep_alive)?;
+            return Ok(false);
+        }
+    };
 
     let req_id = ctx.handle.next_request_id();
     let msg_id = format!("msg_sf_{req_id}");
@@ -1687,7 +1737,7 @@ fn handle_anthropic_messages(
         temperature: sampling.temperature,
         top_p: sampling.top_p,
         top_k: sampling.top_k,
-        max_tokens: sampling.max_tokens,
+        max_tokens,
         flags: sampling.flags,
         spec_mode_override: sampling.spec_mode_override,
         prompt_tokens,
@@ -1699,11 +1749,18 @@ fn handle_anthropic_messages(
         Ok(StreamEvent::Admitted { cached_tokens }) => cached_tokens,
         Ok(StreamEvent::AdmitError { status }) => {
             req_guard.mark_completed();
+            let (http_status, err_type) = match status {
+                ffi::SF_ERR_INVALID_ARG => ("400 Bad Request", "invalid_request_error"),
+                ffi::SF_ERR_ADMISSION_FULL | ffi::SF_ERR_OUT_OF_MEMORY => {
+                    ("529 Overloaded", "overloaded_error")
+                }
+                _ => ("500 Internal Server Error", "api_error"),
+            };
             let err = anthropic_error_json(
-                "overloaded_error",
+                err_type,
                 &format!("Engine rejected request: {}", ffi::status_name(status)),
             );
-            write_json_response(stream, "529 Overloaded", &err, req.keep_alive)?;
+            write_json_response(stream, http_status, &err, req.keep_alive)?;
             return Ok(false);
         }
         _ => {
