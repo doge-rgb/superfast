@@ -4,6 +4,12 @@
 
 Zero-framework **Qwen4-35B-A3B** GPU inference engine for Apple Silicon — written directly on **Metal 4.1**, C++20/ObjC++, and a `std`-only Rust HTTP/SSE server (no MLX, oMLX, MPSGraph, PyTorch, or llama.cpp). Built for **Full BF16** (`105.5 GiB`, runtime bit-exact lossless 12-bit exponent packing `LL12`) at the model's native **1M (`1,048,576`-token)** context window, with fused **MTP + 5-layer DFlash2** (`L=8/16`, top-32 tree) + **Copy/SAM** speculative decoding, **64-token CoW Radix GDN+QSA** prefix caching, and **64 concurrent slots** *(4-bit `.sfpack` weights are also supported)*.
 
+## M5 Max · 40 GPU cores · 128 GiB
+
+The compact BF16 target uses a 52.35 GiB pack with lossless routed experts and an external, memory-mapped PLE table. With native MTP and a 524,288-token KV pool, superfast delivered **106.28 tok/s** on the Chinese C8 batch versus **60.40 tok/s** for oMLX 0.8.5 with MTP. With speculation disabled, oMLX led **141.29 to 113.89 tok/s** on the same batch. Cold prefill and cache hits differed sharply. Greedy text also varied across modes.
+
+[Setup and verification](docs/m5-max-128g.md) · [M5 Max results, raw data and limitations](bench/BENCHMARK_M5_MAX_128G.md) (Chinese)
+
 ## Full BF16 @ 1M Context vs oMLX 0.8.9 (M3 Ultra · 80 GPU · 512 GiB)
 
 Paired streaming HTTP benchmark at **1M (`1,048,576`)** max context on identical `Qwen4-35B-A3B-Uncensored` BF16 target bytes and `DFlash2` draft weights across 29 SHA-256-matched requests plus `146.6k`-token ultra-long context tests ([report](bench/BENCHMARK_BF16_VS_OMLX.md) · [JSON](bench/results/bf16_vs_omlx.json)).

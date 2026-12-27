@@ -4,6 +4,12 @@
 
 面向 Apple Silicon 的零框架 **Qwen4-35B-A3B** 原生 GPU 推理引擎——直接基于 **Metal 4.1**、C++20/ObjC++ 与零第三方依赖（仅 `std`）的 Rust HTTP/SSE 服务端编写，不依赖 MLX、oMLX、MPSGraph、PyTorch 或 llama.cpp。默认以模型原生 **1M（`1,048,576` tokens）** 上下文运行 **满血 BF16**（`105.5 GiB`，GPU 启动时逐比特无损 12-bit 指数压缩 `LL12`），内置 **MTP + 5 层 DFlash2**（`L=8/16`、top-32 概率树）+ **Copy/SAM** 混合投机解码、**64-token CoW Radix GDN+QSA** 前缀缓存与 **64 并发槽位** *(同时兼容 4-bit `.sfpack` 权重)*。
 
+## M5 Max · 40 核 GPU · 128 GiB
+
+紧凑 BF16 主包为 52.35 GiB，routed 专家使用无损 LL12，PLE 从原始分片按需读取。使用原生 MTP 和 524,288 个物理 KV token 时，superfast 在中文 C8 题集上的整批吞吐为 **106.28 tok/s**，oMLX 0.8.5 开启 MTP 时为 **60.40 tok/s**。两端关闭投机后，同题集由 oMLX 领先，分别为 **141.29 和 113.89 tok/s**。冷读与前缀命中的延迟差异明显，跨模式贪心输出也存在分叉。
+
+[构建、打包与验证](docs/m5-max-128g.md) · [M5 Max 实测报告、原始数据与限制](bench/BENCHMARK_M5_MAX_128G.md)
+
 ## 满血 BF16 · 1M 上下文实测对比 oMLX 0.8.9（M3 Ultra · 80 核 GPU · 512 GiB）
 
 在统一 **1M（`1,048,576`）** 上下文窗口下，使用完全相同的 `Qwen4-35B-A3B-Uncensored` 满血 BF16 主权重与 `DFlash2` 草稿权重，按 29 组 SHA-256 哈希一致的流式 HTTP 请求外加 `146.6k` 超长上下文配对实测（[详细报告](bench/BENCHMARK_BF16_VS_OMLX.md) · [原始 JSON](bench/results/bf16_vs_omlx.json)）。
