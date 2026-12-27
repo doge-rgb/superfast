@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -58,44 +59,8 @@ inline bool needs_filtered_cpu_sampling(const sf::spec::SampleParams& sp) noexce
            (sp.top_k > 0 && sp.top_k < sf::kVocabSize);
 }
 
-// Race-free contiguous GDN 3-token short conv ring updater + high-M (`M > 16`)
-// `simdgroup_matrix` epilogues for 4-stream Hyper-Connections & Shared Expert.
+// Runtime helpers, including high-M Hyper-Connection and shared expert epilogues.
 static const char* kRuntimeHelperMsl = R"MSL(
-struct SfRtGdnConvCfg {
-    uint slot_id;
-    uint layer_ord;
-    uint L;
-    uint ld_qkv;
-};
-
-kernel void sf_rt_gdn_conv_contig(
-    const device bfloat*   qkv_in        [[buffer(0)]],
-    device bfloat*         gdn_conv_pool [[buffer(1)]],
-    constant SfRtGdnConvCfg& cfg         [[buffer(2)]],
-    uint                   tg_x          [[threadgroup_position_in_grid]],
-    uint                   tid           [[thread_index_in_threadgroup]]
-) {
-    const uint c = tg_x * 256u + tid;
-    if (c >= 8192u || cfg.L == 0u) return;
-
-    const ulong cs_base = ((ulong(cfg.slot_id) * 30ul + ulong(cfg.layer_ord)) * 3ul) * 8192ul;
-    const ulong ld      = (cfg.ld_qkv > 0u) ? ulong(cfg.ld_qkv) : 8192ul;
-
-    bfloat new_cs[3];
-    for (uint s = 0u; s < 3u; ++s) {
-        const uint hist_idx = cfg.L + s;
-        if (hist_idx < 3u) {
-            new_cs[s] = gdn_conv_pool[cs_base + ulong(hist_idx) * 8192ul + ulong(c)];
-        } else {
-            const uint row = hist_idx - 3u;
-            new_cs[s] = qkv_in[ulong(row) * ld + ulong(c)];
-        }
-    }
-    gdn_conv_pool[cs_base + 0ul * 8192ul + ulong(c)] = new_cs[0];
-    gdn_conv_pool[cs_base + 1ul * 8192ul + ulong(c)] = new_cs[1];
-    gdn_conv_pool[cs_base + 2ul * 8192ul + ulong(c)] = new_cs[2];
-}
-
 // Exact BF16-faithful HC low-rank down + optional stream-inject epilogue (`M > 16`)
 kernel void sf_rt_hc_down_epilogue(
     const device float*  down_f32 [[buffer(0)]],
@@ -2636,7 +2601,7 @@ kernel void sf_rt_moe_build_csr_tiled32(
 // UP shares gathered X between gate and value, writing SwiGLU directly in
 // CSR order. DOWN reads contiguous CSR panels and restores slot order on
 // store. M=8 uses register gathers. M=32 shares X among four SIMD groups.
-template<bool Up, bool Q4, uint Rows, bool LL12 = false>
+template<bool Up, bool Q4, uint Rows, bool LL12 = false, bool RowLL12 = false>
 SF_INLINE void sf_rt_moe_tile(
     device const bfloat* x,
     device const bfloat* bf,
@@ -2646,7 +2611,8 @@ SF_INLINE void sf_rt_moe_tile(
     device const float* weights,
     device bfloat* output,
     threadgroup bfloat* sm_x,
-    uint4 tile, uint tile_x, uint sg, uint lane, uint tid, uint2 panel
+    uint4 tile, uint tile_x, uint sg, uint lane, uint tid, uint2 panel,
+    threadgroup bfloat* sm_w = nullptr
 ) {
     constexpr uint K = Up ? 2048u : 512u;
     constexpr uint N = Up ? 1024u : 2048u;
@@ -2691,6 +2657,28 @@ SF_INLINE void sf_rt_moe_tile(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
+        // The row-major pack serves both GEMV and MMA. Each group decodes
+        // eight contiguous 32-column weight strips into its own 8x36 tile.
+        // The two SIMD barriers publish the tile and protect its next reuse.
+        simdgroup_matrix<bfloat, 8, 8> row_b[NB][4];
+        if (RowLL12) {
+            const uint wr = lane >> 2u, v = lane & 3u;
+            #pragma unroll
+            for (uint j = 0; j < NB; ++j) {
+                const uint idx = (((wn[j] + wr) * K + k0) >> 3u) + v;
+                const uint4 decoded = sf_moe_ll12(reinterpret_cast<device const uchar*>(bf),
+                    reinterpret_cast<device const uchar*>(sb), idx);
+                // Odd rows are 8-byte aligned, so store two bfloat4 vectors.
+                threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(sm_w + wr * 36u + v * 8u);
+                dst[0] = as_type<bfloat4>(decoded.xy);
+                dst[1] = as_type<bfloat4>(decoded.zw);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma unroll
+                for (uint s = 0; s < 4u; ++s)
+                    simdgroup_load(row_b[j][s], sm_w + s * 8u, 36u, ulong2(0), true);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
         uint4 decoded[NB];
         if (LL12) {
             #pragma unroll
@@ -2728,6 +2716,8 @@ SF_INLINE void sf_rt_moe_tile(
                 if (Q4) {
                     b[j] = sf_unpack_g15d_q4_tile((packed[j] >> (s * 8u)) & 0xFFu,
                         float(sb0[j].x), float(sb0[j].y), float(sb1[j].x), float(sb1[j].y));
+                } else if (RowLL12) {
+                    b[j] = row_b[j][s];
                 } else if (LL12) {
                     const bfloat2 pair = as_type<bfloat2>(decoded[j][s]);
                     b[j].thread_elements()[0] = pair.x;
@@ -2795,7 +2785,8 @@ kernel void sf_rt_moe_up_tiled8(
     }
 }
 
-kernel void sf_rt_moe_up_ll12(
+template<uint Rows, bool RowLL12>
+kernel void sf_rt_moe_up_ll12_impl(
     device const bfloat*  x          [[buffer(0)]],
     device const bfloat*  bf         [[buffer(1)]],
     device const uint*    sw         [[buffer(2)]],
@@ -2809,10 +2800,21 @@ kernel void sf_rt_moe_up_ll12(
     uint                  lane       [[thread_index_in_simdgroup]],
     uint                  tid        [[thread_index_in_threadgroup]]
 ) {
-    threadgroup bfloat sm_x[1];
+    threadgroup bfloat sm_x[Rows == 32u ? 32 * 36 : 1];
+    threadgroup bfloat sm_w[RowLL12 ? 4 * 8 * 36 : 1];
     const uint4 tile = tiles[tg.y];
-    sf_rt_moe_tile<true,false,8,true>(x, bf, sw, sb, slots, nullptr, out, sm_x, tile, tg.x, sg, lane, tid, uint2(0u, 512u));
+    sf_rt_moe_tile<true,false,Rows,!RowLL12,RowLL12>(x, bf, sw, sb, slots, nullptr, out, sm_x,
+        tile, tg.x, sg, lane, tid, uint2(0u, 512u), sm_w + (RowLL12 ? sg * 8u * 36u : 0u));
 }
+
+#define SF_LL12_UP(NAME, ROWS, RM) template [[host_name(NAME)]] \
+kernel void sf_rt_moe_up_ll12_impl<ROWS, RM>(device const bfloat*, device const bfloat*, \
+    device const uint*, device const bfloat2*, device const uint4*, device const uint*, \
+    device bfloat*, constant SfMoeParams&, uint2, uint, uint, uint);
+SF_LL12_UP("sf_rt_moe_up_ll12", 8, false)
+SF_LL12_UP("sf_rt_moe_up_row_ll12_8", 8, true)
+SF_LL12_UP("sf_rt_moe_up_row_ll12_32", 32, true)
+#undef SF_LL12_UP
 
 kernel void sf_rt_moe_up_tiled32(
     device const bfloat*  x          [[buffer(0)]],
@@ -2862,7 +2864,8 @@ kernel void sf_rt_moe_down_tiled8(
     }
 }
 
-kernel void sf_rt_moe_down_ll12(
+template<uint Rows, bool RowLL12>
+kernel void sf_rt_moe_down_ll12_impl(
     device const bfloat*  x          [[buffer(0)]],
     device const bfloat*  bf         [[buffer(1)]],
     device const uint*    sw         [[buffer(2)]],
@@ -2878,10 +2881,21 @@ kernel void sf_rt_moe_down_ll12(
     uint                  lane       [[thread_index_in_simdgroup]],
     uint                  tid        [[thread_index_in_threadgroup]]
 ) {
-    threadgroup bfloat sm_x[1];
+    threadgroup bfloat sm_x[Rows == 32u ? 32 * 36 : 1];
+    threadgroup bfloat sm_w[RowLL12 ? 4 * 8 * 36 : 1];
     const uint4 tile = tiles[tg.y];
-    sf_rt_moe_tile<false,false,8,true>(x, bf, sw, sb, slots, weights, out, sm_x, tile, tg.x, sg, lane, tid, panel);
+    sf_rt_moe_tile<false,false,Rows,!RowLL12,RowLL12>(x, bf, sw, sb, slots, weights, out, sm_x,
+        tile, tg.x, sg, lane, tid, panel, sm_w + (RowLL12 ? sg * 8u * 36u : 0u));
 }
+
+#define SF_LL12_DOWN(NAME, ROWS, RM) template [[host_name(NAME)]] \
+kernel void sf_rt_moe_down_ll12_impl<ROWS, RM>(device const bfloat*, device const bfloat*, \
+    device const uint*, device const bfloat2*, device const uint4*, device const uint*, \
+    device const float*, device bfloat*, constant SfMoeParams&, constant uint2&, uint2, uint, uint, uint);
+SF_LL12_DOWN("sf_rt_moe_down_ll12", 8, false)
+SF_LL12_DOWN("sf_rt_moe_down_row_ll12_8", 8, true)
+SF_LL12_DOWN("sf_rt_moe_down_row_ll12_32", 32, true)
+#undef SF_LL12_DOWN
 
 kernel void sf_rt_moe_down_tiled32(
     device const bfloat*  x          [[buffer(0)]],
@@ -3058,6 +3072,12 @@ SfWeightTensor view_to_weight(const sf::pack::SfTensorView& tv) {
     }
     w.dtype      = tv.dtype;
     w.flags      = tv.flags;
+    if (w.flags & pack::SF_TENSOR_FLAG_LL12_ROW) {
+        w.ll12_moe = w.data;
+        w.ll12_moe_side = w.sb;
+        w.data = {};
+        w.sb = {};
+    }
     w.group_size = tv.group_size;
     w.quant_bits = tv.quant_bits;
     w.ndim       = tv.ndim;
@@ -3152,6 +3172,7 @@ inline void bind_buf(
 // Pre-resolved PSO handle table (zero hash-map lookups in the 40-layer hot loop!)
 struct SfRuntime::PipelineCache {
     using PsoRef = __unsafe_unretained id<MTLComputePipelineState>;
+    SfRuntimeStats* stats = nullptr;
 
     SfBufferSlice dummy_buf;
 
@@ -3210,6 +3231,8 @@ struct SfRuntime::PipelineCache {
     PsoRef moe_group_down_ll12      = nil;
     PsoRef rt_moe_up_ll12           = nil;
     PsoRef rt_moe_down_ll12         = nil;
+    PsoRef rt_moe_up_row_ll12[2]   = {};
+    PsoRef rt_moe_down_row_ll12[2] = {};
     PsoRef moe_group_small        = nil;
     PsoRef moe_group_up_bf16      = nil;
     PsoRef moe_group_down_bf16    = nil;
@@ -3287,6 +3310,8 @@ bool SfRuntime::init(
     bool quantize_drafter_q4,
     std::string* out_err
 ) {
+    stats_ = {};
+    pso_cache_->stats = &stats_;
     if (!ctx_.init(ctx_cfg, out_err)) {
         return false;
     }
@@ -3316,6 +3341,24 @@ bool SfRuntime::init(
         }
     }
 
+    const bool compact = loader_.header().version == pack::kSfPackVersionV2;
+    uint64_t mapped = loader_.metal_buffer().length;
+    if (loader_.draft_metal_buffer() != loader_.metal_buffer()) mapped += loader_.draft_metal_buffer().length;
+    auto account = [&]() {
+        const auto& sb = ctx_.state_buffers();
+        stats_.kv_pool_bytes = sb.qsa_k.nbytes + sb.qsa_v.nbytes + sb.qsa_idx_blk.nbytes + sb.qsa_idx_raw.nbytes;
+        stats_.scratch_bytes = ctx_.scratch().total_bytes;
+        stats_.metal_allocated_bytes = mapped + ctx_.total_allocated_bytes();
+        stats_.metal_current_allocated_bytes = ctx_.device().currentAllocatedSize;
+        if (compact && std::max(stats_.metal_allocated_bytes, stats_.metal_current_allocated_bytes)
+                            + (8ULL << 30) > ctx_.device().recommendedMaxWorkingSetSize) {
+            if (out_err) *out_err = "SFPACK02 exceeds Metal working set with 8 GiB reserve. Reduce --kv-pool-tokens";
+            return false;
+        }
+        return true;
+    };
+    if (!account()) return false;
+
     if (loader_.metal_buffer() != nil) {
         if (!ctx_.register_external_buffer(loader_.metal_buffer(), out_err)) return false;
     }
@@ -3334,6 +3377,11 @@ bool SfRuntime::init(
     if (!prepare_bf16_projections(out_err)) return false;
     ll12_verify_ = false;
     if (!prepare_bf16_lossless(out_err)) return false;
+    if (compact && !ll12_verify_) {
+        if (out_err) *out_err = "SFPACK02 requires LL12 and all shared/dense overlays. Check memory and SF_DISABLE_LL12";
+        return false;
+    }
+    if (!account()) return false;
     draft_head_ = weights_.lm_head;
     draft_head_.ll12 = {};
     draft_head_.ll12_packed = {};
@@ -3352,6 +3400,7 @@ bool SfRuntime::init(
         if (out_err) *out_err = "Could not initialize Q4 draft head";
         return false;
     }
+    if (!account()) return false;
     head.dtype = pack::SF_DTYPE_Q4_AFFINE;
     head.quant_bits = 4;
     head.group_size = 64;
@@ -3450,6 +3499,7 @@ bool SfRuntime::prepare_bf16_lossless(std::string* out_err) {
         std::memset(cursors.host_ptr, 0, cursors.nbytes);
         auto slab = ctx_.alloc_buffer(bytes, false, label);
         if (!slab.valid()) return true;
+        stats_.ll12_resident_bytes += slab.nbytes;
         if (!ctx_.commit_residency(out_err)) return false;
         auto cb = ctx_.new_command_buffer();
         auto enc = [cb computeCommandEncoder];
@@ -3514,6 +3564,14 @@ bool SfRuntime::prepare_bf16_lossless(std::string* out_err) {
     for (bool wide : {false, true}) {
         jobs.clear();
         auto expert = [&](SfWeightTensor& w) {
+            if (w.flags & pack::SF_TENSOR_FLAG_LL12_ROW) {
+                if (!wide) {
+                    const uint64_t bytes = w.ll12_moe.nbytes + w.ll12_moe_side.nbytes;
+                    stats_.ll12_routed_bytes += bytes;
+                    stats_.ll12_resident_bytes += bytes;
+                }
+                return;
+            }
             if (!w.valid() || w.quant_bits != 16u || (w.ndim != 2u && w.ndim != 3u)) return;
             uint64_t n = w.shape[0] * w.shape[1] * 2 * (w.ndim == 3u ? w.shape[2] : 1);
             if (n % 16384 || n > (1ULL << 31)) return;
@@ -3531,8 +3589,9 @@ bool SfRuntime::prepare_bf16_lossless(std::string* out_err) {
         }
         if (!submit("sf_pack_moe_ll12", wide ? "ll12_moe_wide" : "ll12_moe")) return false;
     }
-    // Partial overlays are safe, but use the raw planner prior unless all
-    // three allocations succeeded and the expert escape lists fit.
+    // SFPACK02 has a single routed layout for all batch sizes. Legacy packs
+    // may use the raw planner if an optional overlay did not fit.
+    const bool compact = loader_.header().version == pack::kSfPackVersionV2;
     ll12_verify_ = weights_.lm_head.ll12.valid() && weights_.lm_head.ll12_packed.valid();
     for (const auto& l : weights_.layers) {
         const auto& moe = l.moe;
@@ -3540,7 +3599,9 @@ bool SfRuntime::prepare_bf16_lossless(std::string* out_err) {
         ll12_verify_ &= in.ll12.valid() && in.ll12_packed.valid() &&
             moe.experts_gate_up.ll12_moe.valid() && moe.experts_down.ll12_moe.valid() &&
             moe.shared_gate_up.ll12_moe.valid() && moe.shared_down.ll12_moe.valid() &&
-            moe.experts_gate_up.ll12_moe_wide.valid() && moe.experts_down.ll12_moe_wide.valid();
+            moe.experts_gate_up.ll12_moe_side.valid() && moe.experts_down.ll12_moe_side.valid() &&
+            moe.shared_gate_up.ll12_moe_side.valid() && moe.shared_down.ll12_moe_side.valid() &&
+            (compact || (moe.experts_gate_up.ll12_moe_wide.valid() && moe.experts_down.ll12_moe_wide.valid()));
     }
     return true;
 }
@@ -3572,7 +3633,13 @@ bool SfRuntime::bind_all_weights(std::string* out_err) {
     weights_.lm_head       = req(-1, SF_ROLE_LM_HEAD,           "lm_head",           &ok);
 
     // Layer-1 PLE
-    weights_.ple.shard      = req(1, SF_ROLE_PLE_SHARD,      "ple.shard",      &ok);
+    const auto& ple = loader_.get(1, SF_ROLE_PLE_SHARD);
+    if (ple.flags & SF_TENSOR_FLAG_EXTERNAL_PLE) {
+        if (!ple_host_.open(ple.host_data, ple.data_nbytes, out_err)) return false;
+        weights_.ple.shard.flags = ple.flags;
+    } else {
+        weights_.ple.shard = req(1, SF_ROLE_PLE_SHARD, "ple.shard", &ok);
+    }
     weights_.ple.key_proj   = req(1, SF_ROLE_PLE_KEY_PROJ,   "ple.key_proj",   &ok);
     weights_.ple.val_proj   = req(1, SF_ROLE_PLE_VAL_PROJ,   "ple.val_proj",   &ok);
     weights_.ple.norm_key   = req(1, SF_ROLE_PLE_NORM_KEY,   "ple.norm_key",   &ok);
@@ -3808,6 +3875,10 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.moe_group_down_ll12      = fetch("sf_moe_group_down_ll12", true);
     pc.rt_moe_up_ll12           = fetch("sf_rt_moe_up_ll12", true);
     pc.rt_moe_down_ll12         = fetch("sf_rt_moe_down_ll12", true);
+    pc.rt_moe_up_row_ll12[0]   = fetch("sf_rt_moe_up_row_ll12_8", true);
+    pc.rt_moe_up_row_ll12[1]   = fetch("sf_rt_moe_up_row_ll12_32", true);
+    pc.rt_moe_down_row_ll12[0] = fetch("sf_rt_moe_down_row_ll12_8", true);
+    pc.rt_moe_down_row_ll12[1] = fetch("sf_rt_moe_down_row_ll12_32", true);
     pc.moe_group_small        = fetch("sf_moe_group_small", true);
     pc.moe_group_up_bf16      = fetch("sf_moe_group_up_bf16", true);
     pc.moe_group_down_bf16    = fetch("sf_moe_group_down_bf16", true);
@@ -3874,6 +3945,19 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     }
     pc.dflash_cand_sel      = fetch("sf_df_edges",              weights_.dflash.loaded);
 
+    auto fits = [](id<MTLComputePipelineState> pso, NSUInteger n) {
+        return pso && pso.threadExecutionWidth == 32 && pso.maxTotalThreadsPerThreadgroup >= n;
+    };
+    if (!fits(pc.moe_ll12_up_select, 128) || !fits(pc.moe_ll12_down_parallel9, 288) ||
+        !fits(pc.moe_group_up_ll12, 128) || !fits(pc.moe_group_down_ll12, 128) ||
+        !fits(pc.rt_moe_up_row_ll12[0], 128) || !fits(pc.rt_moe_up_row_ll12[1], 128) ||
+        !fits(pc.rt_moe_down_row_ll12[0], 128) || !fits(pc.rt_moe_down_row_ll12[1], 128) ||
+        !fits(pc.moe_group_small, 512) || !fits(pc.qsa_select_blocks, 512) ||
+        (weights_.dflash.loaded && (!fits(pc.dflash_extract_top16, 1024) ||
+          !fits(pc.dflash_cand_sel, 512) || (pc.df_edges32 && !fits(pc.df_edges32, 512))))) {
+        if (out_err && out_err->empty()) *out_err = "Unsupported SIMD width or Metal pipeline threadgroup limit";
+        return false;
+    }
     return (out_err == nullptr || out_err->empty());
 }
 
@@ -3979,7 +4063,8 @@ void SfRuntime::restore_recurrent_snapshot(
     slot.dflash_valid_from = snap->ctx_len == snap->seq_len
         ? std::max(0, snap->seq_len - kDFlashMaxContextRing) : snap->seq_len;
     slot.last_h8192  = snap->last_h8192;
-    slot.hybrid_mtp_len = slot.hybrid_mtp_len >= 0 && snap->hybrid_mtp_ready ? snap->seq_len - 1 : -1;
+    slot.hybrid_mtp_len = slot.hybrid_mtp_len >= 0 && snap->can_resume_mtp(slot.committed_len)
+        ? snap->seq_len - 1 : -1;
 
     const size_t gdn_elems = static_cast<size_t>(lay.gdn_state_f32_bytes_per_slot() / sizeof(float));
     float* gdn_dst = reinterpret_cast<float*>(
@@ -4402,26 +4487,30 @@ static void encode_ple_layer1_impl(
                                            : (inplace ? 0x80000000u : 0u);
     SfPleParams pp{M, (ple_w.shard.quant_bits == 4u) ? 1u : 0u, kRmsNormEps, pad0};
 
-    [enc setComputePipelineState:pc.ple_gather];
-    bind_buf(enc, tok_slice,          pc.dummy_buf, 0);
-    bind_buf(enc, meta_slice,         pc.dummy_buf, 1);
-    bind_buf(enc, ple_w.shard.data,   pc.dummy_buf, 2);
-    bind_buf(enc, ple_w.shard.sb,     pc.dummy_buf, 3);
-    bind_buf(enc, sc.ple_multipliers, pc.dummy_buf, 4);
-    bind_buf(enc, sc.ple_vocab_sizes, pc.dummy_buf, 5);
-    bind_buf(enc, sc.ple_offsets,     pc.dummy_buf, 6);
-    bind_buf(enc, sc.x_mixed,         pc.dummy_buf, 7);
-    [enc setBytes:&pp length:sizeof(pp) atIndex:8];
-    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    const bool host = (ple_w.shard.flags & pack::SF_TENSOR_FLAG_EXTERNAL_PLE) != 0;
+    if (!host) {
+        [enc setComputePipelineState:pc.ple_gather];
+        bind_buf(enc, tok_slice,          pc.dummy_buf, 0);
+        bind_buf(enc, meta_slice,         pc.dummy_buf, 1);
+        bind_buf(enc, ple_w.shard.data,   pc.dummy_buf, 2);
+        bind_buf(enc, ple_w.shard.sb,     pc.dummy_buf, 3);
+        bind_buf(enc, sc.ple_multipliers, pc.dummy_buf, 4);
+        bind_buf(enc, sc.ple_vocab_sizes, pc.dummy_buf, 5);
+        bind_buf(enc, sc.ple_offsets,     pc.dummy_buf, 6);
+        bind_buf(enc, sc.x_mixed,         pc.dummy_buf, 7);
+        [enc setBytes:&pp length:sizeof(pp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    buffer_barrier(enc);
-    encode_qmm_impl(enc, pc, sc.x_mixed, ple_w.key_proj, sc.ple_tmp_8192, M);
+        buffer_barrier(enc);
+    }
+    const auto& input = host ? sc.ple_input_bf16 : sc.x_mixed;
+    encode_qmm_impl(enc, pc, input, ple_w.key_proj, sc.ple_tmp_8192, M);
     const auto& value = ple_w.val_proj;
     if (M > kQmmRowMajorMaxDecodeM && M <= kQmmRegDirectMaxM && value.has_swizzle() &&
         value.quant_bits == 4u && value.group_size == 64u) {
         SfQmmParams vp{M, kHiddenSize, kHiddenSize, 64u, 4u, 0u, kHiddenSize, kHiddenSize};
         [enc setComputePipelineState:pc.ple_value_q4];
-        bind_buf(enc, sc.x_mixed,     pc.dummy_buf, 0);
+        bind_buf(enc, input,     pc.dummy_buf, 0);
         bind_buf(enc, value.swizzled, pc.dummy_buf, 1);
         bind_buf(enc, value.sb,       pc.dummy_buf, 2);
         bind_buf(enc, sc.branch_out,  pc.dummy_buf, 3);
@@ -4429,7 +4518,7 @@ static void encode_ple_layer1_impl(
         [enc dispatchThreadgroups:MTLSizeMake(kHiddenSize / 64u, (M + 15u) / 16u, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
-        encode_qmm_impl(enc, pc, sc.x_mixed, value, sc.branch_out, M);
+        encode_qmm_impl(enc, pc, input, value, sc.branch_out, M);
     }
 
     buffer_barrier(enc);
@@ -4812,8 +4901,14 @@ static void encode_moe_layer_impl(
     const SfBufferSlice& x_slice,
     const SfMoeWeights& moe_w,
     const SfBufferSlice& out_slice,
-    uint32_t M
+    uint32_t M,
+    bool target_layer = true
 ) {
+    // The loader validates the two compact matrices and the runtime prepares
+    // exact shared-expert overlays before first dispatch. Compact experts do
+    // not have a raw fallback, even on prefill tails or multi-slot batches.
+    const bool row_ll12 = (moe_w.experts_gate_up.flags & pack::SF_TENSOR_FLAG_LL12_ROW) != 0;
+    auto* stats = target_layer ? pc.stats : nullptr;
     const uint32_t exp_bits = moe_w.experts_gate_up.quant_bits |
                               (moe_w.experts_gate_up.has_swizzle() ? 0x80000000u : 0u);
     SfMoeParams mp_router{
@@ -4852,14 +4947,18 @@ static void encode_moe_layer_impl(
             moe_w.shared_gate_up.quant_bits == 4u && moe_w.shared_gate_up.group_size == 64u &&
             moe_w.shared_down.quant_bits == 4u && moe_w.shared_down.group_size == 64u;
         // A short hybrid draft can use the fused BF16 router for its last MTP row.
-        const bool bf16_select = pc.single_bf16 && split_router &&
-            moe_w.experts_gate_up.quant_bits == 16u && moe_w.shared_gate_up.quant_bits == 16u;
-        // Beyond six rows, repeated decoding costs more than the saved reads.
-        const bool ll12 = bf16_select && M <= 6u &&
+        const bool bf16_select = row_ll12 || (pc.single_bf16 && split_router &&
+            moe_w.experts_gate_up.quant_bits == 16u && moe_w.shared_gate_up.quant_bits == 16u);
+        // The six-row heuristic applies only to optional v1 overlays.
+        const bool ll12 = row_ll12 || (bf16_select && M <= 6u &&
             moe_w.experts_gate_up.ll12_moe.valid() && moe_w.experts_gate_up.ll12_moe_side.valid() &&
             moe_w.experts_down.ll12_moe.valid() && moe_w.experts_down.ll12_moe_side.valid() &&
             moe_w.shared_gate_up.ll12_moe.valid() && moe_w.shared_gate_up.ll12_moe_side.valid() &&
-            moe_w.shared_down.ll12_moe.valid() && moe_w.shared_down.ll12_moe_side.valid();
+            moe_w.shared_down.ll12_moe.valid() && moe_w.shared_down.ll12_moe_side.valid());
+        if (stats && moe_w.experts_gate_up.quant_bits == 16u) {
+            if (ll12) stats->ll12_direct_dispatches += 2;
+            else stats->bf16_fallback_dispatches += 2;
+        }
         if (q4_decode || bf16_select) {
             encode_qmm_impl(enc, pc, x_slice, moe_w.router_gate, sc.moe_router_logits, M, kQmmFlagOutF32);
         } else if (split_router) {
@@ -5003,11 +5102,15 @@ static void encode_moe_layer_impl(
         [enc dispatchThreadgroups:MTLSizeMake(panel[1] / 512u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     };
     if (grouped) {
-        // For single-stream verification use the exact group count produced
-        // by the router. The two indirect grids occupy 16 bytes each.
+        // Compact and single-stream verification use the router's exact
+        // group count. The two indirect grids occupy 16 bytes each.
         auto project = [&](bool is_up) {
             const auto& w = is_up ? up : down;
-            const bool ll12 = pc.single_bf16 && w.ll12_moe.valid() && w.ll12_moe_side.valid();
+            const bool ll12 = row_ll12 || (pc.single_bf16 && w.ll12_moe.valid() && w.ll12_moe_side.valid());
+            if (stats) {
+                if (ll12) ++stats->ll12_group_dispatches;
+                else ++stats->bf16_fallback_dispatches;
+            }
             [enc setComputePipelineState:ll12 ? (is_up ? pc.moe_group_up_ll12 : pc.moe_group_down_ll12)
                                               : (is_up ? pc.moe_group_up_bf16 : pc.moe_group_down_bf16)];
             bind_buf(enc, is_up ? x_slice : sc.moe_swiglu_mid, pc.dummy_buf, 0);
@@ -5016,7 +5119,7 @@ static void encode_moe_layer_impl(
             bind_buf(enc, sc.moe_gate_up_mid, pc.dummy_buf, 2);
             bind_buf(enc, is_up ? sc.moe_swiglu_mid : sc.moe_down_tmp, pc.dummy_buf, 3);
             if (!is_up) bind_buf(enc, sc.moe_topk_weights, pc.dummy_buf, 4);
-            if (pc.single_bf16) {
+            if (row_ll12 || pc.single_bf16) {
                 [enc dispatchThreadgroupsWithIndirectBuffer:sc.moe_indirect_args.buffer
                     indirectBufferOffset:sc.moe_indirect_args.offset + (is_up ? 0u : 16u)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -5055,15 +5158,26 @@ static void encode_moe_layer_impl(
     }
 
     buffer_barrier(enc);
-    const bool ll12_wide = pc.single_bf16 && bf16_tiles && M >= 16u && M <= 48u &&
+    const bool ll12_wide = !row_ll12 && pc.single_bf16 && bf16_tiles && M >= 16u && M <= 48u &&
         up.ll12_moe_wide.valid() && up.ll12_moe_wide_side.valid() &&
         down.ll12_moe_wide.valid() && down.ll12_moe_wide_side.valid();
-    [enc setComputePipelineState:ll12_wide ? pc.rt_moe_up_ll12 :
+    // CSR descriptors and grid sizes use the same crossover in sf_rt_moe_build_csr_tiled32.
+    const unsigned tile_index = M >= 512u ? 1u : 0u;
+    if (stats && bf16_tiles) {
+        const uint32_t dispatches = 1u + 2048u / panel_cols;
+        if (row_ll12 || ll12_wide) stats->ll12_tiled_dispatches += dispatches;
+        else stats->bf16_fallback_dispatches += dispatches;
+    }
+    auto bind_expert = [&](const SfWeightTensor& w) {
+        bind_buf(enc, row_ll12 ? w.ll12_moe : ll12_wide ? w.ll12_moe_wide : w.data, pc.dummy_buf, 1);
+        bind_buf(enc, w.has_swizzle() ? w.swizzled : (row_ll12 ? pc.dummy_buf : w.data), pc.dummy_buf, 2);
+        bind_buf(enc, row_ll12 ? w.ll12_moe_side : ll12_wide ? w.ll12_moe_wide_side : w.sb, pc.dummy_buf, 3);
+    };
+    [enc setComputePipelineState:row_ll12 ? pc.rt_moe_up_row_ll12[tile_index] :
+        ll12_wide ? pc.rt_moe_up_ll12 :
         use_tiled_moe ? (M < 512u ? pc.rt_moe_up_tiled8 : pc.rt_moe_up_tiled32) : pc.moe_up_swiglu];
     bind_buf(enc, x_slice, pc.dummy_buf, 0);
-    bind_buf(enc, ll12_wide ? up.ll12_moe_wide : up.data, pc.dummy_buf, 1);
-    bind_buf(enc, moe_w.experts_gate_up.has_swizzle() ? moe_w.experts_gate_up.swizzled : moe_w.experts_gate_up.data, pc.dummy_buf, 2);
-    bind_buf(enc, ll12_wide ? up.ll12_moe_wide_side : up.sb,   pc.dummy_buf, 3);
+    bind_expert(up);
     bind_buf(enc, tile_ids,                   pc.dummy_buf, 4);
     bind_buf(enc, sc.moe_csr_offsets,         pc.dummy_buf, 5);
     bind_buf(enc, sc.moe_csr_row_indices,     pc.dummy_buf, 6);
@@ -5076,12 +5190,11 @@ static void encode_moe_layer_impl(
 
     for (uint32_t base_col = 0; base_col < 2048u; base_col += panel_cols) {
         buffer_barrier(enc);
-        [enc setComputePipelineState:ll12_wide ? pc.rt_moe_down_ll12 :
+        [enc setComputePipelineState:row_ll12 ? pc.rt_moe_down_row_ll12[tile_index] :
+            ll12_wide ? pc.rt_moe_down_ll12 :
             use_tiled_moe ? (M < 512u ? pc.rt_moe_down_tiled8 : pc.rt_moe_down_tiled32) : pc.moe_down_accum];
         bind_buf(enc, sc.moe_swiglu_mid,       pc.dummy_buf, 0);
-        bind_buf(enc, ll12_wide ? down.ll12_moe_wide : down.data, pc.dummy_buf, 1);
-        bind_buf(enc, moe_w.experts_down.has_swizzle() ? moe_w.experts_down.swizzled : moe_w.experts_down.data, pc.dummy_buf, 2);
-        bind_buf(enc, ll12_wide ? down.ll12_moe_wide_side : down.sb,   pc.dummy_buf, 3);
+        bind_expert(down);
         bind_buf(enc, tile_ids,                pc.dummy_buf, 4);
         bind_buf(enc, sc.moe_csr_offsets,      pc.dummy_buf, 5);
         bind_buf(enc, sc.moe_csr_expert_ids,   pc.dummy_buf, 6);
@@ -5394,7 +5507,7 @@ static void encode_mtp_forward_impl(
         encode_hc_pre_impl(enc, pc, sc, last, ml.mlp_hc, sc.x_mixed, sc.hc_inj_w, 1u, true);
     }
     if (stage == MtpStage::All || stage == MtpStage::Experts) {
-        encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, ml.moe, sc.branch_out, 1u);
+        encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, ml.moe, sc.branch_out, 1u, /*target_layer=*/false);
     }
     if (stage == MtpStage::All || stage == MtpStage::ExpertsOut) {
         encode_hc_post_impl(enc, pc, last, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, 1u, 0xFFFFFFFFu);
@@ -5505,6 +5618,7 @@ bool SfRuntime::run_prefill_chunk(
             cur_ple.push(t);
         }
         sc.commit_slot_ids.as<int32_t>()[0] = slot.slot_id;
+        auto ple_work = ple_host_.start(tok_dst, meta_dst, M, sc.ple_input_bf16.as<uint16_t>(), true);
 
         // Determine if any tokens in this chunk fall inside DFlash2's sliding-2048 tail of the prompt
         const bool capture_df = weights_.dflash.loaded &&
@@ -5634,6 +5748,26 @@ bool SfRuntime::run_prefill_chunk(
 
         [enc endEncoding];
 
+        if (ple_host_.active()) {
+            const auto before = std::chrono::steady_clock::now();
+            stats_.ple_host_gather_us += ple_work.finish();
+            stats_.ple_wait_before_commit_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - before).count();
+            stats_.ple_rows += M;
+            if (ple_work.prefetched) stats_.ple_prefetched_rows += M;
+            // Snapshot the next chunk, overlapping random file reads with this GPU pass.
+            if (end_pos < slot.prompt_len && size_t(slot.prompt_len) <= slot.tokens.size()) {
+                // Match the engine's document-checkpoint split. Reading past
+                // that split would fetch the final suffix twice.
+                int32_t next_end = slot.prompt_len;
+                if (next_end >= 128) {
+                    const int32_t split = (next_end - 32) / kKvPageTokens * kKvPageTokens;
+                    if (split > end_pos) next_end = split;
+                }
+                const auto next = std::min<uint32_t>(next_end - end_pos, ctx_.config().prefill_chunk_size);
+                ple_host_.prefetch(slot.tokens.data() + end_pos, next, cur_ple.prev1, cur_ple.prev2);
+            }
+        }
         double gpu_ms = 0.0;
         if (!ctx_.submit_and_wait(cb, &gpu_ms, out_err)) {
             return false;
@@ -5655,11 +5789,11 @@ bool SfRuntime::run_prefill_chunk(
             kHcHiddenSize * sizeof(uint16_t)
         );
 
-        // Prime only a contiguous MTP prefix. Never guess missing history
-        // when a target-only checkpoint was reused for a hybrid request.
+        // Standalone and hybrid MTP share the same prefix invariant.
+        if (start_pos == 0 && slot.spec_mode == SF_SPEC_MTP) slot.hybrid_mtp_len = 0;
         if (slot.hybrid_mtp_len != std::max(0, start_pos - 1) ||
             (start_pos && prev_h8192.size() != kHcHiddenSize)) slot.hybrid_mtp_len = -1;
-        if (weights_.mtp.loaded && (slot.spec_mode == SF_SPEC_MTP || slot.hybrid_mtp_len >= 0)) {
+        if (weights_.mtp.loaded && slot.hybrid_mtp_len >= 0) {
             const bool has_bridge = (start_pos > 0 && prev_h8192.size() == kHcHiddenSize);
             const uint32_t mtp_m  = (has_bridge ? 1u : 0u) + ((M > 1u) ? (M - 1u) : 0u);
             if (mtp_m > 0u && mtp_m <= sc.max_m) {
@@ -5829,6 +5963,7 @@ bool SfRuntime::run_verify_forward(
             all_chains &= linear;
             total_M += m_slot;
         }
+        auto ple_work = ple_host_.start(tok_dst, meta_dst, total_M, sc.ple_input_bf16.as<uint16_t>(), false);
 
         id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
         if (cb == nil) {
@@ -6021,11 +6156,20 @@ bool SfRuntime::run_verify_forward(
 
         [enc endEncoding];
 
+        if (ple_host_.active()) {
+            const auto before = std::chrono::steady_clock::now();
+            stats_.ple_host_gather_us += ple_work.finish();
+            stats_.ple_wait_before_commit_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - before).count();
+            stats_.ple_rows += total_M;
+        }
         double gpu_ms = 0.0;
         if (!ctx_.submit_and_wait(cb, &gpu_ms, out_err)) {
             return false;
         }
 
+        stats_.max_verify_slots = std::max<uint64_t>(stats_.max_verify_slots, tasks.size());
+        stats_.max_verify_rows = std::max<uint64_t>(stats_.max_verify_rows, total_M);
         out_batch->verify_gpu_ms = gpu_ms;
         out_batch->target_winners.assign(num_seqs, {});
         out_batch->target_alt_winners.assign(num_seqs, {});
@@ -6757,6 +6901,11 @@ bool SfRuntime::commit_and_draft_batch(
 
             const uint32_t mtp_m = stage_mtp_rows(ct, sc);
             if (mtp_m > 0u) {
+                if (sl.hybrid_mtp_len != sl.committed_len - static_cast<int32_t>(mtp_m)) {
+                    // Missing rows cannot be synthesized from the final hidden state.
+                    sl.hybrid_mtp_len = -1;
+                    continue;
+                }
                 id<MTLCommandBuffer> mcb = ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> menc = [mcb computeCommandEncoder];
                 encode_mtp_forward_impl(
@@ -6770,6 +6919,7 @@ bool SfRuntime::commit_and_draft_batch(
                 double m_ms = 0.0;
                 if (!ctx_.submit_and_wait(mcb, &m_ms, out_err)) return false;
                 total_ms += m_ms;
+                sl.hybrid_mtp_len = sl.committed_len;
 
                 if (out_drafts) {
                     auto& prop = (*out_drafts)[ci];

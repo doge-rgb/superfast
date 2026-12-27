@@ -26,7 +26,8 @@
 //    gates g = exp(-exp(A_log) * softplus(a + dt_bias)), beta = sigmoid(b).
 //    Supports slot conv-ring + `SfTokenRowMeta.parent_row` tree history AND contiguous
 //    prefill chunks (`params.mode == 3`, `params.pad2 = slot_id`).
-//    Updates `gdn_conv_pool` directly when `params.mode == 0` (single decode) or `mode == 3`!
+//    Only mode 0 updates gdn_conv_pool directly. Contiguous prefill must
+//    dispatch sf_rt_gdn_conv_contig after all rows have read their history.
 //      Grid:        threadgroups = (64, M, 1), threads_per_threadgroup = (128, 1, 1)
 //                   (each 128-thread TG = 4 SIMD-groups processes 1 head of 128 channels;
 //                    gid.x: 0..15 -> q[hk], 16..31 -> k[hk], 32..63 -> v[hv] + gates!)
@@ -114,6 +115,43 @@ SF_INLINE ulong sf_gdn_state_offset(uint slot_id, uint layer_ord, uint hv) {
 
 SF_INLINE ulong sf_gdn_conv_base(uint slot_id, uint layer_ord) {
     return ((ulong(slot_id) * ulong(kGdnNumLayersConst) + ulong(layer_ord)) * 3ul) * ulong(kGdnConvDim);
+}
+
+// A separate dispatch prevents the tail row from overwriting history
+// while threadgroups for the first three rows are still reading it.
+struct SfRtGdnConvCfg {
+    uint slot_id;
+    uint layer_ord;
+    uint L;
+    uint ld_qkv;
+};
+
+kernel void sf_rt_gdn_conv_contig(
+    const device bfloat*   qkv_in        [[buffer(0)]],
+    device bfloat*         gdn_conv_pool [[buffer(1)]],
+    constant SfRtGdnConvCfg& cfg         [[buffer(2)]],
+    uint                   tg_x          [[threadgroup_position_in_grid]],
+    uint                   tid           [[thread_index_in_threadgroup]]
+) {
+    const uint c = tg_x * 256u + tid;
+    if (c >= 8192u || cfg.L == 0u) return;
+
+    const ulong cs_base = sf_gdn_conv_base(cfg.slot_id, cfg.layer_ord);
+    const ulong ld      = (cfg.ld_qkv > 0u) ? ulong(cfg.ld_qkv) : 8192ul;
+
+    bfloat new_cs[3];
+    for (uint s = 0u; s < 3u; ++s) {
+        const uint hist_idx = cfg.L + s;
+        if (hist_idx < 3u) {
+            new_cs[s] = gdn_conv_pool[cs_base + ulong(hist_idx) * 8192ul + ulong(c)];
+        } else {
+            const uint row = hist_idx - 3u;
+            new_cs[s] = qkv_in[ulong(row) * ld + ulong(c)];
+        }
+    }
+    gdn_conv_pool[cs_base + 0ul * 8192ul + ulong(c)] = new_cs[0];
+    gdn_conv_pool[cs_base + 1ul * 8192ul + ulong(c)] = new_cs[1];
+    gdn_conv_pool[cs_base + 2ul * 8192ul + ulong(c)] = new_cs[2];
 }
 
 // ============================================================================
@@ -206,8 +244,7 @@ kernel void sf_gdn_prep(
     const float  act_f  = float(act_bf);
 
     // Direct conv_state update for single-token non-spec decode (mode == 0)
-    // and contiguous prefill chunk end (mode == 3, written once by m == M - 1)
-    if (params.mode == 0u || (params.mode == 3u && m + 1u == params.M)) {
+    if (params.mode == 0u) {
         const ulong cs_base = sf_gdn_conv_base(slot_id, params.layer_ord);
         gdn_conv_pool[cs_base + 0ul * ulong(kGdnConvDim) + ulong(ch)] = xm2_bf;
         gdn_conv_pool[cs_base + 1ul * ulong(kGdnConvDim) + ulong(ch)] = xm1_bf;

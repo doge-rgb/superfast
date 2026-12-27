@@ -11,6 +11,7 @@
 #include "sf_spec.hpp"
 #include "sf_state.hpp"
 #include "sf_metal_ctx.h"
+#include "sf_ple_host.h"
 #include "pack/sf_mmap_loader.h"
 
 #include <array>
@@ -39,7 +40,10 @@ struct SfWeightTensor {
     uint32_t          ndim       = 0u;
     uint64_t          shape[4]   = {0ULL, 0ULL, 0ULL, 0ULL};
 
-    bool valid() const noexcept { return data.valid(); }
+    bool valid() const noexcept {
+        return (flags & pack::SF_TENSOR_FLAG_LL12_ROW)
+            ? ll12_moe.valid() && ll12_moe_side.valid() : data.valid();
+    }
     bool has_swizzle() const noexcept { return swizzled.valid(); }
     bool is_quantized() const noexcept {
         return dtype == sf::pack::SF_DTYPE_Q4_AFFINE || dtype == sf::pack::SF_DTYPE_Q8_AFFINE;
@@ -218,7 +222,18 @@ struct SfSlotCommitTask {
     std::vector<std::pair<int32_t, int32_t>> anchor_cow;
 };
 
+struct SfRuntimeStats {
+    uint64_t ll12_direct_dispatches = 0, ll12_group_dispatches = 0, ll12_tiled_dispatches = 0;
+    uint64_t bf16_fallback_dispatches = 0;
+    uint64_t ple_host_gather_us = 0, ple_wait_before_commit_us = 0, ple_rows = 0;
+    uint64_t ll12_resident_bytes = 0, metal_allocated_bytes = 0;
+    uint64_t metal_current_allocated_bytes = 0, kv_pool_bytes = 0, scratch_bytes = 0;
+    uint64_t max_verify_slots = 0, max_verify_rows = 0, ple_prefetched_rows = 0, ll12_routed_bytes = 0;
+};
+
 class SfRuntime {
+    friend struct SfMoETestAccess;
+    SfRuntimeStats stats_{};
 public:
     SfRuntime();
     ~SfRuntime();
@@ -246,6 +261,7 @@ public:
     bool has_dflash2() const noexcept { return weights_.dflash.loaded; }
     bool has_g15d_swizzle() const noexcept { return loader_.has_g15d_swizzle(); }
     bool is_quant_affine() const noexcept { return loader_.is_quant_affine(); }
+    const SfRuntimeStats& stats() const noexcept { return stats_; }
     bool has_ll12_verify() const noexcept { return ll12_verify_; }
     bool is_full_bf16() const noexcept { return loader_.is_full_bf16(); }
     uint64_t target_bytes_mapped() const noexcept { return loader_.target_mapped_bytes(); }
@@ -327,6 +343,7 @@ private:
 
     SfMetalContext           ctx_;
     sf::pack::SfMmapLoader   loader_;
+    SfPleHost                ple_host_;
     SfModelWeights           weights_{};
     SfWeightTensor           draft_head_{};
     bool                     ll12_verify_ = false;

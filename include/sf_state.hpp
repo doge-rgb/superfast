@@ -96,6 +96,10 @@ struct SfGpuStatePoolLayout {
 // ============================================================================
 // 2. Refcounted Copy-on-Write 64-Token QSA KV Page Allocator
 // ============================================================================
+inline constexpr uint32_t kv_pages_for_tokens(uint32_t tokens) noexcept {
+    return tokens / kKvPageTokens + (tokens % kKvPageTokens != 0);
+}
+
 class SfKvPageAllocator {
 public:
     explicit SfKvPageAllocator(uint32_t total_pages = 8192u) {
@@ -187,7 +191,7 @@ struct SfSlotState {
     int32_t  prefill_cursor  = 0;   // < prompt_len while chunked prefill is in progress
     int32_t  prompt_len      = 0;
     int32_t  dflash_valid_from = 0; // first position of contiguous draft KV coverage
-    // The MTP row at p consumes (H[p], token[p+1]). A prompt checkpoint
+    // Both standalone and hybrid MTP consume (H[p], token[p+1]). A prompt checkpoint
     // therefore covers one fewer MTP row than target rows. -1 disables it.
     int32_t  hybrid_mtp_len  = -1;
     int32_t  emitted_count   = 0;
@@ -229,6 +233,18 @@ struct SfSlotState {
         accept_rate_ema = 0.70f;
     }
 
+    uint32_t additional_pages_for_append(int32_t target_len, const SfKvPageAllocator& alloc,
+                                         bool write_previous = false) const noexcept {
+        if (target_len <= 0) return 0;
+        const uint32_t needed = kv_pages_for_tokens(target_len);
+        uint32_t extra = needed > page_table.size() ? needed - uint32_t(page_table.size()) : 0;
+        if (committed_len > 0 && (write_previous || committed_len % kKvPageTokens != 0)) {
+            const size_t tail = size_t(committed_len - 1) / kKvPageTokens;
+            if (tail < page_table.size() && alloc.refcount(page_table[tail]) > 1) ++extra;
+        }
+        return extra;
+    }
+
     // Ensures writable physical pages exist for appending up to `target_len` tokens,
     // performing Copy-on-Write (`out_cow_copies` pairs of `{src_page, dst_page}`) if
     // the partial tail page is currently shared with the Radix Prefix Cache!
@@ -239,6 +255,8 @@ struct SfSlotState {
         bool write_previous = false
     ) {
         if (target_len <= 0) return true;
+        // Do not leave a half-grown page table or a pending CoW on failure.
+        if (additional_pages_for_append(target_len, alloc, write_previous) > alloc.free_pages()) return false;
         // The MTP bridge writes position L-1, even when L is page-aligned.
         // A previous speculative verify can have allocated unused pages past L.
         if (committed_len > 0 && (write_previous || committed_len % kKvPageTokens != 0)) {
@@ -253,9 +271,7 @@ struct SfSlotState {
                 if (out_cow_copies) out_cow_copies->emplace_back(old_pid, new_pid);
             }
         }
-        const size_t needed_pages =
-            static_cast<size_t>((target_len + static_cast<int32_t>(kKvPageTokens) - 1) /
-                                static_cast<int32_t>(kKvPageTokens));
+        const size_t needed_pages = kv_pages_for_tokens(target_len);
         while (page_table.size() < needed_pages) {
             const int32_t pid = alloc.alloc_page();
             if (pid < 0) return false;
@@ -264,6 +280,36 @@ struct SfSlotState {
         return true;
     }
 };
+
+// Reserve complete request budgets. Verify rows are already capped by remaining
+// output tokens. Only pages strictly before the committed tail can be shared
+// for the life of a request: even an aligned tail can get an MTP bridge write.
+// Cache-only references are reclaimable before GPU work is encoded.
+inline bool kv_can_admit(uint32_t total_pages, const std::vector<SfSlotState>& slots,
+                         uint32_t request_tokens, uint32_t prefix_tokens,
+                         const std::vector<int32_t>& prefix_pages) {
+    uint64_t reserved = kv_pages_for_tokens(request_tokens);
+    if (reserved > total_pages || prefix_tokens > request_tokens) return false;
+    for (const auto& sl : slots) {
+        if (sl.active) reserved += kv_pages_for_tokens(sl.prompt_len + sl.max_tokens);
+    }
+    if (reserved <= total_pages) return true;
+    std::vector<uint8_t> seen(total_pages, 0);
+    auto credit_shared = [&](uint32_t length, const std::vector<int32_t>& pages) {
+        const auto frozen = length ? (length - 1) / kKvPageTokens : 0;
+        for (size_t i = 0; i < frozen && i < pages.size(); ++i) {
+            const uint32_t id = static_cast<uint32_t>(pages[i]);
+            if (id >= total_pages) continue;
+            if (seen[id]) --reserved;
+            seen[id] = 1;
+        }
+    };
+    for (const auto& sl : slots) {
+        if (sl.active) credit_shared(sl.committed_len, sl.page_table);
+    }
+    credit_shared(prefix_tokens, prefix_pages);
+    return reserved <= total_pages;
+}
 
 // ============================================================================
 // 5. Recurrent GDN + Conv Checkpoint & Radix Prefix Cache (`SfRadixPrefixCache`)
@@ -290,6 +336,10 @@ struct SfRecurrentSnapshot {
     int32_t               ctx_len = 0;
     uint32_t              ring_rows_saved = 0;
     std::vector<uint16_t> ctx_k, ctx_v;        // [5, ring_rows_saved, 2, 128]
+
+    bool can_resume_mtp(int32_t length) const noexcept {
+        return length > 0 && seq_len == length && hybrid_mtp_ready && last_h8192.size() == kHcHiddenSize;
+    }
 };
 
 class SfRadixPrefixCache {
@@ -384,6 +434,12 @@ public:
     }
 
     uint32_t size() const noexcept { return static_cast<uint32_t>(entries_.size()); }
+
+    // Run once before collecting a batch's CoW pairs. Eviction between
+    // allocation and encoding would let another slot recycle a source page.
+    void reclaim_for_batch(SfKvPageAllocator& alloc, uint64_t required_free) {
+        while (alloc.free_pages() < required_free && !entries_.empty()) evict_lru(alloc);
+    }
 
 private:
     struct Entry {

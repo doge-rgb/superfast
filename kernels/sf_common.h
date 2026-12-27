@@ -318,7 +318,7 @@ SF_INLINE uint4 sf_moe_ll12(device const uchar* main, device const uchar* side, 
                 out[j >> 1] += ((pair >> 8) - 125u) << (7u + (j & 1u) * 16u);
                 mask &= ~(1u << (4u * j));
             }
-        } while (mask);
+        } while (mask && k < 256u); // At most one escape per BF16 in a tile.
     }
     return out;
 }

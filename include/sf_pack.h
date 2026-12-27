@@ -1,13 +1,13 @@
 #pragma once
 // ============================================================================
-// include/sf_pack.h — Zero-Copy 16 KiB-Aligned `.sfpack` Weight Format (v1)
+// include/sf_pack.h — Zero-Copy 16 KiB-Aligned `.sfpack` Weight Format (v1 and v2)
 //
 // Supports:
 //   1. MLX 4-bit & 8-bit Affine Quantized models (`Q4_G64`, `Q4_G32`, `Q8_G64`, `Q8_G128`)
 //      such as `nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit` & `Chungulus/...-4bit`
 //   2. Full BF16 models (`OpenUncensored/Qwen4-35B-A3B-Uncensored`)
 //   3. Embedded Lightning MTP (`mtp.*`) AND companion DFlash2 drafter (`dflash2.*`)
-//   4. Zero-copy single-MTLBuffer `mmap` + `newBufferWithBytesNoCopy:` up to 348 GiB
+//   4. Zero-copy single-MTLBuffer `mmap` + `newBufferWithBytesNoCopy:` within device.maxBufferLength
 //   5. Optional Dual-View `applegpu_g15d` Register-Direct `[N/8, K/32, 32 uint32]`
 //      swizzled payload alongside canonical Row-Major `[N, K/pack uint32]`, sharing
 //      ONE interleaved `bfloat2(scale, bias)` `[N, K/G]` table (`0` scale duplication!).
@@ -32,6 +32,10 @@ namespace sf::pack {
 
 inline constexpr char     kSfPackMagic[8]   = {'S', 'F', 'P', 'A', 'C', 'K', '0', '1'};
 inline constexpr uint32_t kSfPackVersion    = 1u;
+// v2 keeps both POD sizes. Its two storage flags describe the bytes backing
+// a logical BF16 view. A v1-only loader must reject these tensors.
+inline constexpr char kSfPackMagicV2[8] = {'S', 'F', 'P', 'A', 'C', 'K', '0', '2'};
+inline constexpr uint32_t kSfPackVersionV2 = 2u;
 inline constexpr uint64_t kSfPackPageAlign  = sf::kApplePageSize;    // 16384 B (macOS arm64 VM page)
 inline constexpr uint64_t kSfTensorAlign    = sf::kTensorAlignBytes; // 256 B
 
@@ -70,6 +74,8 @@ enum SfTensorFlags : uint32_t {
     SF_TENSOR_FLAG_HAS_SWIZZLE     = 1u << 2, // `swizzled_offset` holds applegpu_g15d `[..., N/8, K/32, 32]` uint32s (Q4) or `[..., N/8, K/16, 32]` uint32s (Q8)
     SF_TENSOR_FLAG_NORM_ZERO_CTR   = 1u << 3, // RMSNorm weight uses `(1.0f + float(w))`
     SF_TENSOR_FLAG_NORM_ONE_CTR    = 1u << 4, // RMSNorm weight uses `float(w)`
+    SF_TENSOR_FLAG_LL12_ROW        = 1u << 5, // v2: main at data_offset, escape index+payload at sb_offset
+    SF_TENSOR_FLAG_EXTERNAL_PLE    = 1u << 6, // v2: UTF-8 JSON manifest at data_offset
 };
 
 // Canonical Semantic Tensor Roles (allows O(1) structured table binding without string parsing in hot path)
@@ -176,8 +182,8 @@ enum SfTensorRole : uint32_t {
 #pragma pack(push, 1)
 
 struct SfPackHeader {
-    char     magic[8];               // "SFPACK01"
-    uint32_t version;                // 1
+    char     magic[8];               // "SFPACK01" or "SFPACK02"
+    uint32_t version;                // 1 or 2
     uint32_t pack_kind;              // SfPackKind
     uint32_t flags;                  // SfPackFlags bitmask
     uint32_t default_quant_bits;     // 4, 8, or 16
@@ -185,7 +191,7 @@ struct SfPackHeader {
     uint32_t num_tensors;            // count of SfTensorDesc entries
     uint64_t table_offset;           // byte offset to SfTensorDesc[num_tensors] (immediately after header = 128)
     uint64_t data_offset;            // 16 KiB-aligned start of zero-copy payload region
-    uint64_t total_file_bytes;       // 16 KiB-aligned total file size (<= 348 GiB for 1-buffer mmap!)
+    uint64_t total_file_bytes;       // 16 KiB-aligned total file size, checked against MTLDevice.maxBufferLength
     uint64_t reserved0;              // 0 (pads header metadata to 64 B before 64 B hashes)
     uint8_t  source_sha256[32];      // SHA-256 of source config.json + index metadata
     uint8_t  table_sha256[32];       // SHA-256 over SfPackHeader[0..95] + entire SfTensorDesc table
@@ -214,7 +220,7 @@ struct SfTensorDesc {
     uint64_t swizzled_offset;        // Optional applegpu_g15d Register-Direct tile [..., N/8, K/32, 32] uint32 (Q4) or [..., N/8, K/16, 32] uint32 (Q8); 0 if absent
     uint64_t swizzled_nbytes;        // Byte length of swizzled payload (0 if absent)
 
-    uint8_t  sha256[32];             // SHA-256 over primary data bytes (fail-closed integrity verification)
+    uint8_t  sha256[32];             // SHA-256 over primary data bytes, followed by side bytes for LL12
 };
 static_assert(sizeof(SfTensorDesc) == 256, "SfTensorDesc must be exactly 256 bytes");
 

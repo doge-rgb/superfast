@@ -65,6 +65,7 @@ struct QueueInner {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TelemetrySnapshot {
     pub raw: SfMetrics,
+    pub runtime: Option<ffi::SfRuntimeMetrics>,
     pub waiting_queue_len: u32,
     pub uptime_s: f64,
 }
@@ -98,6 +99,7 @@ impl RunningEngine {
             has_pending: AtomicBool::new(false),
             telemetry: Mutex::new(TelemetrySnapshot {
                 raw: initial_metrics,
+                runtime: engine.runtime_metrics(),
                 waiting_queue_len: 0,
                 uptime_s: 0.0,
             }),
@@ -275,8 +277,10 @@ fn drain_wait_queue(
 
 fn refresh_telemetry(handle: &EngineHandle, started_at: Instant, waiting_len: usize) {
     if let Ok(raw) = handle.engine.metrics() {
+        let runtime = handle.engine.runtime_metrics();
         if let Ok(mut g) = handle.telemetry.try_lock() {
             g.raw = raw;
+            g.runtime = runtime;
             g.waiting_queue_len = waiting_len as u32;
             g.uptime_s = started_at.elapsed().as_secs_f64();
         }

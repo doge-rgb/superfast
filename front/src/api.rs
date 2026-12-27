@@ -366,6 +366,7 @@ fn handle_metrics(
     let other_accepted = m
         .draft_accepted_total
         .saturating_sub(m.dflash_accepted_total)
+        .saturating_sub(tel.runtime.map_or(0, |rt| rt.mtp_accepted_total))
         .saturating_sub(m.sam_accepted_total)
         .saturating_sub(m.copy_accepted_total);
     let radix_req_total = m.radix_cache_hits + m.radix_cache_misses;
@@ -377,11 +378,28 @@ fn handle_metrics(
     );
     let kv_usage_ratio = safe_div(m.kv_used_pages as f64, m.kv_total_pages as f64);
 
-    let mut body = String::with_capacity(1200);
+    let mut body = String::with_capacity(1800);
+    body.push('{');
+    // A missing extension means "unavailable". Publishing zeroes here would
+    // incorrectly suggest that no routed BF16 fallback was observed.
+    if let Some(rt) = tel.runtime {
+        macro_rules! counters {
+            ($($field:ident),+ $(,)?) => {
+                $(let _ = write!(body, concat!("\"", stringify!($field), "\":{},"), rt.$field);)+
+            };
+        }
+        counters!(
+            ll12_direct_dispatches, ll12_group_dispatches, ll12_tiled_dispatches,
+            bf16_fallback_dispatches, ple_host_gather_us, ple_wait_before_commit_us,
+            ple_rows, ll12_resident_bytes, metal_allocated_bytes, metal_current_allocated_bytes,
+            kv_pool_bytes, scratch_bytes, mtp_proposed_total, mtp_accepted_total,
+            mtp_prefix_resumes, mtp_prefix_fallbacks,
+            max_verify_slots, max_verify_rows, ple_prefetched_rows, ll12_routed_bytes,
+        );
+    }
     let _ = write!(
         body,
-        "{{\
-         \"engine\":{},\
+        "\"engine\":{},\
          \"model\":{},\
          \"spec_mode\":{},\
          \"uptime_s\":{:.3},\
@@ -874,15 +892,24 @@ fn clamp_max_tokens_for_prompt(
     prompt_len: u32,
     requested_max_tokens: i32,
 ) -> Result<i32, String> {
-    let max_model_len = ctx.handle.engine().info().max_model_len;
-    let max_prompt_len = max_model_len.saturating_sub(ENGINE_CONTEXT_HEADROOM_TOKENS);
+    let info = ctx.handle.engine().info();
+    let max_prompt_len = info.max_model_len.saturating_sub(ENGINE_CONTEXT_HEADROOM_TOKENS);
     if prompt_len >= max_prompt_len {
         return Err(format!(
-            "prompt is too long: {prompt_len} tokens > {max_prompt_len} maximum"
+            "prompt is too long: {prompt_len} tokens, expected fewer than {max_prompt_len}"
         ));
     }
     let avail = (max_prompt_len - prompt_len).min(i32::MAX as u32) as i32;
-    Ok(requested_max_tokens.min(avail).max(1))
+    let max_tokens = requested_max_tokens.min(avail).max(1);
+    // Reject only permanent capacity violations. Concurrent occupants and
+    // reclaimable prefix pages are handled by the engine's admission queue.
+    if prompt_len + max_tokens as u32 > info.kv_pool_tokens {
+        return Err(format!(
+            "prompt ({prompt_len}) plus max_tokens ({max_tokens}) exceeds the physical KV pool ({} tokens)",
+            info.kv_pool_tokens
+        ));
+    }
+    Ok(max_tokens)
 }
 
 fn handle_openai_chat_completions(
@@ -1106,7 +1133,6 @@ fn handle_openai_chat_completions(
     // Streaming SSE (`stream: true`)
     let mut sse = SseWriter::start(stream, req.http_11, req.keep_alive)?;
     let mut sent_role = false;
-    let mut chunk_count: u32 = 0;
     let mut finish_reason_code = ffi::SF_FINISH_STOP;
     let mut frame_buf = String::with_capacity(1024);
 
@@ -1118,7 +1144,7 @@ fn handle_openai_chat_completions(
         // Ensure single-step multi-token bursts still emit >= 2 timestamped SSE frames so
         // `bench.py`'s `(ntok - 1) / (t_last - t_first)` computes exact decode tok/s even on
         // ultra-short 1-step speculative completions!
-        if chunk_count == 0 && burst.is_finished && burst.token_ids.len() > 1 {
+        if !sent_role && burst.is_finished && burst.token_ids.len() > 1 {
             let first_sub = crate::engine_loop::StepBurst {
                 token_ids: vec![burst.token_ids[0]],
                 draft_accepted: 0,
@@ -1145,7 +1171,6 @@ fn handle_openai_chat_completions(
                         &delta.content_delta,
                     );
                     sent_role = true;
-                    chunk_count += 1;
                     sse.send_raw_sse(&frame_buf)?;
                 }
                 if delta.hit_stop_sequence {
@@ -1176,7 +1201,6 @@ fn handle_openai_chat_completions(
                 &delta.content_delta,
             );
             sent_role = true;
-            chunk_count += 1;
             sse.send_raw_sse(&frame_buf)?;
         }
 

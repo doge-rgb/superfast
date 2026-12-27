@@ -118,6 +118,7 @@ struct SfScratchArena {
     SfBufferSlice H_alt;               // [max_m, 8192] BF16 (MTP input / PLE gated [max_m, 8192])
     SfBufferSlice ple_tmp_8192;        // [max_m, 8192] BF16 (PLE keys / norm_conv)
     SfBufferSlice ple_tmp2_8192;       // [max_m, 8192] BF16 (PLE queries / conv_in)
+    SfBufferSlice ple_input_bf16;      // Host gather, independent of HC and MTP scratch
     SfBufferSlice x_mixed;             // [max_m, 2048] BF16 (HC mixed output / PLE gather emb)
     SfBufferSlice branch_out;          // [max_m, 2048] BF16 (Attn/MoE sublayer output / PLE val)
     SfBufferSlice hc_inj_w;            // [max_m, 4] float (or BF16, 16 B/row)

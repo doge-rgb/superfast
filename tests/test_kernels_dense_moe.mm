@@ -1632,6 +1632,10 @@ kernel void test_expert_unpack(device const uchar* packed [[buffer(0)]],
             NSString* traceBinPath  = @"tests/golden/layer_trace_4bit.bin";
             NSData* jData = [NSData dataWithContentsOfFile:traceJsonPath];
             NSData* bData = [NSData dataWithContentsOfFile:traceBinPath];
+            if (!bData && ![[NSFileManager defaultManager] fileExistsAtPath:traceBinPath]) {
+                std::fprintf(stderr, "[SKIP] external Q4 trace/weight tests: layer_trace_4bit.bin absent\n");
+                return std::getenv("SF_REQUIRE_Q4_TRACE") ? 1 : 0;
+            }
             assert(jData != nil && bData != nil);
             NSDictionary* rootDict = [NSJSONSerialization JSONObjectWithData:jData options:0 error:nil];
             NSDictionary* tensorsDict = rootDict[@"tensors"];

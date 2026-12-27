@@ -7,6 +7,8 @@ affine checkpoints like `Qwen4-35B-A3B-Unbound-MLX-4bit` AND full BF16 checkpoin
 like `OpenUncensored/Qwen4-35B-A3B-Uncensored`) + optional companion DFlash2
 drafter safetensors directory (`Qwen4-35B-A3B-Dflash2-Uncensored-Agent`) into a
 single 16 KiB-aligned `SFPACK01` zero-copy file matching `include/sf_pack.h`.
+With --compact-ll12, write SFPACK02 containing verified row-major LL12
+routed experts and an external manifest for the original BF16 PLE shards.
 
 Compiles an embedded C++20 + Apple CommonCrypto + pthread helper into
 `build/sf_swizzle_helper.dylib` (importing `sf::pack::swizzle_q4_matrix_g15d` and
@@ -91,6 +93,8 @@ SF_TENSOR_FLAG_SEPARATE_SB = 1 << 1
 SF_TENSOR_FLAG_HAS_SWIZZLE = 1 << 2
 SF_TENSOR_FLAG_NORM_ZERO_CTR = 1 << 3
 SF_TENSOR_FLAG_NORM_ONE_CTR = 1 << 4
+SF_TENSOR_FLAG_LL12_ROW = 1 << 5
+SF_TENSOR_FLAG_EXTERNAL_PLE = 1 << 6
 
 # SfTensorRole (exact enum ordinals from `include/sf_pack.h`)
 ROLE_NAMES = [
@@ -206,6 +210,7 @@ JOB_RAW_CONCAT = 1
 JOB_AFFINE_2D_CONCAT = 2
 JOB_MOE_3D = 3
 JOB_QUANT_BF16_TO_Q4_2D_CONCAT = 4
+JOB_LL12 = 5
 
 
 def align_up(v: int, a: int) -> int:
@@ -225,6 +230,7 @@ def can_swizzle_q8(n: int, k: int) -> bool:
 # ============================================================================
 CPP_HELPER_SOURCE = r"""
 #include "sf_pack.h"
+#include "sf_ll12_codec.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
@@ -259,6 +265,7 @@ enum JobKind : uint32_t {
     JOB_AFFINE_2D_CONCAT           = 2,
     JOB_MOE_3D                     = 3,
     JOB_QUANT_BF16_TO_Q4_2D_CONCAT = 4,
+    JOB_LL12                       = 5,
 };
 
 struct SrcSlice {
@@ -368,7 +375,8 @@ static void interleave_sb_block(
     }
 }
 
-static void sha256_region(const uint8_t* p, uint64_t nbytes, uint8_t out_hash[32]) noexcept {
+static void sha256_region(const uint8_t* p, uint64_t nbytes, uint8_t out_hash[32],
+                          const uint8_t* side, uint32_t side_bytes) noexcept {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     uint64_t rem = nbytes;
@@ -378,6 +386,7 @@ static void sha256_region(const uint8_t* p, uint64_t nbytes, uint8_t out_hash[32
         p   += chunk;
         rem -= chunk;
     }
+    if (side_bytes) CC_SHA256_Update(&ctx, side, side_bytes);
     CC_SHA256_Final(out_hash, &ctx);
 }
 
@@ -386,6 +395,51 @@ struct MappedInput {
     const uint8_t* base = nullptr;
     uint64_t       size = 0;
 };
+
+// Use bounded buffers even for 1 GiB gate_up tensors. Side tables are small
+// and retained until all jobs finish, then appended in descriptor order.
+static bool write_ll12(const CPackJob& job, const std::vector<MappedInput>& inputs,
+                       int fd, std::vector<uint8_t>& side) {
+    using namespace sf::pack::ll12;
+    uint64_t elements = 0;
+    for (uint32_t p = 0; p < job.num_parts; ++p) {
+        const auto& sl = job.w_slice[p];
+        if (sl.src_dtype != SRC_DT_BF16 || job.K % words ||
+            sl.nbytes != 2 * job.E * job.part_rows[p] * job.K) return false;
+        elements += sl.nbytes / 2;
+    }
+    const size_t header_bytes = elements / words * 4;
+    side.reserve(header_bytes + elements / 512);
+    side.resize(header_bytes);
+    constexpr size_t chunk = 1u << 20;
+    std::vector<uint8_t> packed(chunk / words * bytes);
+    std::vector<uint16_t> decoded(chunk);
+    size_t tile = 0;
+    for (uint64_t e = 0; e < job.E; ++e) {
+        for (uint32_t p = 0; p < job.num_parts; ++p) {
+            const auto& sl = job.w_slice[p];
+            const auto* src = reinterpret_cast<const uint16_t*>(inputs[sl.file_idx].base + sl.offset);
+            const size_t stride = job.part_rows[p] * job.K;
+            src += e * stride;
+            for (size_t first = 0; first < stride; first += chunk) {
+                const size_t n = std::min(chunk, stride - first);
+                for (size_t i = 0; i < n / words; ++i)
+                    if (!encode_tile(src + first + i*words, packed.data() + i*bytes, side, tile + i)) return false;
+                for (size_t i = 0; i < n / words; ++i)
+                    if (!decode_tile(packed.data() + i*bytes, side, decoded.data() + i*words, tile + i)) return false;
+                if (std::memcmp(decoded.data(), src + first, n * 2) != 0) {
+                    std::fprintf(stderr, "LL12 mismatch, source %d offset %llu, expert %llu, tile %zu\n",
+                                 sl.file_idx, sl.offset, e, tile);
+                    return false;
+                }
+                if (!pwrite_all(fd, packed.data(), n / words * bytes, job.dst_data_offset + tile * bytes))
+                    return false;
+                tile += n / words;
+            }
+        }
+    }
+    return tile * words == elements;
+}
 
 static bool execute_one_job(
     const CPackJob& job,
@@ -695,7 +749,8 @@ extern "C" int sf_execute_pack_plan(
     uint32_t num_src_files,
     const CPackJob* jobs,
     uint32_t num_jobs,
-    uint32_t num_threads
+    uint32_t num_threads,
+    const char* manifest, uint64_t manifest_len
 ) {
     // 1. mmap all input safetensors shards PROT_READ
     std::vector<MappedInput> inputs(num_src_files);
@@ -745,6 +800,19 @@ extern "C" int sf_execute_pack_plan(
     }
 
     const uint32_t workers = std::max(1u, std::min(32u, num_threads));
+    std::vector<std::vector<uint8_t>> sides(num_jobs);
+    for (uint32_t j = 0; j < num_jobs; ++j) {
+        if (jobs[j].kind != JOB_LL12) continue;
+        for (uint32_t p = 0; p < jobs[j].num_parts; ++p) {
+            const auto& sl = jobs[j].w_slice[p];
+            const auto len = inputs[sl.file_idx].size;
+            if (sl.offset > len || sl.nbytes > len - sl.offset) {
+                ::close(out_fd);
+                cleanup_inputs();
+                return -22;
+            }
+        }
+    }
 
     // 3. Pass 1: Execute all write/swizzle/quantize jobs in parallel
     {
@@ -758,7 +826,10 @@ extern "C" int sf_execute_pack_plan(
                 while (err_code.load(std::memory_order_relaxed) == 0) {
                     const uint32_t j = next_job.fetch_add(1, std::memory_order_relaxed);
                     if (j >= num_jobs) break;
-                    if (!execute_one_job(jobs[j], inputs, out_fd)) {
+                    const bool ok = jobs[j].kind == JOB_LL12
+                        ? write_ll12(jobs[j], inputs, out_fd, sides[j])
+                        : execute_one_job(jobs[j], inputs, out_fd);
+                    if (!ok) {
                         err_code.store(-30 - static_cast<int>(jobs[j].kind), std::memory_order_relaxed);
                         break;
                     }
@@ -774,6 +845,38 @@ extern "C" int sf_execute_pack_plan(
     }
 
     cleanup_inputs();
+
+    // The planner can determine the main payload size from metadata alone.
+    // Exact side sizes are known only after counting all escaping exponents.
+    for (uint32_t d = 0; d < num_descs; ++d) {
+        auto& desc = io_descs[d];
+        if (desc.flags & sf::pack::SF_TENSOR_FLAG_EXTERNAL_PLE) {
+            if (manifest_len != desc.data_nbytes ||
+                !pwrite_all(out_fd, manifest, manifest_len, desc.data_offset)) {
+                ::close(out_fd);
+                return -36;
+            }
+        }
+        if (!(desc.flags & sf::pack::SF_TENSOR_FLAG_LL12_ROW)) continue;
+        const auto* job = std::find_if(jobs, jobs + num_jobs, [&](const auto& j) {
+            return j.kind == JOB_LL12 && j.dst_data_offset == desc.data_offset;
+        });
+        if (job == jobs + num_jobs) { ::close(out_fd); return -37; }
+        auto& side = sides[job - jobs];
+        desc.sb_offset = (total_file_bytes + 255) & ~255ULL;
+        desc.sb_nbytes = side.size();
+        total_file_bytes = desc.sb_offset + desc.sb_nbytes;
+        if (side.empty() || !pwrite_all(out_fd, side.data(), side.size(), desc.sb_offset)) {
+            ::close(out_fd);
+            return -38;
+        }
+        side.clear();
+        side.shrink_to_fit();
+    }
+    constexpr auto page = sf::pack::kSfPackPageAlign;
+    total_file_bytes = (total_file_bytes + page - 1) & ~(page - 1);
+    if (::ftruncate(out_fd, total_file_bytes) != 0) { ::close(out_fd); return -39; }
+    io_header->total_file_bytes = total_file_bytes;
 
     // 4. Pass 2: mmap output PROT_READ and compute per-descriptor SHA-256 largest-first across all threads
     void* out_map_raw = ::mmap(nullptr, static_cast<size_t>(total_file_bytes), PROT_READ, MAP_SHARED, out_fd, 0);
@@ -800,7 +903,9 @@ extern "C" int sf_execute_pack_plan(
                     const uint32_t ord = next_d.fetch_add(1, std::memory_order_relaxed);
                     if (ord >= num_descs) break;
                     sf::pack::SfTensorDesc& d = io_descs[desc_order[ord]];
-                    sha256_region(out_map + d.data_offset, d.data_nbytes, d.sha256);
+                    const bool ll = d.flags & sf::pack::SF_TENSOR_FLAG_LL12_ROW;
+                    sha256_region(out_map + d.data_offset, d.data_nbytes, d.sha256,
+                                  out_map + d.sb_offset, ll ? uint32_t(d.sb_nbytes) : 0u);
                 }
             });
         }
@@ -840,6 +945,7 @@ extern "C" int sf_execute_pack_plan(
 # Ctypes Structures Matching C++ POD ABI 1:1
 # ============================================================================
 class CSfPackHeader(ctypes.Structure):
+    _layout_ = "ms"
     _pack_ = 1
     _fields_ = [
         ("magic", ctypes.c_char * 8),
@@ -862,6 +968,7 @@ assert ctypes.sizeof(CSfPackHeader) == 128, f"CSfPackHeader size {ctypes.sizeof(
 
 
 class CSfTensorDesc(ctypes.Structure):
+    _layout_ = "ms"
     _pack_ = 1
     _fields_ = [
         ("name", ctypes.c_char * 96),
@@ -924,9 +1031,12 @@ def ensure_cpp_helper_dylib(repo_root: Path) -> ctypes.CDLL:
     dylib_path = build_dir / "sf_swizzle_helper.dylib"
     hash_path = build_dir / "sf_swizzle_helper.sha256"
     include_dir = repo_root / "include"
+    cpu = os.environ.get("CPU", "native")
 
     src_hash = hashlib.sha256(
         CPP_HELPER_SOURCE.encode("utf-8") + (include_dir / "sf_pack.h").read_bytes()
+        + (include_dir / "sf_config.h").read_bytes() + (repo_root / "pack/sf_ll12_codec.hpp").read_bytes()
+        + cpu.encode("utf-8") + subprocess.check_output(["clang++", "--version"])
     ).hexdigest()
 
     need_compile = not dylib_path.exists() or not hash_path.exists()
@@ -946,12 +1056,13 @@ def ensure_cpp_helper_dylib(repo_root: Path) -> ctypes.CDLL:
                 "clang++",
                 "-std=c++20",
                 "-O3",
-                "-mcpu=apple-m3",
+                f"-mcpu={cpu}",
                 "-pthread",
                 "-Wall",
                 "-Wextra",
                 "-Werror",
                 f"-I{include_dir}",
+                f"-I{repo_root / 'pack'}",
                 "-dynamiclib",
                 str(tmp_cpp),
                 "-o",
@@ -982,6 +1093,8 @@ def ensure_cpp_helper_dylib(repo_root: Path) -> ctypes.CDLL:
         ctypes.POINTER(CCPackJob),
         ctypes.c_uint32,
         ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_uint64,
     ]
     lib.sf_execute_pack_plan.restype = ctypes.c_int
     return lib
@@ -1015,12 +1128,24 @@ class SafetensorsRepo:
         self.config_path = self.model_dir / "config.json"
         self.config = json.loads(self.config_path.read_text()) if self.config_path.exists() else {}
 
-        st_files = sorted(glob.glob(str(self.model_dir / "*.safetensors")))
+        index = self.model_dir / "model.safetensors.index.json"
+        weight_map = None
+        if index.is_file():
+            weight_map = json.loads(index.read_bytes())["weight_map"]
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError(f"Invalid weight_map in {index}")
+            files = sorted(set(weight_map.values()))
+            if any(Path(name).name != name or not name.endswith(".safetensors") for name in files):
+                raise ValueError(f"Invalid shard file in {index}")
+            st_files = [str(self.model_dir / name) for name in files]
+        else:
+            st_files = sorted(glob.glob(str(self.model_dir / "*.safetensors")))
         if not st_files:
             raise FileNotFoundError(f"No *.safetensors files found in {self.model_dir}")
 
         self.tensors: Dict[str, StTensorEntry] = {}
         self.consumed: set[str] = set()
+        self.file_metadata: Dict[str, dict] = {}
         self.meta_hasher = hashlib.sha256()
         if self.config_path.exists():
             self.meta_hasher.update(self.config_path.read_bytes())
@@ -1033,11 +1158,16 @@ class SafetensorsRepo:
                 file_table.append(sf_path)
 
             with open(sf_path, "rb") as f:
+                file_size = os.fstat(f.fileno()).st_size
                 hlen_raw = f.read(8)
                 if len(hlen_raw) != 8:
                     raise ValueError(f"Truncated safetensors header in {sf_path}")
                 hlen = int.from_bytes(hlen_raw, "little")
+                if hlen > min(file_size - 8, 100_000_000):
+                    raise ValueError(f"Invalid safetensors header size in {sf_path}")
                 hdr_bytes = f.read(hlen)
+                self.file_metadata[sf_path] = dict(file=Path(sf_path).name, file_size=file_size,
+                                                   header_sha256=hashlib.sha256(hdr_bytes).hexdigest())
                 self.meta_hasher.update(os.path.basename(sf_path).encode("utf-8"))
                 self.meta_hasher.update(hdr_bytes)
                 hdr = json.loads(hdr_bytes)
@@ -1046,12 +1176,16 @@ class SafetensorsRepo:
             for k, info in hdr.items():
                 if k == "__metadata__":
                     continue
+                if k in self.tensors or (weight_map is not None and weight_map.get(k) != Path(sf_path).name):
+                    raise ValueError(f"Duplicate or misindexed tensor {k} in {sf_path}")
                 dt = info["dtype"]
                 if dt not in ST_DTYPE_MAP:
                     raise ValueError(f"Unsupported safetensors dtype '{dt}' for tensor '{k}' in {sf_path}")
                 dt_code, elem_b = ST_DTYPE_MAP[dt]
                 sh = tuple(int(x) for x in info["shape"])
                 o0, o1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+                if not 0 <= o0 <= o1 <= file_size - data_start or any(dim < 0 for dim in sh):
+                    raise ValueError(f"Invalid tensor bounds for {k} in {sf_path}")
                 nb = o1 - o0
                 numel = 1
                 for dim in sh:
@@ -1069,6 +1203,8 @@ class SafetensorsRepo:
                     abs_offset=data_start + o0,
                     nbytes=nb,
                 )
+        if weight_map is not None and self.tensors.keys() != weight_map.keys():
+            raise ValueError(f"Missing indexed tensors: {sorted(weight_map.keys() - self.tensors.keys())[:5]}")
 
     def has_key(self, k: str) -> bool:
         return k in self.tensors
@@ -1192,8 +1328,10 @@ class PlannedJob:
 
 
 class PackPlanner:
-    def __init__(self, enable_swizzle: bool = True):
+    def __init__(self, enable_swizzle: bool = True, compact_ll12: bool = False):
         self.enable_swizzle = enable_swizzle
+        self.compact_ll12 = compact_ll12
+        self.manifest = b""
         self.cursor = 0  # Relative to header.data_offset (which is 16 KiB aligned => 256 B aligned)
         self.descs: List[PlannedDesc] = []
         self.jobs: List[PlannedJob] = []
@@ -1560,6 +1698,19 @@ class PackPlanner:
         if len(parts) > 1:
             self.pack_flags |= SF_PACK_FLAG_FUSED_PROJECTIONS
 
+        if self.compact_ll12 and 0 <= layer_idx < 40:
+            if (role not in (ROLE["SF_ROLE_MOE_EXPERTS_GATE_UP"], ROLE["SF_ROLE_MOE_EXPERTS_DOWN"])
+                    or any(p.weight.dtype != "BF16" for p in parts)):
+                raise ValueError(f"Compact packing requires BF16 routed experts ({name})")
+            size = E * N_total * K * 3 // 2
+            off = self.alloc(size)
+            self.descs.append(PlannedDesc(name, role, layer_idx, -1, SF_DTYPE_BF16,
+                                          SF_TENSOR_FLAG_LL12_ROW, 0, (E, N_total, K), off, size))
+            self.jobs.append(PlannedJob(JOB_LL12, SF_DTYPE_BF16, 16, 0, False, E, K,
+                                        [p.logical_shape[1] for p in parts],
+                                        [p.weight.to_cslice() for p in parts], rel_data_offset=off))
+            return
+
         if first.is_quant:
             self.pack_flags |= SF_PACK_FLAG_QUANT_AFFINE
             bits = first.quant_bits
@@ -1665,6 +1816,18 @@ class PackPlanner:
                         rel_data_offset=d_off,
                     )
                 )
+
+    def add_external_ple(self, repo: SafetensorsRepo, shards: Sequence[ResolvedLinear]) -> None:
+        if len(shards) != 128 or any(sh.weight.dtype != "BF16" for sh in shards):
+            raise ValueError("Compact PLE requires all 128 BF16 shards")
+        entries = [dict(repo.file_metadata[sh.weight.file_path], offset=sh.weight.abs_offset,
+                        nbytes=sh.weight.nbytes) for sh in shards]
+        self.manifest = json.dumps(dict(root=str(repo.model_dir), shards=entries),
+                                   separators=(",", ":")).encode("utf-8")
+        size = len(self.manifest)
+        self.descs.append(PlannedDesc("layers.1.ple.ngram_embedding", ROLE["SF_ROLE_PLE_SHARD"], 1, -1,
+                                      SF_DTYPE_BF16, SF_TENSOR_FLAG_EXTERNAL_PLE, 0,
+                                      (160003584, 128), self.alloc(size), size))
 
     def add_consolidated_ple(self, shards: Sequence[ResolvedLinear]) -> None:
         """
@@ -2097,7 +2260,10 @@ def plan_qwen4_target(repo: SafetensorsRepo, planner: PackPlanner) -> Tuple[int,
                 else:
                     sh_base = f"{ple_src}.ple_embedding.ngram_embedding.shard_{s_id}"
                 shards.append(resolve_linear_or_raw(repo, sh_base, (1250028, 128)))
-            planner.add_consolidated_ple(shards)
+            if planner.compact_ll12:
+                planner.add_external_ple(repo, shards)
+            else:
+                planner.add_consolidated_ple(shards)
 
             planner.add_2d_group(
                 [(
@@ -2443,14 +2609,17 @@ def build_sfpack(
     enable_swizzle: bool = True,
     threads: int = 0,
     dry_run: bool = False,
+    compact_ll12: bool = False,
 ) -> None:
+    if compact_ll12 and (model_dir is None or dflash_dir is not None):
+        raise ValueError("--compact-ll12 is target-only. Pack a separate drafter with --dflash.")
     if model_dir is None and dflash_dir is None:
         raise ValueError("At least one of --model or --dflash must be provided")
 
     t0 = time.perf_counter()
     repo_root = Path(__file__).resolve().parent.parent
     file_table: List[str] = []
-    planner = PackPlanner(enable_swizzle=enable_swizzle)
+    planner = PackPlanner(enable_swizzle=enable_swizzle, compact_ll12=compact_ll12)
     src_hasher = hashlib.sha256()
 
     default_bits = 16
@@ -2460,6 +2629,9 @@ def build_sfpack(
         qwen_repo = SafetensorsRepo(model_dir, file_table)
         src_hasher.update(qwen_repo.meta_hasher.digest())
         default_bits, default_gs = plan_qwen4_target(qwen_repo, planner)
+        if compact_ll12 and (default_bits != 16 or planner.pack_flags & SF_PACK_FLAG_QUANT_AFFINE
+                             or sum(job.kind == JOB_LL12 for job in planner.jobs) != 80):
+            raise ValueError("Compact Qwen4 requires a BF16 target with 80 routed expert tensors")
 
     if dflash_dir is not None:
         df_repo = SafetensorsRepo(dflash_dir, file_table)
@@ -2498,6 +2670,7 @@ def build_sfpack(
         f"  kind={pack_kind} flags=0x{planner.pack_flags:02x} default_bits={default_bits} "
         f"default_gs={default_gs} data_offset={data_offset} "
         f"total_size={total_file_bytes / (1024**3):.3f} GiB ({total_file_bytes:,} B)"
+        + (" + LL12 side tables determined while encoding" if compact_ll12 else "")
     )
 
     if dry_run:
@@ -2507,8 +2680,8 @@ def build_sfpack(
 
     # Materialize C structs with absolute file offsets
     c_hdr = CSfPackHeader()
-    c_hdr.magic = SF_PACK_MAGIC
-    c_hdr.version = SF_PACK_VERSION
+    c_hdr.magic = b"SFPACK02" if compact_ll12 else SF_PACK_MAGIC
+    c_hdr.version = 2 if compact_ll12 else SF_PACK_VERSION
     c_hdr.pack_kind = pack_kind
     c_hdr.flags = planner.pack_flags
     c_hdr.default_quant_bits = default_bits
@@ -2594,6 +2767,7 @@ def build_sfpack(
             c_jobs,
             ctypes.c_uint32(num_jobs),
             ctypes.c_uint32(n_threads),
+            planner.manifest, len(planner.manifest),
         )
         if rc != 0:
             raise RuntimeError(f"sf_execute_pack_plan failed with error code {rc}")
@@ -2604,6 +2778,20 @@ def build_sfpack(
         except OSError:
             pass
 
+    total_file_bytes = c_hdr.total_file_bytes
+    if compact_ll12:
+        total_escapes = total_elements = total_side = 0
+        for d in c_descs:
+            if not d.flags & SF_TENSOR_FLAG_LL12_ROW:
+                continue
+            words = d.data_nbytes * 2 // 3
+            count = (d.sb_nbytes - words // 256 * 4) // 2
+            total_escapes += count
+            total_elements += words
+            total_side += d.sb_nbytes
+            print(f"  {d.name.decode()} elements={words} escapes={count} side_bytes={d.sb_nbytes} memcmp=PASS")
+        print(f"LL12 verified {total_elements} BF16 words (0 bit mismatch), escapes={total_escapes} "
+              f"({100*total_escapes/total_elements:.6f}%), side={total_side} B, pack={total_file_bytes} B")
     exec_s = time.perf_counter() - t_exec0
     total_s = time.perf_counter() - t0
     gb_s = (total_file_bytes / (1024**3)) / max(exec_s, 1e-6)
@@ -2626,6 +2814,8 @@ def main() -> None:
         help="Quantize DFlash2 2D linear layers to Q4_G64 (fits M3 Ultra SLC) or keep BF16 (default: q4_g64)",
     )
     ap.add_argument("--no-swizzle", action="store_true", help="Disable dual-view applegpu_g15d swizzle payload")
+    ap.add_argument("--compact-ll12", action="store_true",
+                    help="Write a v2 BF16 target with external PLE and lossless LL12 routed experts")
     ap.add_argument("--threads", type=int, default=0, help="Worker thread count (default: auto up to 32)")
     ap.add_argument("--dry-run", action="store_true", help="Verify metadata & layout plan without writing output")
     args = ap.parse_args()
@@ -2638,6 +2828,7 @@ def main() -> None:
         enable_swizzle=not args.no_swizzle,
         threads=args.threads,
         dry_run=args.dry_run,
+        compact_ll12=args.compact_ll12,
     )
 
 

@@ -228,6 +228,18 @@ struct KernelPipelines {
     }
 };
 
+// Match the runtime's post-prep history commit. Test encoders are serial.
+static void commit_prefill_conv(KernelPipelines& kp, id<MTLComputeCommandEncoder> enc,
+                                id<MTLBuffer> qkv, id<MTLBuffer> cs, const SfGdnParams& params) {
+    const uint32_t cfg[] = {params.pad2, params.layer_ord, params.M, params.pad0};
+    [enc setComputePipelineState:kp.pso.at("sf_rt_gdn_conv_contig")];
+    [enc setBuffer:qkv offset:0 atIndex:0];
+    [enc setBuffer:cs offset:0 atIndex:1];
+    [enc setBytes:cfg length:sizeof(cfg) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+
 void fill_rand_bf16(std::vector<uint16_t>& out, std::mt19937& rng, float lo = -1.0f, float hi = 1.0f) {
     std::uniform_real_distribution<float> dist(lo, hi);
     for (size_t i = 0; i < out.size(); ++i) {
@@ -755,6 +767,7 @@ void run_gdn_tests(KernelPipelines& kp) {
         [enc setBytes:&pp          length:sizeof(pp) atIndex:13];
         [enc dispatchThreadgroups:MTLSizeMake(64, L, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+        commit_prefill_conv(kp, enc, b_qkv, b_conv_pool, pp);
         id<MTLBuffer> b_gdn_tmp = kp.alloc_buf(size_t(L) * 4096 * sizeof(float));
         [enc setComputePipelineState:kp.pso["sf_gdn_prefill_chunk"]];
         [enc setBuffer:b_qn         offset:0          atIndex:0];
@@ -835,6 +848,7 @@ void run_gdn_tests(KernelPipelines& kp) {
             [benc setBytes:&bp          length:sizeof(bp) atIndex:13];
             [benc dispatchThreadgroups:MTLSizeMake(64, L_bench, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+            commit_prefill_conv(kp, benc, bb_qkv, b_conv_pool, bp);
             [benc setComputePipelineState:kp.pso["sf_gdn_prefill_chunk"]];
             [benc setBuffer:bb_qn       offset:0          atIndex:0];
             [benc setBuffer:bb_kn       offset:0          atIndex:1];
@@ -2597,6 +2611,7 @@ void run_golden_trace_checks(KernelPipelines& kp) {
             [enc setBytes:&gp      length:sizeof(gp)          atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake(64, 38, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+            commit_prefill_conv(kp, enc, bg_qkv, bg_cs, gp);
             id<MTLBuffer> bg_gdn_tmp = kp.alloc_buf(size_t(38) * 4096 * sizeof(float));
             [enc setComputePipelineState:kp.pso["sf_gdn_prefill_chunk"]];
             [enc setBuffer:bg_qn    offset:0                   atIndex:0];
@@ -2775,6 +2790,7 @@ int main() {
 
         kp.compile_file("kernels/sf_gdn.metal", common_src, {
             "sf_gdn_prep",
+            "sf_rt_gdn_conv_contig",
             "sf_gdn_verify_step",
             "sf_rt_gdn_verify_fast",
             "sf_gdn_verify_chains",

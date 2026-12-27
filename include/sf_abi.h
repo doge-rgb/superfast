@@ -146,6 +146,31 @@ typedef struct sf_metrics_t {
     double   total_draft_gpu_ms;
 } sf_metrics_t;
 
+// Optional extension. Keep sf_metrics_t and its original symbol stable for
+// existing clients. Counts refer to routed target MoE and standalone MTP.
+typedef struct sf_runtime_metrics_t {
+    uint64_t ll12_direct_dispatches;
+    uint64_t ll12_group_dispatches;
+    uint64_t ll12_tiled_dispatches;
+    uint64_t bf16_fallback_dispatches;
+    uint64_t ple_host_gather_us;
+    uint64_t ple_wait_before_commit_us;
+    uint64_t ple_rows;
+    uint64_t ll12_resident_bytes;
+    uint64_t metal_allocated_bytes;
+    uint64_t metal_current_allocated_bytes;
+    uint64_t kv_pool_bytes;
+    uint64_t scratch_bytes;
+    uint64_t mtp_proposed_total;
+    uint64_t mtp_accepted_total;
+    uint64_t mtp_prefix_resumes;
+    uint64_t mtp_prefix_fallbacks;
+    uint64_t max_verify_slots;
+    uint64_t max_verify_rows;
+    uint64_t ple_prefetched_rows;
+    uint64_t ll12_routed_bytes;
+} sf_runtime_metrics_t;
+
 #ifdef __cplusplus
 static_assert(sizeof(void*) == 8, "sf_abi.h requires 64-bit pointers");
 static_assert(sizeof(sf_init_cfg_t) == 72, "sf_init_cfg_t ABI size");
@@ -153,6 +178,7 @@ static_assert(sizeof(sf_engine_info_t) == 176, "sf_engine_info_t ABI size");
 static_assert(sizeof(sf_req_params_t) == 64, "sf_req_params_t ABI size");
 static_assert(sizeof(sf_step_token_t) == 16, "sf_step_token_t ABI size");
 static_assert(sizeof(sf_metrics_t) == 128, "sf_metrics_t ABI size");
+static_assert(sizeof(sf_runtime_metrics_t) == 160, "sf_runtime_metrics_t ABI size");
 #endif
 
 // ----------------------------------------------------------------------------
@@ -162,6 +188,7 @@ sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine)
 void        sf_engine_destroy(sf_engine_t* engine);
 sf_status_t sf_engine_info(const sf_engine_t* engine, sf_engine_info_t* out_info);
 sf_status_t sf_engine_metrics(const sf_engine_t* engine, sf_metrics_t* out_metrics);
+sf_status_t sf_engine_runtime_metrics(const sf_engine_t* engine, sf_runtime_metrics_t* out_metrics);
 sf_status_t sf_engine_reset_cache(sf_engine_t* engine);
 
 // ----------------------------------------------------------------------------

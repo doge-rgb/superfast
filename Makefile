@@ -2,16 +2,18 @@
 # superfast
 #
 # Zero-Framework Raw Metal 4 + Objective-C++20 Inference Engine (`libsuperfast.dylib`)
-# and Zero-Dependency Rust HTTP/SSE Server (`superfast-serve`) on Apple M3 Ultra.
+# and Zero-Dependency Rust HTTP/SSE Server (`superfast-serve`) on Apple Silicon.
 #
 # Metal shaders are compiled at runtime via newLibraryWithSource and cached
 # in an MTLBinaryArchive. No standalone Metal compiler is required.
 # ============================================================================
 
 CXX          := clang++
+CPU          ?= native
+export CPU
 DEPFLAGS      = -MMD -MP -MT $@ -MF $@.d
 WARNFLAGS     = -Wall -Wextra -Werror -Wno-unused-parameter
-CXXFLAGS      = -std=c++20 -O3 -mcpu=apple-m3 $(WARNFLAGS) -I. -Iinclude -Ikernels $(DEPFLAGS)
+CXXFLAGS      = -std=c++20 -O3 -mcpu=$(CPU) $(WARNFLAGS) -I. -Iinclude -Ikernels $(DEPFLAGS)
 OBJCXXFLAGS   = $(CXXFLAGS) -fobjc-arc
 FRAMEWORKS    = -framework Metal -framework Foundation -framework Accelerate
 
@@ -22,7 +24,7 @@ SERVE_BIN    := $(BIN)/superfast-serve
 CLI_BIN      := $(BIN)/sf-bench
 Q4_PACK      ?= models/qwen4-unbound-4bit-dflash2.sfpack
 BF16_PACK    ?= models/qwen4-openuncensored-bf16-dflash2.sfpack
-ENGINE_TESTS := $(BUILD)/test_engine_e2e $(BUILD)/test_radix_sampling
+ENGINE_TESTS := $(BUILD)/test_engine_e2e $(BUILD)/test_radix_sampling $(BUILD)/test_m5_tokens
 KERNEL_TESTS := $(BUILD)/test_kernels_dense_moe $(BUILD)/test_kernels_seq
 
 OBJCXX_SRCS  := $(wildcard src/*.mm pack/*.mm)
@@ -70,7 +72,7 @@ $(SHLIB): $(ALL_OBJS) | $(BUILD)
 # Replace the executable atomically so a running macOS server keeps its signed inode.
 front: | $(BIN)
 	@if [ -f front/Cargo.toml ]; then \
-		cargo build --release --manifest-path front/Cargo.toml && \
+		cargo build --release --locked --manifest-path front/Cargo.toml && \
 		cp front/target/release/superfast-serve $(SERVE_BIN).tmp.$$$$ && \
 		mv -f $(SERVE_BIN).tmp.$$$$ $(SERVE_BIN); \
 	else \
@@ -115,3 +117,40 @@ $(BUILD)/test_verify: tests/test_verify.mm $(SHLIB) | $(BUILD)
 test-verify: $(BUILD)/test_verify
 	$< $(Q4_PACK)
 	$< $(BF16_PACK)
+
+$(BUILD)/test_device_layout: tests/test_device_layout.mm src/sf_device_layout.h | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $< $(FRAMEWORKS) -o $@
+
+$(BUILD)/test_kv_admission: tests/test_kv_admission.cpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/test_ple_host: tests/test_ple_host.mm $(BUILD)/obj/src/sf_ple_host.o | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $< $(BUILD)/obj/src/sf_ple_host.o $(FRAMEWORKS) -o $@
+
+$(BUILD)/test_ll12_storage: tests/test_ll12_storage.mm $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $< $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) $(FRAMEWORKS) -o $@
+
+.PHONY: test-m5
+test-m5: $(addprefix $(BUILD)/test_,device_layout ple_host ll12_storage kv_admission)
+	$(BUILD)/test_device_layout
+	$(BUILD)/test_ple_host
+	$(BUILD)/test_kv_admission
+	$(BUILD)/test_ll12_storage
+
+-include $(addprefix $(BUILD)/test_,device_layout.d ple_host.d ll12_storage.d kv_admission.d)
+
+M5_TARGET ?= models/qwen4-bf16-ll12.sfpack
+M5_DRAFT  ?= models/qwen4-dflash2-bf16.sfpack
+M5_SOURCE ?= /Users/ben/llm/models/Qwen4-35B-A3B-Uncensored
+.PHONY: test-m5-tokens
+test-m5-tokens: $(BUILD)/test_m5_tokens
+	SF_TOKENIZER_PATH="$(M5_SOURCE)/tiktoken.model" $< "$(M5_TARGET)" "$(M5_DRAFT)"
+
+$(BUILD)/test_kv_pool_gpu: tests/test_kv_pool_gpu.mm $(SHLIB) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $< -L$(BUILD) -lsuperfast -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@
+
+.PHONY: test-m5-pool
+test-m5-pool: $(BUILD)/test_kv_pool_gpu
+	$<
+
+-include $(BUILD)/test_kv_pool_gpu.d

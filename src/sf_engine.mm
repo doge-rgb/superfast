@@ -204,6 +204,8 @@ struct sf_engine_t {
     std::deque<sf_step_token_t>       ready_tokens;
 
     sf_metrics_t                      metrics{};
+    uint64_t                          mtp_proposed_total = 0, mtp_accepted_total = 0;
+    uint64_t                          mtp_prefix_resumes = 0, mtp_prefix_fallbacks = 0;
 
     uint32_t resolve_slot_spec_mode(uint32_t req_override) const noexcept {
         uint32_t m = (req_override != SF_SPEC_DEFAULT) ? req_override : effective_spec_mode;
@@ -232,10 +234,7 @@ struct sf_engine_t {
     ) {
         if (!cfg.enable_radix_cache || (sl.req_flags & SF_REQ_FLAG_NO_PREFIX_CACHE) != 0u) return;
         if (sl.committed_len <= 0 || static_cast<size_t>(sl.committed_len) > sl.tokens.size()) return;
-        const size_t needed_pages = static_cast<size_t>(
-            (sl.committed_len + static_cast<int32_t>(sf::kKvPageTokens) - 1) /
-            static_cast<int32_t>(sf::kKvPageTokens)
-        );
+        const size_t needed_pages = sf::state::kv_pages_for_tokens(sl.committed_len);
         if (needed_pages == 0 || sl.page_table.size() < needed_pages) return;
 
         // Keep unfinished prompts in FP32. Rounding a live GDN matrix at
@@ -547,7 +546,7 @@ sf_status_t sf_engine_info(const sf_engine_t* engine, sf_engine_info_t* out_info
     out_info->model_bytes_mapped = engine->runtime.target_bytes_mapped();
     out_info->draft_bytes_mapped = engine->runtime.draft_bytes_mapped();
 
-    std::snprintf(out_info->engine_name, sizeof(out_info->engine_name), "%s", "superfast-metal4-g15d-v1.0");
+    std::snprintf(out_info->engine_name, sizeof(out_info->engine_name), "%s", "superfast-metal4-v1.0");
     std::snprintf(out_info->model_name,  sizeof(out_info->model_name),  "%s", engine->model_name_str.c_str());
     return SF_OK;
 }
@@ -560,6 +559,35 @@ sf_status_t sf_engine_metrics(const sf_engine_t* engine, sf_metrics_t* out_metri
     out_metrics->kv_used_pages      = engine->kv_alloc.used_pages();
     out_metrics->kv_total_pages     = engine->kv_alloc.total_pages();
     out_metrics->radix_cached_nodes = engine->radix_cache.size();
+    return SF_OK;
+}
+
+sf_status_t sf_engine_runtime_metrics(const sf_engine_t* engine, sf_runtime_metrics_t* out_metrics) {
+    if (!engine || !out_metrics) return SF_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(engine->api_mu);
+    const auto& s = engine->runtime.stats();
+    *out_metrics = {
+        .ll12_direct_dispatches = s.ll12_direct_dispatches,
+        .ll12_group_dispatches = s.ll12_group_dispatches,
+        .ll12_tiled_dispatches = s.ll12_tiled_dispatches,
+        .bf16_fallback_dispatches = s.bf16_fallback_dispatches,
+        .ple_host_gather_us = s.ple_host_gather_us,
+        .ple_wait_before_commit_us = s.ple_wait_before_commit_us,
+        .ple_rows = s.ple_rows,
+        .ll12_resident_bytes = s.ll12_resident_bytes,
+        .metal_allocated_bytes = s.metal_allocated_bytes,
+        .metal_current_allocated_bytes = engine->runtime.ctx().device().currentAllocatedSize,
+        .kv_pool_bytes = s.kv_pool_bytes,
+        .scratch_bytes = s.scratch_bytes,
+        .mtp_proposed_total = engine->mtp_proposed_total,
+        .mtp_accepted_total = engine->mtp_accepted_total,
+        .mtp_prefix_resumes = engine->mtp_prefix_resumes,
+        .mtp_prefix_fallbacks = engine->mtp_prefix_fallbacks,
+        .max_verify_slots = s.max_verify_slots,
+        .max_verify_rows = s.max_verify_rows,
+        .ple_prefetched_rows = s.ple_prefetched_rows,
+        .ll12_routed_bytes = s.ll12_routed_bytes,
+    };
     return SF_OK;
 }
 
@@ -701,11 +729,11 @@ sf_status_t sf_engine_submit(
     if (engine->req_to_slot.find(params->request_id) != engine->req_to_slot.end()) {
         return SF_ERR_INVALID_ARG;
     }
-    if (prompt_len + 64u >= engine->cfg.max_model_len) {
+    if (prompt_len >= engine->cfg.max_model_len - sf::kKvPageTokens) {
         return SF_ERR_INVALID_ARG;
     }
     const int32_t max_gen_tokens = static_cast<int32_t>(
-        engine->cfg.max_model_len - prompt_len - 64u
+        engine->cfg.max_model_len - prompt_len - sf::kKvPageTokens
     );
     const int32_t clamped_max_tokens = std::min<int32_t>(params->max_tokens, max_gen_tokens);
 
@@ -728,12 +756,23 @@ sf_status_t sf_engine_submit(
         return SF_ERR_ADMISSION_FULL;
     }
 
-    // Check minimum KV page availability before admitting
-    const uint32_t max_needed_pages = static_cast<uint32_t>(
-        (prompt_len + static_cast<size_t>(clamped_max_tokens) + sf::kKvPageTokens) / sf::kKvPageTokens
-    );
-    if (engine->kv_alloc.free_pages() < std::min<uint32_t>(max_needed_pages, 4u)) {
-        return SF_ERR_OUT_OF_MEMORY;
+    // The HTTP wait queue retries ADMISSION_FULL. Reject permanently oversized
+    // requests separately so they cannot block subsequent arrivals forever.
+    const uint32_t request_tokens = uint32_t(prompt_len) + uint32_t(clamped_max_tokens);
+    const uint32_t total_pages = engine->kv_alloc.total_pages();
+    if (sf::state::kv_pages_for_tokens(request_tokens) > total_pages) return SF_ERR_OUT_OF_MEMORY;
+    const bool use_cache = engine->cfg.enable_radix_cache && !(params->flags & SF_REQ_FLAG_NO_PREFIX_CACHE);
+    sf::state::SfRadixPrefixCache::MatchResult hit;
+    if (use_cache) {
+        hit = engine->radix_cache.lookup_longest(params->cache_salt_hash, prompt_tokens, int32_t(prompt_len));
+        if (hit.matched_tokens == int32_t(prompt_len) &&
+            (!hit.snapshot || hit.snapshot->last_x_mixed_2048.size() != sf::kHiddenSize)) {
+            hit = engine->radix_cache.lookup_longest(params->cache_salt_hash, prompt_tokens, int32_t(prompt_len) - 1);
+        }
+    }
+    if (!sf::state::kv_can_admit(total_pages, engine->slots, request_tokens,
+                                 hit.matched_tokens, hit.shared_pages)) {
+        return SF_ERR_ADMISSION_FULL;
     }
 
     auto& sl  = engine->slots[static_cast<size_t>(slot_id)];
@@ -753,9 +792,10 @@ sf_status_t sf_engine_submit(
     sl.sample_params.top_p      = (params->top_p > 0.0f && params->top_p <= 1.0f) ? params->top_p : 1.0f;
     sl.sample_params.top_k      = params->top_k;
     sl.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
-    if (engine->runtime.is_full_bf16() && engine->runtime.has_mtp() &&
-        (sl.spec_mode == SF_SPEC_DFLASH2 || sl.spec_mode == SF_SPEC_DFLASH2_TREE) &&
-        std::getenv("SF_DISABLE_MTP_HYBRID") == nullptr) {
+    if (sl.spec_mode == SF_SPEC_MTP ||
+        (engine->runtime.is_full_bf16() && engine->runtime.has_mtp() &&
+         (sl.spec_mode == SF_SPEC_DFLASH2 || sl.spec_mode == SF_SPEC_DFLASH2_TREE) &&
+         std::getenv("SF_DISABLE_MTP_HYBRID") == nullptr)) {
         sl.hybrid_mtp_len = 0;
     }
 
@@ -775,20 +815,21 @@ sf_status_t sf_engine_submit(
     // A mid-document or end-of-generation checkpoint has no prompt readout.
     uint32_t cached_toks = 0u;
     bool restored_from_cache = false;
-    if (engine->cfg.enable_radix_cache && !(params->flags & SF_REQ_FLAG_NO_PREFIX_CACHE)) {
-        auto hit = engine->radix_cache.lookup_longest(sl.cache_salt_hash, prompt_tokens, sl.prompt_len);
-        if (hit.matched_tokens == sl.prompt_len &&
-            (!hit.snapshot || hit.snapshot->last_x_mixed_2048.size() != sf::kHiddenSize)) {
-            hit = engine->radix_cache.lookup_longest(sl.cache_salt_hash, prompt_tokens, sl.prompt_len - 1);
-        }
-
+    if (use_cache) {
         if (hit.matched_tokens > 0 && hit.snapshot) {
-            // Cached target pages need not contain a valid MTP layer. Do
-            // not prime or write an anchor into a shared MTP page on reuse.
+            // A complete MTP checkpoint has rows [0, L-2] and H[L-1].
+            // The suffix's first token (or re-sampled anchor) supplies the
+            // remaining input. Both paths acquire a writable tail first.
             if (sl.spec_mode == SF_SPEC_MTP) {
-                ext.mtp_contiguous = false;
-                ext.cpu_draft_only = true;
-                sl.spec_mode = SF_SPEC_NONE;
+                if (hit.snapshot->can_resume_mtp(hit.matched_tokens)) {
+                    ++engine->mtp_prefix_resumes;
+                } else {
+                    ++engine->mtp_prefix_fallbacks;
+                    sl.hybrid_mtp_len = -1;
+                    ext.mtp_contiguous = false;
+                    ext.cpu_draft_only = true;
+                    sl.spec_mode = SF_SPEC_NONE;
+                }
             }
             // The target state remains usable across request modes. A prior
             // non-DFlash generation may have stopped maintaining draft KV.
@@ -947,7 +988,8 @@ sf_status_t sf_engine_step(
         if (!sl.active) continue;
         auto& ext = engine->slot_ext[static_cast<size_t>(sl.slot_id)];
         if (sl.emitted_count == 1 && engine->cfg.enable_sam_and_copy &&
-            !(sl.req_flags & SF_REQ_FLAG_NO_SAM_COPY) && sl.spec_mode != SF_SPEC_NONE && ext.index_pending) {
+            !(sl.req_flags & SF_REQ_FLAG_NO_SAM_COPY) &&
+            (sl.spec_mode != SF_SPEC_NONE || ext.cpu_draft_only) && ext.index_pending) {
             sl.copy_drafter.add_source_tokens(sl.tokens.data(), sl.tokens.size());
             sl.sam_index.append_tokens(sl.tokens.data(), sl.tokens.size());
             ext.index_pending = false;
@@ -995,6 +1037,8 @@ sf_status_t sf_engine_step(
 
         const bool is_final_chunk = (sl.prefill_cursor + chunk_len == sl.prompt_len);
         std::vector<std::pair<int32_t, int32_t>> cow_copies;
+        engine->radix_cache.reclaim_for_batch(engine->kv_alloc, sl.additional_pages_for_append(
+            sl.prefill_cursor + chunk_len, engine->kv_alloc, sl.hybrid_mtp_len >= 0));
         if (!sl.ensure_capacity_for_append(sl.prefill_cursor + chunk_len, engine->kv_alloc, &cow_copies,
                                            sl.hybrid_mtp_len >= 0)) {
             const uint64_t rid = sl.request_id;
@@ -1113,22 +1157,31 @@ sf_status_t sf_engine_step(
         ext.throughput.begin_batch(static_cast<uint32_t>(decode_slots.size()), engine->runtime.is_full_bf16(),
                                    engine->runtime.has_ll12_verify());
         // Never resume a history with a gap after a multi-stream interval.
-        if (!is_c1) sl->hybrid_mtp_len = -1;
+        if (!is_c1 && sl->spec_mode != SF_SPEC_MTP) sl->hybrid_mtp_len = -1;
         if (!use_gpu_drafter) {
             ext.wide_batch_seen = true;
             ext.cached_draft.clear();
             // Once GPU MTP is skipped, its separate KV history has a gap.
             // CPU chains can still be verified against the complete target.
             ext.mtp_contiguous = false;
+            sl->hybrid_mtp_len = -1;
             if (sl->spec_mode == SF_SPEC_DFLASH2 || sl->spec_mode == SF_SPEC_DFLASH2_TREE)
                 ext.cpu_draft_only = true;
         } else if (sl->spec_mode == SF_SPEC_MTP && ext.mtp_contiguous &&
                    !ext.cached_draft.valid && sl->max_tokens - sl->emitted_count > 1 && budget > 1) {
-            double draft_ms = 0.0;
-            std::string err;
-            ext.mtp_contiguous = engine->runtime.draft_for_slot(
-                *sl, ext.pending_anchor, sl->spec_mode, &ext.cached_draft, &draft_ms, &err);
-            engine->metrics.total_draft_gpu_ms += draft_ms;
+            if (sl->hybrid_mtp_len == sl->committed_len - 1 && sl->last_h8192.size() == sf::kHcHiddenSize) {
+                auto& ct = initial.emplace_back();
+                ct.slot = sl;
+                ct.next_anchor = ext.pending_anchor;
+                ct.multi_stream = !is_c1;
+                ct.already_committed_in_verify = true;
+                ct.run_drafter = true;
+                ct.draft_mode = SF_SPEC_MTP;
+            } else {
+                ext.mtp_contiguous = false;
+                ext.cpu_draft_only = true;
+                sl->hybrid_mtp_len = -1;
+            }
         }
         // The first anchor already has a complete context from prefill or
         // a restored checkpoint. Batch these proposals across new requests.
@@ -1143,11 +1196,6 @@ sf_status_t sf_engine_step(
             ct.already_committed_in_verify = true;
             ct.run_drafter = true;
             ct.draft_mode = sl->spec_mode;
-            if (sl->hybrid_mtp_len >= 0 &&
-                !sl->ensure_capacity_for_append(sl->committed_len, engine->kv_alloc, &ct.anchor_cow, true)) {
-                // The regular DFlash proposal is still usable under page pressure.
-                sl->hybrid_mtp_len = -1;
-            }
         }
         // Skip the five tap projections and context KV appends in verify
         // and commit. Stay CPU-only if occupancy subsequently shrinks,
@@ -1157,6 +1205,26 @@ sf_status_t sf_engine_step(
 
     using StepClock = std::chrono::steady_clock;
     if (!initial.empty()) {
+        // An MTP anchor writes position L-1 even at a full page boundary.
+        // Reclaim before collecting blits so their sources stay live.
+        uint64_t anchor_pages = 0;
+        for (const auto& ct : initial) {
+            const auto& sl = *ct.slot;
+            if (sl.hybrid_mtp_len >= 0)
+                anchor_pages += sl.additional_pages_for_append(sl.committed_len, engine->kv_alloc, true);
+        }
+        engine->radix_cache.reclaim_for_batch(engine->kv_alloc, anchor_pages);
+        for (auto& ct : initial) {
+            auto& sl = *ct.slot;
+            if (sl.hybrid_mtp_len >= 0 &&
+                !sl.ensure_capacity_for_append(sl.committed_len, engine->kv_alloc, &ct.anchor_cow, true)) {
+                sl.hybrid_mtp_len = -1;
+                if (ct.draft_mode == SF_SPEC_MTP) {
+                    ct.run_drafter = false;
+                    engine->slot_ext[sl.slot_id].mtp_contiguous = false;
+                }
+            }
+        }
         double ms = 0;
         std::string error;
         std::vector<sf::SfSlotDraftProposal> drafts;
@@ -1175,6 +1243,12 @@ sf_status_t sf_engine_step(
             engine->slot_ext[initial[i].slot->slot_id].cached_draft = std::move(drafts[i]);
     }
     const auto picks = engine->plan_batch(decode_slots, budget);
+    uint64_t verify_pages = 0;
+    for (size_t i = 0; i < decode_slots.size(); ++i) {
+        const auto& sl = *decode_slots[i];
+        verify_pages += sl.additional_pages_for_append(sl.committed_len + picks[i].rows, engine->kv_alloc);
+    }
+    engine->radix_cache.reclaim_for_batch(engine->kv_alloc, verify_pages);
     const bool tree_batch = std::any_of(picks.begin(), picks.end(), [](auto p) { return p.tree; });
     size_t pick_idx = 0;
     const auto verify_start = StepClock::now();
@@ -1208,6 +1282,8 @@ sf_status_t sf_engine_step(
         task.need_full_logits = (sl->sample_params.temperature > 0.0f);
         if (m_slot > 1) {
             engine->metrics.draft_proposed_total += static_cast<uint64_t>(m_slot - 1);
+            if (ext.cached_draft.source == sf::spec::kDraftMtp)
+                engine->mtp_proposed_total += static_cast<uint64_t>(m_slot - 1);
         }
 
         total_verify_rows += static_cast<uint32_t>(m_slot);
@@ -1277,6 +1353,7 @@ sf_status_t sf_engine_step(
             if (src != sf::spec::kDraftTargetRoot) {
                 engine->metrics.draft_accepted_total += 1ULL;
                 if (src == sf::spec::kDraftDFlash2)     engine->metrics.dflash_accepted_total += 1ULL;
+                else if (src == sf::spec::kDraftMtp)    engine->mtp_accepted_total += 1ULL;
                 else if (src == sf::spec::kDraftSam)    engine->metrics.sam_accepted_total    += 1ULL;
                 else if (src == sf::spec::kDraftCopy) {
                     engine->metrics.copy_accepted_total += 1ULL;

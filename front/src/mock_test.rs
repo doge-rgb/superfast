@@ -78,7 +78,7 @@ sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine)
     e->info.draft_bytes_mapped = 790326352ULL;
     snprintf(e->info.engine_name, sizeof(e->info.engine_name), "superfast-metal4-mock-v0.1");
     snprintf(e->info.model_name, sizeof(e->info.model_name), "qwen4-35b-a3b-unbound-4bit");
-    e->metrics.kv_total_pages = 32768;
+    e->metrics.kv_total_pages = (e->info.kv_pool_tokens + 63u) / 64u;
     e->radix_enabled = cfg->enable_radix_cache;
 
     *out_engine = e;
@@ -98,6 +98,30 @@ sf_status_t sf_engine_info(const sf_engine_t* engine, sf_engine_info_t* out_info
 sf_status_t sf_engine_metrics(const sf_engine_t* engine, sf_metrics_t* out_metrics) {
     if (!engine || !out_metrics) return SF_ERR_INVALID_ARG;
     *out_metrics = engine->metrics;
+    return SF_OK;
+}
+
+sf_status_t sf_engine_runtime_metrics(const sf_engine_t* engine, sf_runtime_metrics_t* out_metrics) {
+    if (!engine || !out_metrics) return SF_ERR_INVALID_ARG;
+    *out_metrics = (sf_runtime_metrics_t) {
+        .ll12_direct_dispatches = 11,
+        .ll12_group_dispatches = 12,
+        .ll12_tiled_dispatches = 13,
+        .ple_host_gather_us = 15,
+        .ple_wait_before_commit_us = 16,
+        .ple_rows = engine->metrics.prefill_tokens_total,
+        .ll12_resident_bytes = 48000000000ULL,
+        .metal_allocated_bytes = 82000000000ULL,
+        .metal_current_allocated_bytes = 82100000000ULL,
+        .kv_pool_bytes = 13000000000ULL,
+        .scratch_bytes = 512000000ULL,
+        .mtp_prefix_resumes = 25,
+        .mtp_prefix_fallbacks = 26,
+        .max_verify_slots = 27,
+        .max_verify_rows = 28,
+        .ple_prefetched_rows = 29,
+        .ll12_routed_bytes = 30,
+    };
     return SF_OK;
 }
 
@@ -745,6 +769,43 @@ pub fn run_mock_self_test() -> Result<(), String> {
     res
 }
 
+fn test_smaller_kv_pool(mut opts: EngineInitOptions) -> Result<(), String> {
+    opts.kv_pool_tokens = 524_288;
+    opts.max_slots = 8;
+    let mut running = RunningEngine::start(Arc::new(LoadedEngine::load(&opts)?));
+    let ctx = ServerContext::new(Arc::clone(&running.handle), None, &opts.model_path, 1.0);
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let port = listener.local_addr().unwrap().port();
+    let post = |path: &str, body: &str| {
+        thread::scope(|scope| {
+            scope.spawn(|| handle_connection(&ctx, listener.accept().unwrap().0));
+            raw_http_call(port, "POST", path, Some(body))
+        })
+    };
+    let messages = r#"[{"role":"user","content":"small pool"}]"#;
+    let (status, body) = post(
+        "/v1/messages/count_tokens",
+        &format!(r#"{{"messages":{messages}}}"#),
+    );
+    assert_eq!(status, 200);
+    let n = JsonVal::parse(&body)?.get("input_tokens").and_then(JsonVal::as_i64).unwrap();
+    let max = i64::from(opts.kv_pool_tokens) - n;
+    let request = |count| format!(r#"{{"messages":{messages},"max_tokens":{count},"stream":true}}"#);
+    let (status, body) = post("/v1/messages", &request(max));
+    assert_eq!(status, 200, "request fitting physical pool must be admitted: {body}");
+    for (path, request) in [
+        ("/v1/messages", request(max + 1)),
+        ("/v1/chat/completions", request(524_288)),
+        ("/v1/responses", r#"{"input":"small pool","max_output_tokens":524288}"#.to_string()),
+    ] {
+        let (status, body) = post(path, &request);
+        assert_eq!(status, 400, "{path}: {body}");
+        assert!(body.contains("physical KV pool"), "{path}: {body}");
+    }
+    running.shutdown();
+    Ok(())
+}
+
 fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     let opts = EngineInitOptions {
         lib_path: dylib_path.to_string_lossy().into_owned(),
@@ -765,6 +826,7 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
         gdn_state_bf16_ckpt: true,
     };
 
+    test_smaller_kv_pool(opts.clone())?;
     let loaded = Arc::new(LoadedEngine::load(&opts)?);
     assert_eq!(loaded.info().abi_version, ffi::SF_ABI_VERSION);
     assert_eq!(loaded.info().vocab_size, 248_320);
@@ -1070,6 +1132,30 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     let (cm, bm) = raw_http_call(port, "GET", "/metrics", None);
     assert_eq!(cm, 200);
     let met = JsonVal::parse(&bm)?;
+    for (key, value) in [
+        ("ll12_direct_dispatches", 11),
+        ("ll12_group_dispatches", 12),
+        ("ll12_tiled_dispatches", 13),
+        ("bf16_fallback_dispatches", 0),
+        ("ple_host_gather_us", 15),
+        ("ple_wait_before_commit_us", 16),
+        ("ll12_resident_bytes", 48_000_000_000),
+        ("metal_allocated_bytes", 82_000_000_000),
+        ("metal_current_allocated_bytes", 82_100_000_000),
+        ("kv_pool_bytes", 13_000_000_000),
+        ("scratch_bytes", 512_000_000),
+        ("mtp_proposed_total", 0),
+        ("mtp_accepted_total", 0),
+        ("mtp_prefix_resumes", 25),
+        ("mtp_prefix_fallbacks", 26),
+        ("max_verify_slots", 27),
+        ("max_verify_rows", 28),
+        ("ple_prefetched_rows", 29),
+        ("ll12_routed_bytes", 30),
+    ] {
+        assert_eq!(met.get(key).and_then(JsonVal::as_i64), Some(value), "{key}");
+    }
+    assert_eq!(met.get("ple_rows"), met.get("prefill_tokens_total"));
     let emitted = met
         .get("emitted_tokens_total")
         .and_then(|v| v.as_i64())
@@ -1089,7 +1175,7 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     running.shutdown();
 
     println!(
-        "[mock-test] PASS: ABI layout, UTF-8 multi-step boundary, cached_tokens, ignore_eos, \
+        "[mock-test] PASS: ABI layout, runtime metrics, KV admission, UTF-8 multi-step boundary, cached_tokens, ignore_eos, \
          enable_thinking, prediction, OpenAI Chat/Responses, Anthropic Messages, native tool calls/results, \
          and C=64 streaming ({total_c64_toks} tokens)!"
     );

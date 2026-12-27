@@ -5,6 +5,7 @@
 // ============================================================================
 
 #include "sf_metal_ctx.h"
+#include "sf_device_layout.h"
 #include "sf_pack.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -194,6 +195,7 @@ bool SfMetalContext::init(const SfContextConfig& cfg, std::string* out_err) {
             if (out_err) *out_err = "GPU does not support MTLGPUFamilyApple9 (bfloat16 simdgroup_matrix required)";
             return false;
         }
+        if (!check_device_layout(device_, out_err)) return false;
         device_.shouldMaximizeConcurrentCompilation = YES;
 
         queue_ = [device_ newCommandQueueWithMaxCommandBufferCount:128];
@@ -517,6 +519,7 @@ SfBufferSlice SfMetalContext::alloc_buffer(uint64_t nbytes, bool shared_cpu_visi
         SfBufferSlice out;
         if (device_ == nil) return out;
         const uint64_t aligned_bytes = sf::pack::align_up_u64(std::max<uint64_t>(nbytes, 256ULL), kTensorAlignBytes);
+        if (aligned_bytes < nbytes || aligned_bytes > device_.maxBufferLength) return out;
         const MTLResourceOptions opts = shared_cpu_visible
                                             ? MTLResourceStorageModeShared
                                             : MTLResourceStorageModePrivate;
@@ -572,9 +575,17 @@ bool SfMetalContext::allocate_state_and_scratch_pools(std::string* out_err) {
     // 1. Configure & allocate `SfGpuStatePoolLayout`
     auto& lay = state_bufs_.layout;
     lay.max_slots          = cfg_.max_slots;
-    lay.total_kv_pages     = (cfg_.kv_pool_tokens + kKvPageTokens - 1u) / kKvPageTokens;
+    lay.total_kv_pages     = state::kv_pages_for_tokens(cfg_.kv_pool_tokens);
     lay.qsa_layers         = static_cast<uint32_t>(kNumFullAttnLayers + (cfg_.enable_mtp ? kMtpNumLayers : 0));
-    lay.max_pages_per_slot = (cfg_.max_model_len + kKvPageTokens - 1u) / kKvPageTokens;
+    lay.max_pages_per_slot = state::kv_pages_for_tokens(cfg_.max_model_len);
+
+    const uint64_t pool_bytes = lay.qsa_k_bytes() + lay.qsa_v_bytes() +
+                                lay.qsa_idx_raw_bytes() + lay.qsa_idx_blk_bytes();
+    if (lay.qsa_k_bytes() > device_.maxBufferLength ||
+        pool_bytes + device_.currentAllocatedSize > device_.recommendedMaxWorkingSetSize) {
+        if (out_err) *out_err = "Requested KV pool exceeds Metal limits. Reduce --kv-pool-tokens";
+        return false;
+    }
 
     state_bufs_.qsa_k       = alloc_buffer(lay.qsa_k_bytes(),       /*shared=*/false, "sf_qsa_k_pool");
     state_bufs_.qsa_v       = alloc_buffer(lay.qsa_v_bytes(),       /*shared=*/false, "sf_qsa_v_pool");
@@ -653,6 +664,7 @@ bool SfMetalContext::allocate_state_and_scratch_pools(std::string* out_err) {
     const auto a_H_alt     = ap.reserve(uint64_t(max_m) * kHcHiddenSize * 2ULL);
     const auto a_ple_t1    = ap.reserve(uint64_t(max_m) * kHcHiddenSize * 2ULL);
     const auto a_ple_t2    = ap.reserve(uint64_t(max_m) * kHcHiddenSize * 2ULL);
+    const auto a_ple_input = ap.reserve(uint64_t(max_m) * kHiddenSize * 2ULL);
     const auto a_x_mixed   = ap.reserve(uint64_t(max_m) * kHiddenSize * 2ULL);
     const auto a_branch    = ap.reserve(uint64_t(max_m) * kHiddenSize * 2ULL);
     const auto a_hc_inj    = ap.reserve(uint64_t(max_m) * kHcCount * sizeof(float));
@@ -769,6 +781,7 @@ bool SfMetalContext::allocate_state_and_scratch_pools(std::string* out_err) {
     scratch_.H_alt               = ArenaPlanner::bind(arena_buf, a_H_alt);
     scratch_.ple_tmp_8192        = ArenaPlanner::bind(arena_buf, a_ple_t1);
     scratch_.ple_tmp2_8192       = ArenaPlanner::bind(arena_buf, a_ple_t2);
+    scratch_.ple_input_bf16      = ArenaPlanner::bind(arena_buf, a_ple_input);
     scratch_.x_mixed             = ArenaPlanner::bind(arena_buf, a_x_mixed);
     scratch_.branch_out          = ArenaPlanner::bind(arena_buf, a_branch);
     scratch_.hc_inj_w            = ArenaPlanner::bind(arena_buf, a_hc_inj);

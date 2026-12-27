@@ -3,7 +3,7 @@
 // pack/sf_mmap_loader.h — Zero-Copy 16 KiB-Aligned `.sfpack` `mmap` + Metal Loader
 //
 // Pure C++20 AND Objective-C++20 compatible:
-//   - Wraps an entire `.sfpack` file (`<= 348 GiB`, e.g. ~47 GiB 4-bit dual-view
+//   - Wraps an entire `.sfpack` file (checked against MTLDevice.maxBufferLength, e.g. 4-bit dual-view
 //     Qwen4-35B-A3B + PLE + MTP + Q4_G64 DFlash2) in a single `PROT_READ, MAP_SHARED`
 //     `mmap` and a single zero-copy `MTLResourceStorageModeShared` `MTLBuffer`
 //     via `[MTLDevice newBufferWithBytesNoCopy:...]`.

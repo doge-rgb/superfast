@@ -247,6 +247,31 @@ pub struct SfMetrics {
     pub total_draft_gpu_ms: f64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SfRuntimeMetrics {
+    pub ll12_direct_dispatches: u64,
+    pub ll12_group_dispatches: u64,
+    pub ll12_tiled_dispatches: u64,
+    pub bf16_fallback_dispatches: u64,
+    pub ple_host_gather_us: u64,
+    pub ple_wait_before_commit_us: u64,
+    pub ple_rows: u64,
+    pub ll12_resident_bytes: u64,
+    pub metal_allocated_bytes: u64,
+    pub metal_current_allocated_bytes: u64,
+    pub kv_pool_bytes: u64,
+    pub scratch_bytes: u64,
+    pub mtp_proposed_total: u64,
+    pub mtp_accepted_total: u64,
+    pub mtp_prefix_resumes: u64,
+    pub mtp_prefix_fallbacks: u64,
+    pub max_verify_slots: u64,
+    pub max_verify_rows: u64,
+    pub ple_prefetched_rows: u64,
+    pub ll12_routed_bytes: u64,
+}
+
 // Compile-time struct size, alignment, and byte-offset verification matching `include/sf_abi.h`.
 const _: () = {
     assert!(std::mem::size_of::<*const c_void>() == 8);
@@ -334,6 +359,14 @@ const _: () = {
     assert!(std::mem::offset_of!(SfMetrics, total_prefill_gpu_ms) == 104);
     assert!(std::mem::offset_of!(SfMetrics, total_decode_gpu_ms) == 112);
     assert!(std::mem::offset_of!(SfMetrics, total_draft_gpu_ms) == 120);
+
+    assert!(std::mem::size_of::<SfRuntimeMetrics>() == 160);
+    assert!(std::mem::align_of::<SfRuntimeMetrics>() == 8);
+    assert!(std::mem::offset_of!(SfRuntimeMetrics, ll12_direct_dispatches) == 0);
+    assert!(std::mem::offset_of!(SfRuntimeMetrics, ple_host_gather_us) == 32);
+    assert!(std::mem::offset_of!(SfRuntimeMetrics, metal_allocated_bytes) == 64);
+    assert!(std::mem::offset_of!(SfRuntimeMetrics, mtp_proposed_total) == 96);
+    assert!(std::mem::offset_of!(SfRuntimeMetrics, mtp_prefix_fallbacks) == 120);
 };
 
 // Raw POSIX dlopen / dlsym / dlclose / dlerror
@@ -365,6 +398,8 @@ type FnEngineCreate = unsafe extern "C" fn(*const SfInitCfg, *mut *mut SfEngineO
 type FnEngineDestroy = unsafe extern "C" fn(*mut SfEngineOpaque);
 type FnEngineInfo = unsafe extern "C" fn(*const SfEngineOpaque, *mut SfEngineInfo) -> i32;
 type FnEngineMetrics = unsafe extern "C" fn(*const SfEngineOpaque, *mut SfMetrics) -> i32;
+type FnEngineRuntimeMetrics =
+    unsafe extern "C" fn(*const SfEngineOpaque, *mut SfRuntimeMetrics) -> i32;
 type FnEngineResetCache = unsafe extern "C" fn(*mut SfEngineOpaque) -> i32;
 type FnEngineTokenize = unsafe extern "C" fn(
     *const SfEngineOpaque,
@@ -441,6 +476,7 @@ pub struct LoadedEngine {
     fn_destroy: FnEngineDestroy,
     fn_info: FnEngineInfo,
     fn_metrics: FnEngineMetrics,
+    fn_runtime_metrics: Option<FnEngineRuntimeMetrics>,
     fn_reset_cache: FnEngineResetCache,
     fn_tokenize: FnEngineTokenize,
     fn_ordinary: FnEngineTokenize,
@@ -487,6 +523,8 @@ impl LoadedEngine {
             let fn_destroy: FnEngineDestroy = load_sym(handle, "sf_engine_destroy")?;
             let fn_info: FnEngineInfo = load_sym(handle, "sf_engine_info")?;
             let fn_metrics: FnEngineMetrics = load_sym(handle, "sf_engine_metrics")?;
+            // ABI v1 libraries predating the optional runtime counters remain usable.
+            let fn_runtime_metrics = load_sym(handle, "sf_engine_runtime_metrics").ok();
             let fn_reset_cache: FnEngineResetCache = load_sym(handle, "sf_engine_reset_cache")?;
             let fn_tokenize: FnEngineTokenize = load_sym(handle, "sf_engine_tokenize")?;
             let fn_ordinary: FnEngineTokenize = load_sym(handle, "sf_engine_tokenize_ordinary")?;
@@ -575,6 +613,7 @@ impl LoadedEngine {
                 fn_destroy,
                 fn_info,
                 fn_metrics,
+                fn_runtime_metrics,
                 fn_reset_cache,
                 fn_tokenize,
                 fn_ordinary,
@@ -617,6 +656,13 @@ impl LoadedEngine {
         } else {
             Err(rc)
         }
+    }
+
+    pub fn runtime_metrics(&self) -> Option<SfRuntimeMetrics> {
+        let read = self.fn_runtime_metrics?;
+        let mut out = SfRuntimeMetrics::default();
+        let rc = unsafe { read(self.engine, &mut out) };
+        (rc == SF_OK).then_some(out)
     }
 
     pub fn tokenize(&self, text: &str) -> Result<Vec<i32>, i32> {

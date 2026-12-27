@@ -6,6 +6,7 @@
 #import <Metal/Metal.h>
 
 #include "pack/sf_mmap_loader.h"
+#include "pack/sf_ll12_codec.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
@@ -136,6 +137,11 @@ bool is_regular_file_path(const char* p) {
     return (::stat(p, &st) == 0) && S_ISREG(st.st_mode);
 }
 
+bool supported_header(const SfPackHeader& h) {
+    return (h.version == kSfPackVersion && std::memcmp(h.magic, kSfPackMagic, 8) == 0) ||
+           (h.version == kSfPackVersionV2 && std::memcmp(h.magic, kSfPackMagicV2, 8) == 0);
+}
+
 bool peek_sfpack_header(const std::string& path, SfPackHeader* out_hdr) {
     struct stat st {};
     if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
@@ -146,7 +152,7 @@ bool peek_sfpack_header(const std::string& path, SfPackHeader* out_hdr) {
     const ssize_t n = ::pread(fd, &hdr, sizeof(hdr), 0);
     ::close(fd);
     if (n != static_cast<ssize_t>(sizeof(hdr))) return false;
-    if (std::memcmp(hdr.magic, kSfPackMagic, 8) != 0 || hdr.version != kSfPackVersion) return false;
+    if (!supported_header(hdr)) return false;
     if (hdr.total_file_bytes != static_cast<uint64_t>(st.st_size)) return false;
     if ((hdr.total_file_bytes % kSfPackPageAlign) != 0) return false;
     if (out_hdr != nullptr) *out_hdr = hdr;
@@ -477,13 +483,6 @@ bool SfMmapLoader::open(
                            ") is not 16 KiB page-aligned: " + pack_file);
         return false;
     }
-    if (file_bytes > sf::kM3UltraMaxBufferBytes) {
-        ::close(fd);
-        set_err(out_error, ".sfpack file length (" + std::to_string(file_bytes) +
-                           ") exceeds M3 Ultra 348 GiB single-MTLBuffer limit");
-        return false;
-    }
-
     void* raw_map = ::mmap(nullptr, static_cast<size_t>(file_bytes), PROT_READ, MAP_SHARED, fd, 0);
     if (raw_map == MAP_FAILED || raw_map == nullptr) {
         const std::string emsg = std::strerror(errno);
@@ -505,15 +504,10 @@ bool SfMmapLoader::open(
     mtl_device_opaque_ = mtl_device_opaque;
 
     std::memcpy(&header_, mapped_base_, sizeof(SfPackHeader));
-    if (std::memcmp(header_.magic, kSfPackMagic, 8) != 0) {
+    const bool compact = header_.version == kSfPackVersionV2;
+    if (!supported_header(header_)) {
         close();
-        set_err(out_error, "Invalid .sfpack magic (expected SFPACK01): " + pack_file);
-        return false;
-    }
-    if (header_.version != kSfPackVersion) {
-        const uint32_t v = header_.version;
-        close();
-        set_err(out_error, "Unsupported .sfpack version " + std::to_string(v));
+        set_err(out_error, "Unsupported .sfpack magic/version: " + pack_file);
         return false;
     }
     if (header_.total_file_bytes != file_bytes) {
@@ -538,7 +532,7 @@ bool SfMmapLoader::open(
         return false;
     }
 
-    if (opts.verify_table_sha256) {
+    if (compact || opts.verify_table_sha256) {
         CC_SHA256_CTX ctx;
         CC_SHA256_Init(&ctx);
         CC_SHA256_Update(&ctx, mapped_base_, 96u);
@@ -570,7 +564,7 @@ bool SfMmapLoader::open(
             const uint64_t max_buf = static_cast<uint64_t>([dev maxBufferLength]);
             if (mapped_bytes_ > max_buf) {
                 close();
-                set_err(out_error, ".sfpack size (" + std::to_string(mapped_bytes_) +
+                set_err(out_error, ".sfpack size (" + std::to_string(file_bytes) +
                                    ") exceeds MTLDevice.maxBufferLength (" + std::to_string(max_buf) + ")");
                 return false;
             }
@@ -608,6 +602,9 @@ bool SfMmapLoader::open(
         return true;
     };
 
+    bool have_manifest = false;
+    bool routed[40][2]{};
+    uint32_t routed_count = 0;
     for (uint32_t i = 0; i < header_.num_tensors; ++i) {
         const SfTensorDesc& d = descs[i];
         if (std::memchr(d.name, '\0', sizeof(d.name)) == nullptr) {
@@ -625,6 +622,37 @@ bool SfMmapLoader::open(
             !check_range(d.sb_offset, d.sb_nbytes, d.name, "sb_offset") ||
             !check_range(d.bias_offset, d.bias_nbytes, d.name, "bias_offset") ||
             !check_range(d.swizzled_offset, d.swizzled_nbytes, d.name, "swizzled_offset")) {
+            close();
+            return false;
+        }
+
+        // In v2 logical BF16 dimensions must never authorize a raw read of
+        // either the 12-bit payload or the host-only PLE manifest.
+        const bool up = d.role == SF_ROLE_MOE_EXPERTS_GATE_UP;
+        const bool expert = (up || d.role == SF_ROLE_MOE_EXPERTS_DOWN) &&
+                            d.layer_idx >= 0 && d.layer_idx < 40;
+        const bool ll = (d.flags & SF_TENSOR_FLAG_LL12_ROW) != 0;
+        const bool ext = (d.flags & SF_TENSOR_FLAG_EXTERNAL_PLE) != 0;
+        bool valid = ll == (compact && expert) && ext == (compact && d.role == SF_ROLE_PLE_SHARD);
+        if (valid && ll) {
+            const uint64_t n = up ? 256ULL * 1024 * 2048 : 256ULL * 2048 * 512;
+            valid = !routed[d.layer_idx][up] && d.dtype == SF_DTYPE_BF16 && d.ndim == 3 &&
+                    d.shape[0] == 256 && d.shape[1] == (up ? 1024 : 2048) &&
+                    d.shape[2] == (up ? 2048 : 512) && d.data_nbytes == n * 3 / 2 &&
+                    d.sb_nbytes >= n / 64 && d.sb_nbytes <= n / 64 + n * 2 &&
+                    !(d.sb_nbytes & 1) && !d.swizzled_nbytes && !d.bias_nbytes;
+            routed[d.layer_idx][up] = true;
+            ++routed_count;
+        }
+        if (valid && ext) {
+            valid = !have_manifest && d.layer_idx == 1 && d.sub_idx == -1 &&
+                    d.dtype == SF_DTYPE_BF16 && d.ndim == 2 && d.shape[0] == sf::kPleTotalRows &&
+                    d.shape[1] == sf::kPleHeadDim && d.data_nbytes <= (1u << 20) &&
+                    !d.sb_nbytes && !d.bias_nbytes && !d.swizzled_nbytes;
+            have_manifest = true;
+        }
+        if (!valid) {
+            set_err(out_error, std::string("Invalid compact storage descriptor: ") + d.name);
             close();
             return false;
         }
@@ -691,11 +719,18 @@ bool SfMmapLoader::open(
         }
     }
 
+    if (compact && (!have_manifest || routed_count != 80 || header_.pack_kind != SF_PACK_KIND_QWEN4_TARGET ||
+                    !(header_.flags & SF_PACK_FLAG_FULL_BF16) || (header_.flags & SF_PACK_FLAG_QUANT_AFFINE))) {
+        set_err(out_error, "SFPACK02 requires external PLE and 40 pairs of LL12 routed experts");
+        close();
+        return false;
+    }
+
     // Synthesize 128 zero-copy per-shard views if consolidated [160003584, 128] PLE table is present
     const int32_t ple_cons_idx = role_grid_[1 - kMinLayerIdx][SF_ROLE_PLE_SHARD];
     if (ple_cons_idx >= 0 && !has_ple_shards_) {
         const SfTensorView& cons = views_[static_cast<size_t>(ple_cons_idx)];
-        if (cons.ndim == 2 &&
+        if (!(cons.flags & SF_TENSOR_FLAG_EXTERNAL_PLE) && cons.ndim == 2 &&
             cons.shape[0] == static_cast<uint64_t>(sf::kPleTotalRows) &&
             cons.shape[1] == static_cast<uint64_t>(sf::kPleHeadDim)) {
             const uint64_t shard_data_b = cons.data_nbytes / static_cast<uint64_t>(sf::kPleNumShards);
@@ -769,7 +804,7 @@ bool SfMmapLoader::open(
         for (auto& th : pool) th.join();
     }
 
-    if (opts.verify_tensor_sha256 && !views_.empty()) {
+    if ((compact || opts.verify_tensor_sha256) && !views_.empty()) {
         std::atomic<uint32_t> next_idx{0};
         std::atomic<int32_t>  failed_idx{-1};
         std::vector<std::thread> pool;
@@ -782,7 +817,18 @@ bool SfMmapLoader::open(
                     if (idx >= views_.size()) break;
                     const SfTensorView& v = views_[idx];
                     uint8_t digest[32];
-                    sf_sha256_bytes(v.host_data, v.data_nbytes, digest);
+                    if (v.flags & SF_TENSOR_FLAG_LL12_ROW) {
+                        // The shader follows offsets in side. Always verify both streams.
+                        CC_SHA256_CTX ctx;
+                        CC_SHA256_Init(&ctx);
+                        CC_SHA256_Update(&ctx, v.host_data, static_cast<CC_LONG>(v.data_nbytes));
+                        CC_SHA256_Update(&ctx, v.host_sb, static_cast<CC_LONG>(v.sb_nbytes));
+                        CC_SHA256_Final(digest, &ctx);
+                        if (!ll12::valid_side(v.host_data, v.data_nbytes / ll12::bytes, v.host_sb, v.sb_nbytes))
+                            failed_idx.store(static_cast<int32_t>(idx));
+                    } else {
+                        sf_sha256_bytes(v.host_data, v.data_nbytes, digest);
+                    }
                     if (std::memcmp(digest, v.desc->sha256, 32) != 0) {
                         int32_t expected = -1;
                         failed_idx.compare_exchange_strong(expected, static_cast<int32_t>(idx));
@@ -796,7 +842,7 @@ bool SfMmapLoader::open(
         if (bad >= 0) {
             const std::string bad_name = views_[static_cast<size_t>(bad)].name_cstr();
             close();
-            set_err(out_error, "Tensor SHA-256 mismatch for '" + bad_name + "'");
+            set_err(out_error, "Tensor integrity check failed for '" + bad_name + "'");
             return false;
         }
     }
