@@ -2,95 +2,75 @@
 
 [English](README.md) | **简体中文**
 
-面向 Apple Silicon 的零框架 **Qwen4-35B-A3B** 原生 GPU 推理引擎——直接基于 **Metal 4.1**、C++20/ObjC++ 与零第三方依赖（仅 `std`）的 Rust HTTP/SSE 服务端编写，不依赖 MLX、oMLX、MPSGraph、PyTorch 或 llama.cpp。支持 **满血 BF16**（105.5 GiB，支持 GPU 启动时逐比特无损 12-bit 指数压缩 `LL12`）与 **4-bit**（46.6 GiB）`.sfpack` 零拷贝权重、原生 **MTP + 5 层 DFlash2**（`L=8/16`、top-32 概率树）+ **学习型替换 Copy/SAM** 投机解码、**Radix GDN+QSA** 前缀缓存，以及 **1M** 上下文下的 **64 并发槽位**。
+面向 Apple Silicon 的零框架 **Qwen4-35B-A3B** 原生 GPU 推理引擎——直接基于 **Metal 4.1**、C++20/ObjC++ 与零第三方依赖（仅 `std`）的 Rust HTTP/SSE 服务端编写，不依赖 MLX、oMLX、MPSGraph、PyTorch 或 llama.cpp。默认以模型原生 **1M（`1,048,576` tokens）** 上下文运行 **满血 BF16**（`105.5 GiB`，GPU 启动时逐比特无损 12-bit 指数压缩 `LL12`），内置 **MTP + 5 层 DFlash2**（`L=8/16`、top-32 概率树）+ **Copy/SAM** 混合投机解码、**64-token CoW Radix GDN+QSA** 前缀缓存与 **64 并发槽位** *(同时兼容 4-bit `.sfpack` 权重)*。
 
-## 实测对比 oMLX 0.8.9（M3 Ultra · 80 核 GPU · 512 GiB）
+## 满血 BF16 · 1M 上下文实测对比 oMLX 0.8.9（M3 Ultra · 80 核 GPU · 512 GiB）
 
-### 1. 满血 BF16（`Qwen4-35B-A3B-Uncensored` + DFlash2）
+在统一 **1M（`1,048,576`）** 上下文窗口下，使用完全相同的 `Qwen4-35B-A3B-Uncensored` 满血 BF16 主权重与 `DFlash2` 草稿权重，按 29 组 SHA-256 哈希一致的流式 HTTP 请求外加 `146.6k` 超长上下文配对实测（[详细报告](bench/BENCHMARK_BF16_VS_OMLX.md) · [原始 JSON](bench/results/bf16_vs_omlx.json)）。
 
-使用完全相同的 BF16 主权重与 DFlash2 草稿权重，按 29 组哈希一致的流式 HTTP 请求配对实测（[详细报告](bench/BENCHMARK_BF16_VS_OMLX.md) · [原始 JSON](bench/results/bf16_vs_omlx.json)）。
-
-| 测试项 | superfast | oMLX 0.8.9 | 加速倍数 |
+| 测试项 | superfast (1M) | oMLX 0.8.9 (1M) | 加速倍数 |
 | --- | ---: | ---: | ---: |
-| Story 自然语言单路 (`C=1`), tok/s | **112.72** *(直测 **112.4 / 143.5**)* | 73.33 | **1.54×** |
-| Code rename 代码改写 (`C=1` / `C=2`), tok/s | **844.01** *(直测 **841.7 / 728.9**)* | 216.35 | **3.90×** |
-| C++20 代码重构 (`C=1` / `C=2`), tok/s | **474.64 / 631.13** | — | — |
-| 新写 Python 代码 (`C=1` / `C=2`), tok/s | **172.52 / 233.28** | — | — |
-| `C=1` 并发 sum / wall, tok/s | **139.74 / 133.28** | 86.76 / 83.09 | **1.61× / 1.60×** |
-| `C=2` 并发 sum / wall, tok/s | **155.87 / 144.37** | 100.04 / 92.33 | **1.56× / 1.56×** |
-| `C=4` 并发 sum / wall, tok/s | **179.26 / 175.19** | 149.24 / 130.41 | **1.20× / 1.34×** |
-| `C=8` 并发 sum / wall, tok/s | **233.60 / 228.48** | 220.41 / 166.12 | **1.06× / 1.38×** |
-| `C=16` 并发 sum / wall, tok/s | **416.41 / 415.41** | — *(上限 C=8)* | **2.50×** vs C=8 wall |
-| `C=32` 并发 sum / wall, tok/s | **706.65 / 704.87** | — *(上限 C=8)* | **4.24×** vs C=8 wall |
-| `C=64` 并发 sum / wall, tok/s | **681.98 / 679.63** | — *(上限 C=8)* | **4.09×** vs C=8 wall |
-| 冷 Prefill `7.5k`, tok/s | **2,920.83** | 2,823.31 | **1.03×** |
-| 冷 Prefill `29.3k`, tok/s | **2,917.29** | 2,765.18 | **1.06×** |
-| `29.3k` 首次冷首字 TTFT, ms | **10,040.23** | 10,601.34 | **1.06×** |
-| `29.3k` 同问题缓存重问 TTFT, ms | **2.77** | 516.72 | **186.5×** |
-| `29.3k` 换问题缓存命中 TTFT, ms | **145.50** | 876.67 | **6.03×** |
-| `29.3k` 多轮追问 TTFT, ms | **91.22** | 447.58 | **4.91×** |
+| 冷启动就绪耗时, s | **10.0** | 41.0 | **4.10×** |
+| Story 自然语言单路 (`C=1`), tok/s | **113.08** *(直测 **112.4 / 143.5**)* | 74.09 | **1.53×** |
+| Story 同前缀重问 TTFT, ms | **2.45** | 77.22 | **31.5×** |
+| Code rename 代码改写 (`C=1`), tok/s | **845.26** *(直测 **841.7 / 728.9**)* | 229.61 | **3.68×** |
+| C++20 重构 / 新写 Python (`C=1` / `C=2`), tok/s | **474.6 / 631.1** · **172.5 / 233.3** | — | — |
+| `C=1` 并发 sum / wall, tok/s | **140.86 / 134.20** | 88.79 / 86.45 | **1.59× / 1.55×** |
+| `C=2` 并发 sum / wall, tok/s | **158.45 / 148.42** | 110.31 / 99.18 | **1.44× / 1.50×** |
+| `C=4` 并发 sum / wall, tok/s | **179.92 / 177.08** | 150.49 / 130.70 | **1.20× / 1.35×** |
+| `C=8` 并发 sum / wall, tok/s | **233.96 / 229.82** | 226.90 / 175.47 | **1.03× / 1.31×** |
+| `C=16` 并发 sum / wall, tok/s | **420.74 / 419.74** | — *(上限 C=8)* | **2.39×** vs C=8 wall |
+| `C=32` 并发 sum / wall, tok/s | **711.35 / 709.52** | — *(上限 C=8)* | **4.04×** vs C=8 wall |
+| `C=64` 并发 sum / wall, tok/s | **685.94 / 683.57** | — *(上限 C=8)* | **3.90×** vs C=8 wall |
+| 冷 Prefill `7.5k` / `29.3k`, tok/s | **2,921.02 / 2,930.93** | 2,804.79 / 2,788.73 | **1.04× / 1.05×** |
+| `7.5k` 换问题缓存命中 TTFT, ms | **148.37** | 1,504.37 | **10.1×** |
+| `29.3k` 首次冷首字 TTFT, ms | **9,987.15** | 10,629.86 | **1.06×** |
+| `29.3k` 同问题重问 TTFT, ms | **2.81** | 456.97 | **162.6×** |
+| `29.3k` 换问题缓存命中 TTFT, ms | **145.56** | 927.32 | **6.37×** |
+| `29.3k` 多轮追问 TTFT, ms | **88.95** | 445.67 | **5.01×** |
+| `146.6k` 超长上下文冷 Prefill, tok/s | 2,276.67 | **2,615.47** | 0.87× |
+| `146.6k` 换问题缓存命中 TTFT, ms | **184.10** *(命中 146,560)* | 3,338.57 *(命中 143,360)* | **18.1×** |
+| `146.6k` 同问题重问 TTFT, ms | **15.02** *(命中 146,642)* | 1,218.05 *(命中 146,637)* | **81.1×** |
 
-### 2. 4-bit（`Qwen4-35B-A3B-Unbound` + DFlash2）
+## 相对 oMLX 的核心优化点
 
-流式 HTTP 与 C ABI 直测对比 `oMLX 0.8.9`（[详细报告](bench/BENCHMARK_REPORT.md) · [64-Agent 压测](bench/BENCHMARK_100X_REPORT.md) · [原始 JSON](bench/results/vs_omlx_4bit.json)）。
-
-| 测试项 | superfast | oMLX (`dflash2`) | oMLX (`none`) | 相对 `dflash2` 倍数 |
-| --- | ---: | ---: | ---: | ---: |
-| Story 自然语言单路 (`C=1`), tok/s | 143.34 *(直测 **145.52**)* | 143.50 | **153.00** | 1.00× |
-| Code rename 代码改写 (`C=1` / `C=2`), tok/s | **987.79** *(直测 **996.9 / 998.9**)* | 394.00 | 150.60 | **2.51×** *(**6.56×** vs none)* |
-| C++20 代码重构 (`C=1` / `C=2`), tok/s | **625.66 / 886.82** | — | — | — |
-| 新写 Python 代码 (`C=1` / `C=2`), tok/s | **215.53 / 320.52** | — | — | — |
-| `C=1` (`T=1`) 并发 sum / wall, tok/s | **174.08 / 170.55** | 171.39 / 163.64 | 152.97 / 146.61 | **1.02× / 1.04×** |
-| `C=2` (`T=1`) 并发 sum / wall, tok/s | **243.22** / 196.05 | 180.66 / 167.29 | 222.12 / **196.60** | **1.35× / 1.17×** |
-| `C=4` (`T=1`) 并发 sum / wall, tok/s | **338.06 / 333.73** | 303.64 / 275.27 | 323.44 / 295.04 | **1.11× / 1.21×** |
-| `C=8` (`T=1`) 并发 sum / wall, tok/s | **476.78 / 467.69** | 412.28 / 382.41 | 391.32 / 348.48 | **1.16× / 1.22×** |
-| `C=16` (`T=1`) 并发 sum / wall, tok/s | **599.26 / 591.44** | — *(上限 C=8)* | — | **1.55×** vs C=8 wall |
-| `C=32` (`T=1`) 并发 sum / wall, tok/s | **782.89 / 771.03** | — *(上限 C=8)* | — | **2.02×** vs C=8 wall |
-| `C=64` (`T=1`) 并发 sum / wall, tok/s | **847.57 / 839.04** | — *(上限 C=8)* | — | **2.19×** vs C=8 wall |
-| 冷 Prefill `7.5k`, tok/s | **3,011.79** | 2,869.00 | — | **1.05×** |
-| 冷 Prefill `29.3k`, tok/s | **2,938.34** | 2,834.10 | — | **1.04×** |
-| `7.5k` 换问题缓存命中 TTFT, ms | **81.74** | 1,463.00 | — | **17.9×** |
-| `29.3k` 同问题缓存重问 TTFT, ms | **2.13** | 515.00 | — | **241.8×** |
-| `29.3k` 换问题缓存命中 TTFT, ms | **74.96** | 820.00 | — | **10.9×** |
-| `29.3k` 多轮追问 TTFT, ms | **57.01** | 405.00 | — | **7.10×** |
-| **64 并行编程 Agent**（共享 `29.3k` 前缀） | **952.61 生成 tok/s** *(21.50 s)* | — | — | — |
+1. **零框架原生 Metal 4.1 + 逐比特无损 `LL12` BF16 压缩（单流自然语言/综合提速 `1.53×–1.59×`）**
+   彻底去除 Python/MLX 动态构图与逐算子调度开销；在 512 GiB 统一内存机器启动时，将带宽受限的 BF16 权重直接在 GPU 内无损编码为 **12-bit 指数位平面（`LL12`，0 ULP 误差）**，访存带宽直接降低 **25%**，并配合多行融合超连接（`HC`）、4 路 Split-K 投影（`M ≤ 48`）、融合 BF16 路由与间接/分块 `LL12` MoE，以及 3,880 线程组零落盘 LM Head。
+2. **原生 `MTP + DFlash2` 概率树 + 在线替换 Copy/SAM 混合投机（代码改写提速 `3.68×`，达 `845.26 tok/s`）**
+   通过成本校准 `E[tok]/ms` 规划器，将 Qwen4 原生 1 层 BF16 **MTP** 头（`H_39` + anchor）与 5 层 **DFlash2** 块扩散草稿（`L=8/16`，采集第 `{20, 24, 28, 32, 36}` 层特征 + 分层 top-32 耦合 Gumbel 树）及 O(1) 学习型标识符替换 **Copy / Skeleton SAM** 草稿协同验证（自然语言平均 **2.05 tok/步**，代码改写达 **34.11 tok/步**）。
+3. **64-Token 细粒度 CoW Radix GDN+QSA 前缀缓存（长文换问首字提速 `6.4×–18.1×`，同问重放提速 `81×–163×`）**
+   按 64-token 细粒度保存写时复制 QSA + MTP KV 分页、循环 GatedDeltaNet 状态与卷积环快照及 4 KiB 末层混合向量，避免 oMLX 因粗粒度分块重算上千尾部 token（`146.6k` 长文换问首字从 **3,338.57 ms** 降至 **184.10 ms**）。
+4. **单 `MTLBuffer` 零拷贝 `.sfpack` + 64 并发 1M 连续批处理（峰值吞吐达 oMLX 上限 `4.04×`，冷启动快 `4.1×`）**
+   主模型、MTP、DFlash2 与分词器单文件 `mmap` 直通 GPU（冷启动仅 **~10 s**，oMLX 需 **41 s**）；依托 Qwen4 仅 10+1 层稀疏索引全注意力的紧凑结构，仅用 ~25.4 GiB 即提供原生 **1M（`1,048,576`）** 物理分页 KV 池，支持 **64 路连续批处理** 扩展至 **711.35 tok/s**（oMLX `C=8` 墙钟上限的 **4.04×**）。
 
 ## 快速开始
 
 环境要求：支持 Metal 4.1 的 macOS、Apple Clang（C++20）、Cargo、Python 3.10+。
 
 ```sh
-# 1. 打包权重为单文件零拷贝 .sfpack
-python3 pack/sf_pack_qwen4.py --model models/Qwen4-35B-A3B-Unbound-MLX-4bit \
-    --dflash models/Qwen4-35B-A3B-Dflash2-Uncensored-Agent --output models/qwen4-unbound-4bit-dflash2.sfpack
+# 1. 将满血 BF16 主模型与 DFlash2 草稿打包为单文件零拷贝 .sfpack
 python3 pack/sf_pack_qwen4.py --model models/Qwen4-35B-A3B-Uncensored \
-    --dflash models/Qwen4-35B-A3B-Dflash2-Uncensored-Agent --output models/qwen4-openuncensored-bf16-dflash2.sfpack
+    --dflash models/Qwen4-35B-A3B-Dflash2-Uncensored-Agent \
+    --output models/qwen4-openuncensored-bf16-dflash2.sfpack
 
 # 2. 编译与自检（仅链接 macOS 系统原生框架）
 make all cli && bin/superfast-serve --mock-test && make test
 
-# 3. 启动服务（同时兼容 OpenAI 与 Anthropic 协议）
+# 3. 以原生 1M 上下文启动服务（同时兼容 OpenAI 与 Anthropic 协议）
 ./bin/superfast-serve --lib ./build/libsuperfast.dylib \
     --model ./models/qwen4-openuncensored-bf16-dflash2.sfpack \
-    --host 127.0.0.1 --port 18080 --max-slots 64 --spec-mode dflash2-tree --max-verify-rows 48
+    --host 127.0.0.1 --port 18080 --max-slots 64 --max-model-len 1048576 \
+    --spec-mode dflash2-tree --max-verify-rows 48
 ```
 
-- **接口支持**：`/v1/chat/completions`、`/v1/responses`、`/v1/messages`（含 `/count_tokens`）、`/v1/models`、`/tokenize`、`/detokenize`、`/metrics`、`/health`、`/cache/reset`。
+- **接口支持**：`/v1/chat/completions`、`/v1/responses`、`/v1/messages`（含 `/count_tokens`，完整支持 Claude 5 档 `output_config.effort` 与 `adaptive` 思考）、`/v1/models`、`/tokenize`、`/detokenize`、`/metrics`、`/health`、`/cache/reset`。
 - **Agent 与工具调用**：三套协议双向转换 Qwen4 `<tool_call>`；支持 Claude Code 嵌套 `WebSearch`（`web_search_20250305`，通过 `SF_WEBSEARCH_PYTHON` 调用 `ddgs`，`OFFLINE=1` 可关闭）。
-
-## 核心架构
-
-- **单 `MTLBuffer` 零拷贝 + 无损 `LL12` BF16 压缩**：`.sfpack` 将主模型、原生 MTP、5 层 DFlash2 与 BPE 分词器统一 `mmap` 直通 GPU；在 512 GiB 机器上启动时将带宽受限的 BF16 权重在 GPU 内无损编码为 12-bit 指数位平面（`LL12`，逐比特精确还原，0 ULP 误差）。
-- **Metal 4.1 算子（[kernels/](kernels/)）**：多行融合 HC（`inject + norm + up/mix`）、最高 `M = 48` 的 4 路 Split-K `LL12`/预打包投影、`M ≤ 12` 融合 BF16 路由选择、`M = 13–15` 间接分组与 `M ≥ 16` 矩阵分块 `LL12` MoE、3,880 线程组零落盘 LM Head，以及双链分块 GDN + QSA FlashAttention。
-- **混合投机解码（[src/sf_engine.mm](src/sf_engine.mm)）**：确定性成本校准 `E[tok]/ms` 规划器，将原生 1 层 BF16 **MTP**（`H_39` + anchor）与 5 层 `L=8/16` **DFlash2**（采集第 `{20, 24, 28, 32, 36}` 层特征 + 分层 top-32 选择器 + 耦合 Philox Gumbel 概率树）及在线编辑替换 Copy/SAM 续写（最高 48 行）协同融合。
-- **Radix 前缀缓存（[include/sf_state.hpp](include/sf_state.hpp)）**：64-token CoW QSA + MTP KV 分页、GDN/卷积状态快照、尾部前序检查点与 4 KiB 末层混合向量（同前缀重放首字 ~2.7 ms）。
 
 ## 复现基准测试
 
 ```sh
 make test-kernels && make test-verify
-python3 -B bench/paired_c12.py --pack 4bit --output bench/results/c12_4bit.json
+python3 -B bench/paired_bf16.py --base-url http://127.0.0.1:8004 \
+    --model qwen4-35b-a3b-superfast-bf16 --tag bf16-1m --extended --metrics --out bench/results/sf_bf16_1m.json
 python3 -B bench/paired_c12.py --pack bf16 --output bench/results/c12_bf16.json
-python3 -B bench/run_vs_omlx.py --launch --local-suite --max-verify-rows 48
-python3 -B bench/bench_100x_suite.py --launch --max-verify-rows 48 --concurrency 1,2,4,8,16,32,64
 ```
