@@ -153,56 +153,72 @@ KV_POOL_TOKENS=1048576 scripts/serve-m5-qwen4.sh dflash2-tree
 
 ## Cross-Device & Precision Comparison: RTX Spark N1X (`NVFP4`) vs M5 Max (`MLX-8bit` & Full `BF16`)
 
-🔗 **Cross-Device Repository & Raw Data**: [doge-rgb/superfast-blackwell](https://github.com/doge-rgb/superfast-blackwell) · [RTX Spark Paired Report](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md) · [Three-Way Summary JSON](bench/results/m5_max_128g_q8_vs_bf16_vs_spark.json) · [M5 8-bit Raw Runs](bench/results/m5_max_128g_q8/) · [Benchmark Client](bench/paired_m5.py) · [Full Prompts](bench/PROMPTS_M5_HORIZONTAL.md)
+🔗 **Cross-Device Repository & Raw Data**: [doge-rgb/superfast-blackwell](https://github.com/doge-rgb/superfast-blackwell) · [RTX Spark Latest Paired Report (`8d73939`)](https://github.com/doge-rgb/superfast-blackwell/blob/8d73939/bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md) · [Three-Way Summary JSON](bench/results/m5_max_128g_q8_vs_bf16_vs_spark.json) · [M5 8-bit Raw Runs](bench/results/m5_max_128g_q8/) · [Benchmark Client](bench/paired_m5.py) · [Full Prompts](bench/PROMPTS_M5_HORIZONTAL.md)
 
 - **Zero-Loss Conclusion**: Under a strict **100% zero-precision-loss** requirement, there is no faster precision format than our current setup (including `FP8` / `MXFP8`). Keeping **Full `BF16` paired with bit-exact lossless `LL12`** is the optimal zero-loss configuration on this M5 Max.
-- **Near-Lossless High-Throughput Conclusion (`MLX-8bit` vs `NVFP4`)**: If minimal, practically imperceptible **8-bit quantization** is acceptable (benchmarked with [`AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-8bit`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-8bit), `Q8_G64` 8-bit affine quantization with **`93.98%` top-1 agreement** and `0.033` KLD against the BF16 teacher — **an order of magnitude lower quantization error than 4-bit `NVFP4`**), M5 Max running `superfast` **not only speeds up `2.28×–2.69×` over Full BF16, but outperforms RTX Spark N1X (`NVFP4` 4-bit) across every single natural-language `C=1` workload (`133.70` vs `80.64 tok/s`, `1.66×` faster) and every concurrency tier from `C=2` through `C=16` (`342.85` vs `304.85 tok/s` at `C=16`)**. RTX Spark retains the lead only on high-acceptance `Code Rename` tree verification and uncached cold large-matrix prefill via Blackwell 4-bit Tensor Core MMA.
+- **Near-Lossless High-Throughput & Updated Head-to-Head Conclusion (`MLX-8bit` vs Newly Optimized RTX Spark `NVFP4`)**:
+  - Running [`AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-8bit`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-8bit) (`Q8_G64` 8-bit affine quantization with **`93.98%` top-1 agreement** and `0.033` KLD against the BF16 teacher — **an order of magnitude lower quantization error than 4-bit `NVFP4`**), M5 Max speeds up **`2.28×–2.69×` over Full BF16** (`133.70 tok/s` Chinese `C=1`, `342.85 tok/s` `C=16`).
+  - Against the newly optimized **`superfast-blackwell` (`8d73939`, 4-bit `NVFP4` + `INT8` KV)** on RTX Spark N1X: with `sm_121a` 4-bit Tensor Core MMA and expanded CJK DFlash2 compact draft coverage, **RTX Spark reclaims the lead on Chinese `C=1` (`160.23` vs `133.70 tok/s`, `1.20×`), `Code Rename` (decode `757.08` vs `318.54 tok/s`, `2.38×`), `C=2..16` batch throughput (`C=16` `431.66` vs `342.85 tok/s`, `1.26×`), and cold long-context prefill (`127.5K` `35.00 s` vs `126.61 s`, `3.62×`)**; meanwhile, **M5 Max `MLX-8bit` — despite running at nearly double the bitwidth (`8.50 bit` vs `4.50 bit`) — still leads on English `sf/C1` (`131.42` vs `113.82 tok/s`, `1.15×` faster), `Story` (decode `125.43` vs `101.54 tok/s`, `1.24×` faster), `C=2 / C=4 / C=8` median TTFT (`42.3 / 42.7 / 75.6 ms` vs `73.1 / 71.1 / 79.6 ms`), and `29.3K` exact repeat (`2.10` vs `3.10 ms`)**.
 
 ### 1. Three-Way Direct Head-to-Head Table (RTX Spark `NVFP4` vs M5 Max `MLX-8bit` vs M5 Max `Full BF16`)
 
-All three configurations ran the identical [`paired_m5.py`](bench/paired_m5.py) suites (`portable` 45 requests + `c16` 32 requests + `long128` 3 requests, tag `m5-1227-1448`, **`80/80` matched input token counts and message hashes**, `DFlash2` enabled, thinking disabled, greedy streaming HTTP; values `> 1×` in the final column mean **M5 Max 8-bit is faster than RTX Spark 4-bit**):
+All three configurations ran the identical [`paired_m5.py`](bench/paired_m5.py) suites (`portable` 45 requests + `c16` 32 requests + `long128` 3 requests, tag `m5-1227-1448`, **`80/80` matched input token counts and message hashes**, `DFlash2` enabled, thinking disabled, greedy streaming HTTP; the final column follows `superfast-blackwell`'s ratio convention: **Spark 4-bit speedup vs M5 8-bit**, where `< 1×` means M5 Max 8-bit is faster):
 
-| Workload | RTX Spark N1X (`NVFP4` + `INT8` KV) | M5 Max (`MLX-8bit` + `BF16` KV) | M5 Max (`Full BF16 LL12` + `BF16` KV) | M5 8-bit vs M5 BF16 | M5 8-bit vs Spark 4-bit |
+| Workload | RTX Spark N1X (`NVFP4` + `INT8` KV) | M5 Max (`MLX-8bit` + `BF16` KV) | M5 Max (`Full BF16 LL12` + `BF16` KV) | M5 8-bit vs M5 BF16 | Spark 4-bit vs M5 8-bit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `llm/C1` Chinese · TTFT, ms | **61.39** | 68.58 | 186.93 | **2.73×** | 0.90× *(Spark 1.12×)* |
-| `llm/C1` Chinese · E2E (decode), tok/s | 80.64 (81.49) | **133.70 (136.50)** | 54.00 (55.26) | **2.48×** | **1.66× (M5 faster)** |
-| `sf/C1` English · TTFT, ms | **76.33** | 101.00 | 262.43 | **2.60×** | 0.76× *(Spark 1.32×)* |
-| `sf/C1` English · E2E (decode), tok/s | 94.59 (97.00) | **131.42 (138.07)** | 53.72 (56.63) | **2.45×** | **1.39× (M5 faster)** |
-| `Story` · 256 · TTFT, ms | **62.27** | 69.85 | 95.63 | **1.37×** | 0.89× *(Spark 1.12×)* |
-| `Story` · 256 · decode, tok/s | 81.26 | **125.43** | 48.50 *(MTP 53.39)* | **2.59×** | **1.54× (M5 faster)** |
-| `Code Rename` · 597 (EOS) · TTFT, ms | **348.29** | 556.26 | 1,263.46 | **2.27×** | 0.63× *(Spark 1.60×)* |
-| `Code Rename` · 597 (EOS) · E2E, tok/s | **485.34** | 281.38 | 181.80 | **1.55×** | 0.58× *(Spark 1.72×)* |
-| `Code Rename` · 597 (EOS) · decode, tok/s | **548.44** | 318.54 | 218.44 | **1.46×** | 0.58× *(Spark 1.72×)* |
-| `llm/C2` Chinese · E2E, tok/s | 128.73 | **175.35** | 65.16 | **2.69×** | **1.36× (M5 faster)** |
-| `llm/C2` Chinese · Median TTFT, ms | 70.16 | **42.26** | 106.21 | **2.51×** | **1.66× (M5 faster)** |
-| `llm/C4` Chinese · E2E, tok/s | 167.71 | **220.68** | 86.59 | **2.55×** | **1.32× (M5 faster)** |
-| `llm/C4` Chinese · Median TTFT, ms | 55.02 | **42.68** | 110.41 | **2.59×** | **1.29× (M5 faster)** |
-| `llm/C8` Chinese · E2E, tok/s | 217.99 | **260.67** | 107.42 | **2.43×** | **1.20× (M5 faster)** |
-| `llm/C8` Chinese · Median TTFT, ms | 249.33 | **75.62** | 126.29 | **1.67×** | **3.30× (M5 faster)** |
-| `llm/C16` Chinese · E2E, tok/s | 304.85 | **342.85** | 130.38 | **2.63×** | **1.12× (M5 faster)** |
-| `sf/C8` Mixed CN/EN · E2E, tok/s | 191.02 | **233.05** | 102.12 | **2.28×** | **1.22× (M5 faster)** |
-| `sf/C16` Mixed CN/EN · E2E, tok/s | 252.51 | **303.04** | 115.77 | **2.62×** | **1.20× (M5 faster)** |
-| `7.5K` Cold · TTFT, ms (Prefill tok/s) | **3,177.3** (2,384) | 5,412.5 (1,400) | 7,984.2 (949) | **1.48×** | 0.59× *(Spark 1.70×)* |
-| `29.3K` Cold · TTFT, ms (Prefill tok/s) | **10,072.5** (2,916) | 20,980.2 (1,400) | 32,190.4 (912) | **1.53×** | 0.48× *(Spark 2.08×)* |
-| `29.3K` Exact Repeat · TTFT, ms | **1.74** | 2.10 | 4.31 | **2.06×** | 0.83× *(Spark 1.21×)* |
-| `29.3K` Changed Question · TTFT, ms | **56.60** | 164.14 | 325.58 | **1.98×** | 0.34× *(Spark 2.90×)* |
-| `127.5K` Cold · TTFT, ms (Prefill tok/s) | **49,171.7** (2,593) | 126,614.5 (1,007) | 159,703.6 (798) | **1.26×** | 0.39× *(Spark 2.57×)* |
-| `127.5K` Exact Repeat · TTFT, ms | 4.06 | **2.87** | 3.67 | **1.28×** | **1.42× (M5 faster)** |
-| `127.5K` Changed Question · TTFT, ms | **64.76** | 202.00 | 325.30 | **1.61×** | 0.32× *(Spark 3.12×)* |
-| Launch to `/health` 200 (1st / `c16` / `128k`), s | 9.06 / **1.43 / 1.43** | **1.65** / 1.61 / 1.73 | 4.45 / 4.40 / 3.16 | **2.71×** | — |
-| Peak RSS (across 3 suites), GiB | 56.46 / 53.41 / 56.76 | 59.71 / 60.24 / 59.65 | 65.83 / 57.37 / 66.34 | — | — |
-| Peak GPU / Explicit Metal Buffers, GiB | 45.69 / 45.71 / 45.68 *(GPU)* | 72.77 / 73.39 / 72.77 *(Metal)* | 77.35 / 77.97 / 77.35 *(Metal)* | −4.58 GiB | — |
+| `llm/C1` Chinese · TTFT, ms | **56.84** | 68.58 | 186.93 | **2.73×** | 1.21× |
+| `llm/C1` Chinese · E2E (decode), tok/s | **160.23 (163.69)** | 133.70 (136.50) | 54.00 (55.26) | **2.48×** | 1.20× |
+| `sf/C1` English · TTFT, ms | **66.25** | 101.00 | 262.43 | **2.60×** | 1.52× |
+| `sf/C1` English · E2E (decode), tok/s | 113.82 (116.91) | **131.42 (138.07)** | 53.72 (56.63) | **2.45×** | **0.87× (M5 1.15× faster)** |
+| `Story` · 256 · TTFT, ms | **57.62** | 69.85 | 95.63 | **1.37×** | 1.21× |
+| `Story` · 256 · decode, tok/s | 101.54 | **125.43** | 48.50 *(MTP 53.39)* | **2.59×** | **0.81× (M5 1.24× faster)** |
+| `Code Rename` · 597 (EOS) · TTFT, ms | **233.74** | 556.26 | 1,263.46 | **2.27×** | 2.38× |
+| `Code Rename` · 597 (EOS) · E2E, tok/s | **669.22** | 281.38 | 181.80 | **1.55×** | 2.38× |
+| `Code Rename` · 597 (EOS) · decode, tok/s | **757.08** | 318.54 | 218.44 | **1.46×** | 2.38× |
+| `llm/C2` Chinese · E2E, tok/s | **208.70** | 175.35 | 65.16 | **2.69×** | 1.19× |
+| `llm/C2` Chinese · Median TTFT, ms | 73.08 | **42.26** | 106.21 | **2.51×** | **0.58× (M5 1.73× faster)** |
+| `llm/C4` Chinese · E2E, tok/s | **292.62** | 220.68 | 86.59 | **2.55×** | 1.33× |
+| `llm/C4` Chinese · Median TTFT, ms | 71.13 | **42.68** | 110.41 | **2.59×** | **0.60× (M5 1.67× faster)** |
+| `llm/C8` Chinese · E2E, tok/s | **287.93** | 260.67 | 107.42 | **2.43×** | 1.10× |
+| `llm/C8` Chinese · Median TTFT, ms | 79.55 | **75.62** | 126.29 | **1.67×** | **0.95× (M5 1.05× faster)** |
+| `llm/C16` Chinese · E2E (Median TTFT) | **431.66 tok/s (315.88 ms)** | 342.85 tok/s (568.83 ms) | 130.38 tok/s (758.82 ms) | **2.63×** | 1.26× (TTFT 1.80×) |
+| `sf/C8` Mixed CN/EN · E2E, tok/s | **287.87** | 233.05 | 102.12 | **2.28×** | 1.24× |
+| `sf/C16` Mixed CN/EN · E2E, tok/s | **394.39** | 303.04 | 115.77 | **2.62×** | 1.30× |
+| `7.5K` Cold · TTFT, ms (Prefill tok/s) | **1,880.1 (4,029)** | 5,412.5 (1,400) | 7,984.2 (949) | **1.48×** | 2.88× |
+| `29.3K` Cold · TTFT, ms (Prefill tok/s) | **7,188.7 (4,086)** | 20,980.2 (1,400) | 32,190.4 (912) | **1.53×** | 2.92× |
+| `29.3K` Exact Repeat · TTFT, ms | 3.10 | **2.10** | 4.31 | **2.06×** | **0.68× (M5 1.48× faster)** |
+| `29.3K` Changed Question · TTFT, ms | **48.47** | 164.14 | 325.58 | **1.98×** | 3.39× |
+| `127.5K` Cold · TTFT, ms (Prefill tok/s) | **35,002.4 (3,643)** | 126,614.5 (1,007) | 159,703.6 (798) | **1.26×** | 3.62× |
+| `127.5K` Exact Repeat · TTFT, ms | **1.56** | 2.87 | 3.67 | **1.28×** | 1.84× |
+| `127.5K` Changed Question · TTFT, ms | **56.75** | 202.00 | 325.30 | **1.61×** | 3.56× |
+| Launch to `/health` 200 (1st / `c16` / `128k`), s | **1.63** / 1.63 / **1.59** | 1.65 / **1.61** / 1.73 | 4.45 / 4.40 / 3.16 | **2.71×** | ~1.00× (tied) |
+| Peak RSS (across 3 suites), GiB | 57.04 / 56.93 / 56.96 | 59.71 / 60.24 / 59.65 | 65.83 / 57.37 / 66.34 | — | — |
+| Peak GPU / Explicit Metal Buffers, GiB | 56.42 / 56.42 / 56.42 *(GPU)* | 72.77 / 73.39 / 72.77 *(Metal)* | 77.35 / 77.97 / 77.35 *(Metal)* | −4.58 GiB | — |
 
-### 2. Precision Loss vs Throughput Positioning (`Full BF16 LL12` vs `MLX-8bit` / `FP8` vs `NVFP4`)
+### 2. Architectural Breakdown: Why RTX Spark Reclaimed the Lead (and Where M5 Max `MLX-8bit` Still Wins)
+
+Inspecting [`superfast-blackwell@8d73939`](https://github.com/doge-rgb/superfast-blackwell/commit/8d73939) alongside both silicon architectures explains every shift in the table from first principles:
+
+1. **Why Spark's Chinese `C=1` doubled (`80.64 -> 160.23 tok/s`) while M5 Max 8-bit still wins English `sf/C1` (`131.42` vs `113.82`) and `Story` (`125.43` vs `101.54`)**:
+   - Previously, Spark's compact DFlash2 draft head covered only the first `98,304` vocabulary rows (primarily ASCII/English and code), falling back to slow `248,320`-row full-vocabulary screening on Qwen4's multi-byte Chinese CJK tokens in `[98304..163840)`, while keeping the `10.73 GiB` PLE table in host zero-copy ATS pages. Commit `8d73939` expanded compact `1-term NVFP4 + Q8_0` draft screening to `163,840` rows and promoted the full `33.12 GiB` pack (including PLE) into `2-MiB` GPU large-page slabs (raising GPU peak from `45.7` to `56.4 GiB`).
+   - **Conversely, on English `sf/C1` and `Story`** — where compact draft screening was already active and draft acceptance is moderate — single-stream decode remains purely **memory-bandwidth-bound**. M5 Max's **`~546–600 GB/s`** unified memory bandwidth is **more than `2×` RTX Spark N1X's `~273 GB/s` (128-bit LPDDR5x)**, compensating for `8.50-bit` vs `4.50-bit` weight size and keeping M5 Max **`1.15×–1.24×` faster even at double the weight precision**.
+2. **Why Spark leads on `C=16` (`431.66` vs `342.85 tok/s`) and `Code Rename` (`757.08` vs `318.54 tok/s`): native Blackwell 4-bit Tensor Core MMA vs Apple GPU register dequantization**:
+   - Once verification reaches `M >= 12` rows (multi-slot `C=16` batches, or high-acceptance `Code Rename` verifying wide trees / 31-token Copy/SAM chains), execution shifts from memory-bound to **matrix-compute-bound**. Blackwell `sm_121a` dispatches hardware **`mxf4nvf4.block_scale.m16n8k64` 4-bit Tensor Core MMA** fed by `cp.async.bulk` shared-memory staging (where verifying up to 8 rows inside one `m16n8` tile adds only `~1.8%` marginal cost per row) plus an `INT8` KV pool that halves multi-slot attention traffic.
+   - Apple M5 Max (`MTLGPUFamilyApple10`) `simdgroup_matrix` hardware natively executes only `BF16 / FP16`, requiring `Q8_G64` weights to be software-dequantized to 16-bit float in registers before MMA, paired with a full `BF16` KV pool and neural tree drafting disabled at `C=16` (though at `C=2 / C=4 / C=8`, M5 Max 8-bit still delivers lower median TTFT: `42–76 ms` vs `71–80 ms`).
+3. **Why Spark leads on cold long-context prefill (`3,643–4,086` vs `1,007–1,400 tok/s`) and changed-question reuse (`56.8` vs `202.0 ms`)**:
+   - Uncached long-document prefill is pure dense/MoE matrix throughput: Spark combines cached `INT8` attention projections (`M > 256`), `FP16` HC8 tiles, `BF16` intermediates (`M >= 512`), and 4-bit `mxf4nvf4` MoE Tensor Cores for `2.9×–3.6×` higher prefill throughput than M5 Max's 40-core 16-bit matrix units.
+   - For changed questions on a cached document, Spark checkpoints recurrent GDN state and CoW QSA pages right at the **document-to-question boundary** (re-prefilling only `26` tokens on `127.5K` in `56.75 ms`), whereas M5 Max restores from the nearest `64-token` page boundary (`90` uncached tokens in `202.00 ms`).
+
+### 3. Precision Loss vs Throughput Positioning (`Full BF16 LL12` vs `MLX-8bit` / `FP8` vs `NVFP4`)
 
 | Dimension | M5 Max `Full BF16 LL12` | M5 Max `MLX-8bit` (`Q8_G64` Affine) | RTX Spark `NVFP4` (`E2M1` + `INT8` KV) | Explanation |
 | --- | --- | --- | --- | --- |
 | **Bitwidth & Discrete Levels** | `16-bit` full float (`12.13 bit` lossless), **65,280** float values | `8-bit` uniform affine + 64-elem `scale/bias` (`8.50 bit`), **256** levels | `4-bit` float + 16-elem scale (`4.50 bit`), **only 16 levels** | **8-bit and 4-bit loss are an order of magnitude apart**: 4-bit has only 8 positive levels, increasing quantization MSE by **`~16×+`** |
-| **Quality / Loss Tier** | **0-loss baseline** (32.2B MoE params `0-bit` mismatch) | **Near-lossless tier** (`93.98%` top-1 match vs BF16 teacher, `~0.1%` eval delta) | **Noticeably lossy tier** (more sensitive on 256-choose-8 sparse MoE & refusal-ablation edits) | 8-bit delivers near-BF16 fidelity at high speed; 4-bit trades fidelity for minimum footprint |
-| **Single-`MTLBuffer` Pack & PLE** | `52.35 GiB` pack + external `mmap` `38.15 GiB` BF16 PLE | **`57.09 GiB` self-contained pack** (incl. `20.27 GiB` GPU-resident Q8 PLE, omitting 30 GiB MoE swizzle duplicate) | `45.7 GiB` peak GPU (incl. 64-slot 1.08M INT8 KV) | M5 8-bit maps target + PLE into one zero-copy `MTLBuffer` (`< 80.64 GiB` cap) with `0` CPU PLE overhead |
-| **Single / Multi-Stream Speed** | Chinese `C=1` `54.00 tok/s` (`67%` of 4-bit), `C=8` `107.42 tok/s` | **Chinese `C=1` `133.70 tok/s`, `C=8` `260.67 tok/s`, `C=16` `342.85 tok/s`** | Chinese `C=1` `80.64 tok/s`, `C=8` `217.99 tok/s`, `C=16` `304.85 tok/s` | With M5 Max memory bandwidth and grouped `Q8` MoE kernels, M5 8-bit beats Spark 4-bit across `C=1` and `C=2..16` |
+| **Quality / Loss Tier** | **0-loss baseline** (32.2B MoE params `0-bit` mismatch) | **Near-lossless tier** (`93.98%` top-1 match vs BF16 teacher, `~0.1%` eval delta) | **Noticeably lossy tier** (more sensitive on 256-choose-8 sparse MoE & refusal-ablation edits) | 8-bit balances near-BF16 fidelity with high speed; 4-bit leverages hardware FP4 MMA for peak batch/prefill rates |
+| **GPU Residency & Pack Layout** | `52.35 GiB` pack + external `mmap` `38.15 GiB` BF16 PLE | **`57.09 GiB` self-contained pack** (incl. `20.27 GiB` GPU-resident Q8 PLE) | `33.12 GiB` `2-MiB` GPU large-page pack (incl. `10.73 GiB` PLE; `56.42 GiB` peak GPU) | Both platforms keep target + PLE GPU-resident with `~1.6 s` cold-to-ready launch |
+| **Single / Multi-Stream Speed** | CN `C=1` `54.00`, EN `53.72`, `C=16` `130.38 tok/s` | CN `C=1` `133.70`, **EN `131.42`, `Story` `125.43`**, `C=16` `342.85 tok/s` | **CN `C=1` `160.23`**, EN `113.82`, `Story` `101.54`, **`C=16` `431.66 tok/s`** | M5 8-bit beats 4-bit on EN/Story `C=1` and reaches `79%–91%` of Spark's peak CN/`C=16` rates at double the bitwidth |
 
-### 3. Why Use `MLX-8bit` Instead of `FP8` / `MXFP8` on Mac? (And Why Only `BF16 + LL12` Is Truly Lossless)
+### 4. Why Use `MLX-8bit` Instead of `FP8` / `MXFP8` on Mac? (And Why Only `BF16 + LL12` Is Truly Lossless)
 
 1. **The master checkpoint is native `BF16`; official `FP8` is lossy CUDA/vLLM post-training quantization (PTQ)**:
    - Upstream `Qwen/Qwen4-35B-A3B` and `OpenUncensored/Qwen4-35B-A3B-Uncensored` are published natively in `"dtype": "bfloat16"` with no lossless FP8 master; official `Qwen/Qwen4-35B-A3B-FP8` is post-trained dynamic `float8_e4m3fn` PTQ built for NVIDIA vLLM.
@@ -213,7 +229,7 @@ All three configurations ran the identical [`paired_m5.py`](bench/paired_m5.py) 
 3. **M5 Max (`MTLGPUFamilyApple10`) has no native hardware `FP8 × FP8` matrix multiply; MLX `mxfp8` is software dequantization**:
    - Probing Metal 4.1 `simdgroup_matrix` and `MLX 0.32.5` on this M5 Max GPU confirms Apple matrix hardware natively executes `bfloat16` and `float16` (with FP32 accumulation), with **no** Hopper/Blackwell-style native `FP8 × FP8` MMA instruction; `MLX 0.32.5`'s `mxfp8` dequantizes back to 16-bit float in registers without gaining FP8 Tensor Core compute doubling.
 
-### 4. Packing & Serving `AtomicChat MLX-8bit` Locally (Seamless Dual-Precision Coexistence with `BF16`)
+### 5. Packing & Serving `AtomicChat MLX-8bit` Locally (Seamless Dual-Precision Coexistence with `BF16`)
 
 `superfast` natively supports both **Full `BF16 + LL12`** and **`MLX-8bit` (`Q8_G64`)** in a single codebase and launcher (retaining `2.15 GiB` of 2D dense register-direct swizzles while omitting `30 GiB` of 3D MoE swizzle duplication, backed by `M=1..12` `parallel9`, **`M=13..32` active-expert grouped `Q8` kernels**, and `M>32` row-major tiled `simdgroup_matrix` MMA):
 
