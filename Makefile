@@ -127,6 +127,14 @@ $(BUILD)/test_kv_admission: tests/test_kv_admission.cpp | $(BUILD)
 $(BUILD)/test_ple_host: tests/test_ple_host.mm $(BUILD)/obj/src/sf_ple_host.o | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $< $(BUILD)/obj/src/sf_ple_host.o $(FRAMEWORKS) -o $@
 
+$(BUILD)/m5_ple_probe: bench/m5_ple_probe.mm $(BUILD)/obj/src/sf_ple_host.o | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $< $(BUILD)/obj/src/sf_ple_host.o $(FRAMEWORKS) -o $@
+
+$(BUILD)/m5_greedy_probe: bench/m5_greedy_probe.cpp $(SHLIB) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -L$(BUILD) -lsuperfast -Wl,-rpath,@executable_path -o $@
+
+-include $(BUILD)/m5_ple_probe.d $(BUILD)/m5_greedy_probe.d
+
 $(BUILD)/test_ll12_storage: tests/test_ll12_storage.mm $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $< $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) $(FRAMEWORKS) -o $@
 
