@@ -550,7 +550,7 @@ kernel void sf_qmm_rowmajor_gemv(
     }
 }
 
-// Dense decode (M = 1..4). One output column per SIMD group doubles
+// Dense decode (M = 1..4, up to 8 for compact BF16 verification). One output column per SIMD group doubles
 // parallelism on the smaller projections. The host passes N % 4 == 0,
 // K % 512 == 0 and ld_x % 8 == 0. Each uint4 holds eight BF16 elements.
 SF_INLINE float sf_qmm_dot4(float4 a, float4 b) {
@@ -637,6 +637,10 @@ kernel void sf_qmm_decode_gemv(
         case 2: sf_qmm_decode_rows<2, Lossless>(x, w, sb, y, p, n, lane); break;
         case 3: sf_qmm_decode_rows<3, Lossless>(x, w, sb, y, p, n, lane); break;
         case 4: sf_qmm_decode_rows<4, Lossless>(x, w, sb, y, p, n, lane); break;
+        case 5: sf_qmm_decode_rows<5, Lossless>(x, w, sb, y, p, n, lane); break;
+        case 6: sf_qmm_decode_rows<6, Lossless>(x, w, sb, y, p, n, lane); break;
+        case 7: sf_qmm_decode_rows<7, Lossless>(x, w, sb, y, p, n, lane); break;
+        case 8: sf_qmm_decode_rows<8, Lossless>(x, w, sb, y, p, n, lane); break;
     }
 }
 

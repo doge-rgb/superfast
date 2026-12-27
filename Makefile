@@ -157,6 +157,10 @@ test-m5: $(addprefix $(BUILD)/test_,device_layout ple_host ll12_storage kv_admis
 M5_TARGET ?= models/qwen4-bf16-ll12.sfpack
 M5_DRAFT  ?= models/qwen4-dflash2-bf16.sfpack
 M5_SOURCE ?= /Users/ben/llm/models/Qwen4-35B-A3B-Uncensored
+.PHONY: test-m5-story
+test-m5-story: $(BUILD)/m5_greedy_probe
+	$< "$(M5_TARGET)" "$(M5_DRAFT)" "$(M5_SOURCE)/tiktoken.model" --check
+
 .PHONY: test-m5-tokens
 test-m5-tokens: $(BUILD)/test_m5_tokens
 	SF_TOKENIZER_PATH="$(M5_SOURCE)/tiktoken.model" $< "$(M5_TARGET)" "$(M5_DRAFT)"

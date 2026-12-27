@@ -1251,7 +1251,7 @@ kernel void sf_rt_hc_norm_down_m1(
     }
 }
 
-// Register-Resident `K = 256` (`8` floats/lane, ZERO K-loop!) `W_up [8192, 256]` + `mix` (`M = 1..3`)
+// Register-resident K = 256. Each tg.y handles an independent row, including compact verify up to M=8.
 kernel void sf_rt_hc_up_m1_to_3(
     device const bfloat*        U         [[buffer(0)]],
     device const bfloat*        m_in      [[buffer(1)]],
@@ -3188,6 +3188,7 @@ struct SfRuntime::PipelineCache {
     PsoRef ll12_gemv = nil, ll12_packed[3] = {}, lm_ll12[6] = {};
     PsoRef bf16_packed[6]          = {};
     bool   wide_verify             = false;
+    bool   vector_verify           = false; // compact BF16, one small target verification batch
     PsoRef moe_down_parallel9      = nil;
     PsoRef qmm_router_2048         = nil;
     PsoRef qmm_rowmajor_m1        = nil;
@@ -3270,6 +3271,7 @@ struct SfRuntime::PipelineCache {
     PsoRef gdn_commit             = nil;
     PsoRef gdn_prefill_chunk      = nil;
     PsoRef gdn_verify_chains      = nil;
+    PsoRef gdn_verify_paths       = nil;
     PsoRef gdn_prefill_norm       = nil;
     PsoRef rt_gdn_conv_contig     = nil;
     PsoRef rt_hc_down_epilogue    = nil;
@@ -3915,6 +3917,7 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.gdn_commit             = fetch("sf_gdn_commit",              true);
     pc.gdn_prefill_chunk      = fetch("sf_gdn_prefill_chunk",       true);
     pc.gdn_verify_chains      = fetch("sf_gdn_verify_chains",       true);
+    pc.gdn_verify_paths       = fetch("sf_gdn_verify_paths",        true);
     pc.gdn_prefill_norm       = fetch("sf_gdn_prefill_norm",        true);
     pc.rt_gdn_conv_contig     = fetch("sf_rt_gdn_conv_contig",      true);
     pc.rt_hc_down_epilogue    = fetch("sf_rt_hc_down_epilogue",     true);
@@ -4185,7 +4188,10 @@ static void encode_qmm_impl(
         (ld_y != 0u) ? ld_y : N
     };
 
-    if (pc.single_bf16 && M >= 5u && M <= 48u && w.packed_bf16.valid()) {
+    // Keep the per-row reduction independent of small speculative widths.
+    const bool vector_batch = pc.vector_verify && w.quant_bits == 16u && K % 512u == 0u &&
+                              N % 4u == 0u && p.ld_x % 8u == 0u;
+    if (!vector_batch && pc.single_bf16 && M >= 5u && M <= 48u && w.packed_bf16.valid()) {
         const bool ll12 = M <= 24u && w.ll12_packed.valid();
         [enc setComputePipelineState:ll12 ? pc.ll12_packed[(M - 1) / 8] : pc.bf16_packed[(M - 1) / 8]];
         if (ll12) bind_buf(enc, w.ll12_packed, pc.dummy_buf, 2);
@@ -4216,11 +4222,11 @@ static void encode_qmm_impl(
         (w.quant_bits == 16u || (q4 && K % 64u == 0u && w.has_swizzle()));
     MTLSize grid;
     // The 4096-wide output projections prefer raw BF16 at one row.
-    const bool ll12 = w.ll12.valid() && M <= 4u && (M > 1u || K == 2048u);
+    const bool ll12 = w.ll12.valid() && (M <= 4u || vector_batch) && (M > 1u || K == 2048u);
     if (router) {
         [enc setComputePipelineState:pc.qmm_router_2048];
         grid = MTLSizeMake(N, M, 1);
-    } else if (M <= 4u && aligned && K % 512u == 0u && N % 4u == 0u &&
+    } else if ((M <= 4u || vector_batch) && aligned && K % 512u == 0u && N % 4u == 0u &&
                ((q4 && M <= 2u) || w.quant_bits == 16u)) {
         [enc setComputePipelineState:ll12 ? pc.ll12_gemv : pc.qmm_decode_gemv];
         grid = MTLSizeMake(N / 4u, 1, 1);
@@ -4282,7 +4288,7 @@ static void encode_hc_pre_impl(
     const bool split_down = ((wm.down_bits == 4u && wm.down_gs == 64u) || wm.down_bits == 16u) &&
                             M <= kQmmRegDirectMaxM;
     const bool tiled_down = !split_down && M >= 48u;
-    if (M == 1u) {
+    if (M == 1u && !fuse_hc) {
         // Single-token decode fast path: 2 dispatches total (fused `norm + down + inj`, then register-resident `K=256` `up + mix`)!
         [enc setComputePipelineState:pc.hc_norm_down_m1];
         bind_buf(enc, H_slice,          pc.dummy_buf, 0);
@@ -4346,7 +4352,7 @@ static void encode_hc_pre_impl(
     }
 
     buffer_barrier(enc);
-    if (fuse_hc && M >= 4u && M <= 24u) {
+    if (fuse_hc && !pc.vector_verify && M >= 4u && M <= 24u) {
         const uint32_t threads = M > 16u ? 512u : 128u;
         [enc setComputePipelineState:M <= 8u ? pc.hc_mix8 : (M <= 16u ? pc.hc_mix16 : pc.hc_mix24)];
         bind_buf(enc, sc.H_alt, pc.dummy_buf, 0);
@@ -4356,7 +4362,7 @@ static void encode_hc_pre_impl(
         bind_buf(enc, sc.dflash_taps, pc.dummy_buf, 5);
         [enc setBytes:&hp length:sizeof(hp) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-    } else if (M <= 3u) {
+    } else if (M <= 3u || pc.vector_verify) {
         [enc setComputePipelineState:pc.hc_up_m1_to_3];
         bind_buf(enc, sc.H_alt,          pc.dummy_buf, 0);
         bind_buf(enc, sc.hc_lowrank_tmp, pc.dummy_buf, 1);
@@ -4681,19 +4687,25 @@ static void encode_gdn_layer_impl(
 
     // Linear proposals can reuse the tiled recurrence without overwriting
     // persistent state. Branches need ancestor-specific deltas.
-    if (is_prefill_chunk || verify_chains) {
+    // A single-row verify also has a valid span. Commit its state directly
+    // using the same key partitions and RMS reduction as speculative chains.
+    const bool write_chain = pc.vector_verify && in_place_mode0;
+    // Only a single compact slot of at most eight rows uses local masks.
+    const bool paths = pc.vector_verify && !verify_chains && !in_place_mode0;
+    if (is_prefill_chunk || verify_chains || write_chain || paths) {
         SfGdnParams gp_pf{
             M,
             num_seqs,
             static_cast<uint32_t>(gdn_ord),
-            is_prefill_chunk ? 3u : 1u,
+            (is_prefill_chunk || write_chain) ? 3u : 1u,
             kRmsNormEps,
             ld_qkv,
             ld_z,
             is_prefill_chunk ? static_cast<uint32_t>(prefill_slot_id) : 0u
         };
-        [enc setComputePipelineState:is_prefill_chunk ? pc.gdn_prefill_chunk : pc.gdn_verify_chains];
-        if (!is_prefill_chunk) bind_buf(enc, sc.commit_local_rows, pc.dummy_buf, 5);
+        [enc setComputePipelineState:is_prefill_chunk ? pc.gdn_prefill_chunk :
+            (paths ? pc.gdn_verify_paths : pc.gdn_verify_chains)];
+        if (!is_prefill_chunk) bind_buf(enc, paths ? meta_slice : sc.commit_local_rows, pc.dummy_buf, 5);
         bind_buf(enc, sc.gdn_q_norm,   pc.dummy_buf, 0);
         bind_buf(enc, k_buf,           pc.dummy_buf, 1);
         bind_buf(enc, v_buf,           pc.dummy_buf, 2);
@@ -4703,7 +4715,7 @@ static void encode_gdn_layer_impl(
         // The routed output buffer is idle here and holds 8192 floats per token.
         bind_buf(enc, sc.moe_down_tmp, pc.dummy_buf, 8);
         [enc setBytes:&gp_pf length:sizeof(gp_pf) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(32, 4, num_seqs) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 4, paths ? M : num_seqs) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         buffer_barrier(enc);
         [enc setComputePipelineState:pc.gdn_prefill_norm];
@@ -6001,9 +6013,13 @@ bool SfRuntime::run_verify_forward(
         probe::VerifyTrace trace(enc, sc, total_M, tasks[0].plan.base_pos);
 #endif
         // Carry the residual into the next norm except across PLE, which reads H_main.
-        const bool fuse_hc = pc.single_bf16 && total_M >= 2u && total_M <= 48u;
+        // The compact target uses the same HC reductions on the root of a
+        // proposal as on an isolated token, including the first layer.
+        const bool compact = stats_.ll12_routed_bytes != 0;
+        pc.vector_verify = compact && pc.single_bf16 && total_M <= 8u;
+        const bool fuse_hc = pc.single_bf16 && (compact || total_M >= 2u) && total_M <= 48u;
         // 2. 40 Backbone Layers (`0 .. 39`) in ONE Single ComputeCommandEncoder!
-        if (total_M == 1u) {
+        if (total_M == 1u && !fuse_hc) {
             // Ultra-tight `M == 1` fused HC + 3-static-dispatch Zero-Indirect MoE loop (`-78` HC dispatches + `-80` indirect stalls!)
             const SfBufferSlice H_a   = sc.H_main.subslice(0ULL, kHcHiddenSize * 2ULL);
             const SfBufferSlice H_b   = sc.ple_tmp_8192.subslice(0ULL, kHcHiddenSize * 2ULL);
@@ -6149,7 +6165,7 @@ bool SfRuntime::run_verify_forward(
                 }
             }
 
-            // 3. Final Readout Mixer (`total_M == 1u` already ran `final_hc` fused with Layer 39!)
+            // Final readout for this path, including compact single-row verify.
             buffer_barrier(enc);
             encode_hc_pre_impl(enc, pc, sc, sc.H_main, weights_.final_hc, sc.x_mixed, pc.dummy_buf, total_M, false, 0xFFFFFFFFu, fuse_hc, fuse_hc);
         }

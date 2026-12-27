@@ -1003,6 +1003,110 @@ void run_gdn_tests(KernelPipelines& kp) {
         std::printf("  [PASS] Test 1D (GDN %u+%u %s ld_z=%u): max_ulp=%d\n",
                     left, right, tree ? "tree" : "chain", ld_z, max_ulp);
     }
+
+    // Test 1E. Compare every node with its independently compacted ancestor
+    // chain. Commit the last branch across two nonzero, differently pitched
+    // layers in slot 2, using linear prefill in slot 1 as the state oracle.
+    {
+        constexpr uint32_t M = 8, pitch = 16, fused = 12352, conv = 8192;
+        const std::vector<uint32_t> paths[M] = {
+            {0}, {0,1}, {0,2}, {0,1,3}, {0,1,4}, {0,2,5}, {0,1,3,6}, {0,2,5,7}
+        };
+        std::vector<uint32_t> flat;
+        uint32_t spans[M][4]{};
+        SfTokenRowMeta meta[M]{};
+        for (uint32_t i = 0; i < M; ++i) {
+            spans[i][0] = 2; spans[i][1] = flat.size(); spans[i][2] = paths[i].size(); spans[i][3] = 1;
+            meta[i].slot_id = 2;
+            meta[i].parent_row = i ? int32_t(paths[i][paths[i].size()-2]) : -1;
+            for (uint32_t ancestor : paths[i]) meta[i].tree_mask_lo |= 1u << ancestor;
+            flat.insert(flat.end(), paths[i].begin(), paths[i].end());
+        }
+        auto slab = [&](uint32_t width) {
+            std::vector<uint16_t> v(3 * pitch * width);
+            fill_rand_bf16(v, rng, -0.1f, 0.1f);
+            return kp.alloc_buf(v.size() * 2, v.data());
+        };
+        auto gates = [&](float base) {
+            std::vector<float> v(3 * pitch * 32);
+            for (uint32_t i = 0; i < v.size(); ++i) v[i] = base + 0.01f * (i % 17);
+            return kp.alloc_buf(v.size() * 4, v.data());
+        };
+        id<MTLBuffer> src[] = {slab(2048), slab(2048), slab(4096), gates(0.7f), gates(0.4f)};
+        const size_t bytes[] = {4096, 4096, 8192, 128, 128};
+        auto qkv = slab(fused);
+        auto state = [&](uint32_t slot, uint32_t layer) {
+            return static_cast<float*>(b_state_pool.contents) + (slot * 30 + layer) * init_S.size();
+        };
+        for (uint32_t layer : {1u, 2u}) {
+            for (uint32_t slot : {1u, 2u}) std::copy(init_S.begin(), init_S.end(), state(slot, layer));
+            id<MTLBuffer> packed[5];
+            for (int j = 0; j < 5; ++j) {
+                packed[j] = kp.alloc_buf(flat.size() * bytes[j]);
+                for (size_t i = 0; i < flat.size(); ++i)
+                    std::memcpy(static_cast<char*>(packed[j].contents) + i * bytes[j],
+                                static_cast<char*>(src[j].contents) + (layer * pitch + flat[i]) * bytes[j], bytes[j]);
+            }
+            constexpr size_t row_bytes = 4096 * sizeof(float);
+            auto tree = kp.alloc_buf(M * (M+1) / 2 * row_bytes);
+            auto chain = kp.alloc_buf(flat.size() * row_bytes);
+            auto scratch = kp.alloc_buf(M * row_bytes);
+            auto cb = [kp.queue commandBuffer];
+            auto enc = [cb computeCommandEncoder];
+            auto run = [&](SfGdnParams p, const auto& inputs, size_t first, id<MTLBuffer> out,
+                           size_t start, uint32_t depth) {
+                for (int j = 0; j < 5; ++j) [enc setBuffer:inputs[j] offset:first * bytes[j] atIndex:j];
+                [enc setBuffer:b_state_pool offset:0 atIndex:7];
+                [enc setBuffer:out offset:start * row_bytes atIndex:8];
+                [enc setBytes:&p length:sizeof(p) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake(32, 4, depth) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            };
+            [enc setComputePipelineState:kp.pso.at("sf_gdn_verify_paths")];
+            [enc setBytes:meta length:sizeof(meta) atIndex:5];
+            for (uint32_t n = 1; n <= M; ++n)
+                run({n, 1, layer, 1, 1e-6f, 0, 0, 0}, src, layer * pitch, tree, n * (n-1) / 2, n);
+            [enc setComputePipelineState:kp.pso.at("sf_gdn_verify_chains")];
+            [enc setBytes:spans length:sizeof(spans) atIndex:5];
+            run({uint32_t(flat.size()), M, layer, 1, 1e-6f, 0, 0, 0}, packed, 0, chain, 0, M);
+            [enc setComputePipelineState:kp.pso.at("sf_gdn_prefill_chunk")];
+            run({spans[M-1][2], 1, layer, 3, 1e-6f, 0, 0, 1}, packed, spans[M-1][1], scratch, 0, 1);
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            SF_CHECK(cb.status == MTLCommandBufferStatusCompleted, "GDN path dispatch failed");
+            SF_CHECK(!std::memcmp(state(2, layer), init_S.data(), init_S.size()*4), "verify wrote GDN state");
+            for (uint32_t n = 1; n <= M; ++n)
+                for (uint32_t i = 0; i < n; ++i)
+                    SF_CHECK(!std::memcmp(static_cast<char*>(tree.contents) + (n*(n-1)/2 + i) * row_bytes,
+                                          static_cast<char*>(chain.contents) + (spans[i][1]+spans[i][2]-1) * row_bytes,
+                                          row_bytes), "GDN path mismatch layer=%u M=%u row=%u", layer, n, i);
+        }
+
+        const uint32_t slot = 2, count = paths[M-1].size();
+        SfGdnParams p{pitch, 1, 1, 2, 1e-6f, fused, 64, 0x80000000u | (1u << 2)};
+        auto cb = [kp.queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:kp.pso.at("sf_gdn_commit")];
+        for (int j = 0; j < 4; ++j) [enc setBuffer:src[j+1] offset:0 atIndex:j];
+        [enc setBuffer:qkv offset:0 atIndex:4];
+        [enc setBytes:&slot length:4 atIndex:5];
+        [enc setBytes:paths[M-1].data() length:count*4 atIndex:6];
+        [enc setBytes:&count length:4 atIndex:7];
+        [enc setBuffer:b_state_pool offset:0 atIndex:8];
+        [enc setBuffer:b_conv_pool offset:0 atIndex:9];
+        [enc setBytes:&p length:sizeof(p) atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake(129, 1, 2) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        SF_CHECK(cb.status == MTLCommandBufferStatusCompleted, "GDN layered commit dispatch failed");
+        for (uint32_t layer : {1u, 2u}) {
+            SF_CHECK(!std::memcmp(state(1, layer), state(2, layer), init_S.size()*4),
+                     "GDN commit state mismatch layer=%u", layer);
+            const auto* got = static_cast<uint16_t*>(b_conv_pool.contents) + (slot*30 + layer)*3*conv;
+            const auto* raw = static_cast<uint16_t*>(qkv.contents) + layer*pitch*fused;
+            for (uint32_t i = 0; i < 3; ++i)
+                SF_CHECK(!std::memcmp(got + i*conv, raw + paths[M-1][count-3+i]*(layer == 1 ? fused : conv), conv*2),
+                         "GDN commit conv mismatch layer=%u row=%u", layer, i);
+        }
+        std::puts("  [PASS] Test 1E: M=1..8 GDN paths and two-layer commit bitwise exact");
+    }
 }
 
 // ============================================================================
@@ -2794,6 +2898,7 @@ int main() {
             "sf_gdn_verify_step",
             "sf_rt_gdn_verify_fast",
             "sf_gdn_verify_chains",
+            "sf_gdn_verify_paths",
             "sf_gdn_commit",
             "sf_gdn_prefill_chunk",
             "sf_gdn_prefill_norm"

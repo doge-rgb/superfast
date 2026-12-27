@@ -4,10 +4,12 @@
 #include "src/sf_runtime.h"
 
 #include <bit>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 
 using namespace sf::test;
 
@@ -89,11 +91,14 @@ void observe_verify(const spec::SpecTreePlan& plan, const std::vector<int32_t>& 
 } // namespace sf
 
 int main(int argc, char** argv) try {
-    if (argc != 4) throw std::runtime_error("usage: m5_greedy_probe TARGET DRAFT TOKENIZER");
+    const bool strict = argc == 5 && std::string_view(argv[4]) == "--check";
+    if (argc != 4 && !strict) throw std::runtime_error("usage: m5_greedy_probe TARGET DRAFT TOKENIZER [--check]");
     const auto story = parse_str_after_key(read_file("tests/golden/http_prompts.json"), "story");
     const sf_chat_msg_t message{"user", story.c_str()};
     std::cout << "[";
     size_t request = 0;
+    std::vector<int32_t> reference_ids;
+    bool consistent = true;
     for (uint32_t budget : {1u, 32u}) {
         sf_init_cfg_t cfg{};
         cfg.abi_version = SF_ABI_VERSION;
@@ -145,6 +150,15 @@ int main(int argc, char** argv) try {
             }
             if (request > 1) std::cout << ',';
             const char* label = mode == SF_SPEC_NONE ? "none" : mode == SF_SPEC_MTP ? "mtp" : "tree";
+            if (recording_reference) reference_ids = capture.tokens;
+            if (strict && (reference_ids != capture.tokens ||
+                           std::any_of(obs.changed.begin(), obs.changed.end(), [](int n) { return n != 0; }) ||
+                           !(std::abs(obs.a - obs.check_a) < 1e-5 && std::abs(obs.b - obs.check_b) < 1e-5) ||
+                           (budget > 1 && mode != SF_SPEC_NONE &&
+                            *std::max_element(obs.widths.begin(), obs.widths.end()) <= 1))) {
+                std::cerr << "Story parity failed for " << label << " budget " << budget << '\n';
+                consistent = false;
+            }
             std::cout << R"({"verify_budget":)" << budget << R"(,"mode":")" << label
                       << R"(","proposed":)" << post.draft_proposed_total - pre.draft_proposed_total
                       << R"(,"accepted":)" << post.draft_accepted_total - pre.draft_accepted_total
@@ -166,7 +180,7 @@ int main(int argc, char** argv) try {
         }
     }
     std::cout << "]\n";
-    return 0;
+    return consistent ? 0 : 1;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

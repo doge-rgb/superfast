@@ -72,8 +72,7 @@
 //    contain per-layer slabs of M rows. Bit i selects the unfused QKV stride
 //    for layer i. A single-layer dispatch can still bind individual views.
 //    Commits `accepted_rows[0..K_acc-1]` for each active slot into `S_committed` (`gid.x = 0..127`
-//    -> `hv = gid.x >> 2, dv_tile = gid.x & 3`, 32 Dv rows/TG = 4 Dv rows per SIMD-group, 100%
-//    coalesced `dk = j*32 + simd_lid`) and updates the 3-token `gdn_conv_pool` (`gid.x = 128`)!
+//    -> `hv = gid.x >> 2, dv_tile = gid.x & 3`, 32 Dv rows/TG, four lanes per channel) and updates the 3-token `gdn_conv_pool` (`gid.x = 128`)!
 //      Grid:        threadgroups = (129, params.num_seqs, num_layers /*1 or 30*/),
 //                   threads_per_threadgroup = (256, 1, 1)
 //                   (`layer = params.layer_ord + tg_pos.z` -> pass Z=30, layer_ord=0 to commit ALL 30 layers in 1 dispatch!)
@@ -747,14 +746,75 @@ kernel void sf_rt_gdn_verify_fast(
 }
 
 // ============================================================================
-// 3. `sf_gdn_commit`: Zero-Barrier, 100%-Coalesced Accepted-Path Commit (< 5 us)
-//    Grid: (129, num_seqs, 1) threadgroups of (256, 1, 1) threads
-//      gid.x in 0..127 -> 4 TGs per head (`hv = gid.x >> 2`, `dv_tile = gid.x & 3`),
-//                         32 Dv rows/TG (8 SIMD-groups x 4 Dv rows/SG,
-//                         `dk = j*32 + simd_lid` -> 100% 128B cache-line coalesced,
-//                         reuses `k` across 4 rows, ZERO barriers!)
-//      gid.x == 128    -> updates 3-token `gdn_conv_pool [3, 8192]` safely!
-// ============================================================================
+// Shared recurrence for prefill, linear verification and accepted-path
+// replay. Keep each of the four ordered 32-key partial sums identical.
+template<bool Commit = false, bool Tree = false>
+SF_INLINE void sf_gdn_chain_tile(
+    const device bfloat4* q, const device bfloat4* k, const device bfloat* v,
+    const device float* g, const device float* beta, device float4* state,
+    device float* y, constant SfGdnParams& p, uint2 tg, uint tid,
+    uint slot, uint first, uint end, const device int32_t* accepted = nullptr,
+    uint row_base = 0u, uint layer_delta = 0u, uint mask = 0u
+) {
+    constexpr uint Lanes = 4u;
+    constexpr uint Vectors = 32u / Lanes;
+    const uint hv = tg.x;
+    const uint channel = tg.y * 32u + tid / Lanes;
+    const uint part = tid % Lanes;
+    const uint qk = (hv >> 1u) * 32u + part * Vectors;
+    const uint elem = hv * 128u + channel;
+    const ulong base = sf_gdn_state_offset(slot, p.layer_ord + layer_delta, hv) / 4ul
+                     + channel * 32u + part * Vectors;
+    float4 s[Vectors];
+    #pragma unroll
+    for (uint j = 0; j < Vectors; ++j) s[j] = state[base + j];
+
+    for (uint step = first; step < end; ++step) {
+        if (Tree && !(mask & (1u << step))) continue;
+        const uint m = Commit ? row_base + uint(accepted[step]) : step;
+        const float decay = g[m * 32u + hv];
+        const float gain = beta[m * 32u + hv];
+        const float value = float(v[m * 4096u + elem]);
+        const uint in = m * 512u + qk;
+        float4 key[Vectors];
+        float kv = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < Vectors; ++j) {
+            key[j] = float4(k[in + j]);
+            s[j] *= decay;
+            #pragma unroll
+            for (uint t = 0; t < 4u; ++t) kv = fma(s[j][t], key[j][t], kv);
+        }
+        #pragma unroll
+        for (uint stride = 1u; stride < Lanes; stride <<= 1u)
+            kv += simd_shuffle_xor(kv, stride);
+        const float delta = (value - kv) * gain;
+
+        float result = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < Vectors; ++j) {
+            s[j] = fma(float4(delta), key[j], s[j]);
+            if (!Commit && (!Tree || step + 1u == end)) {
+                const float4 query = float4(q[in + j]);
+                #pragma unroll
+                for (uint t = 0; t < 4u; ++t) result = fma(s[j][t], query[t], result);
+            }
+        }
+        if (!Commit && (!Tree || step + 1u == end)) {
+            #pragma unroll
+            for (uint stride = 1u; stride < Lanes; stride <<= 1u)
+                result += simd_shuffle_xor(result, stride);
+            if (part == 0u) y[m * 4096u + elem] = result;
+        }
+    }
+    if (Commit || p.mode == 3u) {
+        #pragma unroll
+        for (uint j = 0; j < Vectors; ++j) state[base + j] = s[j];
+    }
+}
+
+// 3. State commit uses one 128-thread tile per 32 channels. The final
+// group retains all 256 threads to advance the convolution history.
 kernel void sf_gdn_commit(
     const device bfloat*  k_norm_in      [[buffer(0)]],
     const device bfloat*  v_prep_in      [[buffer(1)]],
@@ -813,118 +873,14 @@ kernel void sf_gdn_commit(
         return;
     }
 
-    // blk in 0..127: 1 SIMD-group (32 lanes) owns 4 Dv rows (`dk = j*32 + simd_lid`)
-    const uint hv      = blk >> 2;                             // 0..31
-    const uint dv_base = (blk & 3u) * 32u + simd_gid * 4u;     // 0..124
-    const uint hk      = hv >> 1;
-
-    device float* s_base = gdn_state_pool
-                         + sf_gdn_state_offset(slot_id, layer_ord, hv)
-                         + ulong(dv_base) * 128ul;
-
-    float s_r[4][4];
-    for (uint r = 0u; r < 4u; ++r) {
-        device float* sr = s_base + ulong(r) * 128ul;
-        s_r[r][0] = sr[0u  + simd_lid];
-        s_r[r][1] = sr[32u + simd_lid];
-        s_r[r][2] = sr[64u + simd_lid];
-        s_r[r][3] = sr[96u + simd_lid];
-    }
-
-    for (uint step = 0u; step < K_acc; ++step) {
-        const uint m = row_base + uint(acc_ptr[step]);
-        const device bfloat* kp = k_norm_in + (ulong(m) * 16ul + ulong(hk)) * 128ul;
-        const float k0 = float(kp[0u  + simd_lid]);
-        const float k1 = float(kp[32u + simd_lid]);
-        const float k2 = float(kp[64u + simd_lid]);
-        const float k3 = float(kp[96u + simd_lid]);
-
-        const float gt = g_in[ulong(m) * 32ul + ulong(hv)];
-        const float bt = beta_in[ulong(m) * 32ul + ulong(hv)];
-        const device bfloat* vp = v_prep_in + (ulong(m) * 32ul + ulong(hv)) * 128ul + ulong(dv_base);
-
-        for (uint r = 0u; r < 4u; ++r) {
-            s_r[r][0] *= gt; s_r[r][1] *= gt; s_r[r][2] *= gt; s_r[r][3] *= gt;
-            const float kv_mem = simd_sum(fma(s_r[r][0], k0, fma(s_r[r][1], k1, fma(s_r[r][2], k2, s_r[r][3] * k3))));
-            const float delta  = (float(vp[r]) - kv_mem) * bt;
-            s_r[r][0] = fma(delta, k0, s_r[r][0]);
-            s_r[r][1] = fma(delta, k1, s_r[r][1]);
-            s_r[r][2] = fma(delta, k2, s_r[r][2]);
-            s_r[r][3] = fma(delta, k3, s_r[r][3]);
-        }
-    }
-
-    for (uint r = 0u; r < 4u; ++r) {
-        device float* sr = s_base + ulong(r) * 128ul;
-        sr[0u  + simd_lid] = s_r[r][0];
-        sr[32u + simd_lid] = s_r[r][1];
-        sr[64u + simd_lid] = s_r[r][2];
-        sr[96u + simd_lid] = s_r[r][3];
+    if (tid < 128u) {
+        sf_gdn_chain_tile<true>(nullptr, reinterpret_cast<const device bfloat4*>(k_norm_in),
+            v_prep_in, g_in, beta_in, reinterpret_cast<device float4*>(gdn_state_pool),
+            nullptr, params, uint2(blk >> 2u, blk & 3u), tid, slot_id, 0u, K_acc, acc_ptr, row_base, tg_pos.z);
     }
 }
 
-// ============================================================================
-// 4. GDN prefill. The state update is independent for each value channel.
-// Four threadgroups per head allow the recurrence to occupy both GPU dies.
-// Keep the former four-way dot product order, including the two XOR sums.
-// ============================================================================
-SF_INLINE void sf_gdn_chain_tile(
-    const device bfloat4* q, const device bfloat4* k, const device bfloat* v,
-    const device float* g, const device float* beta, device float4* state,
-    device float* y, constant SfGdnParams& p, uint2 tg, uint tid,
-    uint slot, uint first, uint end
-) {
-    constexpr uint Lanes = 4u;
-    constexpr uint Vectors = 32u / Lanes;
-    const uint hv = tg.x;
-    const uint channel = tg.y * 32u + tid / Lanes;
-    const uint part = tid % Lanes;
-    const uint qk = (hv >> 1u) * 32u + part * Vectors;
-    const uint elem = hv * 128u + channel;
-    const ulong base = sf_gdn_state_offset(slot, p.layer_ord, hv) / 4ul
-                     + channel * 32u + part * Vectors;
-    float4 s[Vectors];
-    #pragma unroll
-    for (uint j = 0; j < Vectors; ++j) s[j] = state[base + j];
-
-    for (uint m = first; m < end; ++m) {
-        const float decay = g[m * 32u + hv];
-        const float gain = beta[m * 32u + hv];
-        const float value = float(v[m * 4096u + elem]);
-        const uint in = m * 512u + qk;
-        float4 key[Vectors];
-        float kv = 0.0f;
-        #pragma unroll
-        for (uint j = 0; j < Vectors; ++j) {
-            key[j] = float4(k[in + j]);
-            s[j] *= decay;
-            #pragma unroll
-            for (uint t = 0; t < 4u; ++t) kv = fma(s[j][t], key[j][t], kv);
-        }
-        #pragma unroll
-        for (uint stride = 1u; stride < Lanes; stride <<= 1u)
-            kv += simd_shuffle_xor(kv, stride);
-        const float delta = (value - kv) * gain;
-
-        float result = 0.0f;
-        #pragma unroll
-        for (uint j = 0; j < Vectors; ++j) {
-            const float4 query = float4(q[in + j]);
-            s[j] = fma(float4(delta), key[j], s[j]);
-            #pragma unroll
-            for (uint t = 0; t < 4u; ++t) result = fma(s[j][t], query[t], result);
-        }
-        #pragma unroll
-        for (uint stride = 1u; stride < Lanes; stride <<= 1u)
-            result += simd_shuffle_xor(result, stride);
-        if (part == 0u) y[m * 4096u + elem] = result;
-    }
-    if (p.mode == 3u) {
-        #pragma unroll
-        for (uint j = 0; j < Vectors; ++j) state[base + j] = s[j];
-    }
-}
-
+// 4. Prefill and linear verification.
 kernel void sf_gdn_prefill_chunk(
     const device bfloat4* q        [[buffer(0)]],
     const device bfloat4* k        [[buffer(1)]],
@@ -938,6 +894,26 @@ kernel void sf_gdn_prefill_chunk(
     uint                  tid      [[thread_index_in_threadgroup]]
 ) {
     sf_gdn_chain_tile(q, k, v, g, beta, state, y, p, tg, tid, p.pad2, 0u, p.M);
+}
+
+// One small single-slot tree. Each z tile replays only its own ancestors
+// from committed S. Do not use a rank-one expansion with different rounding.
+kernel void sf_gdn_verify_paths(
+    const device bfloat4* q        [[buffer(0)]],
+    const device bfloat4* k        [[buffer(1)]],
+    const device bfloat*  v        [[buffer(2)]],
+    const device float*   g        [[buffer(3)]],
+    const device float*   beta     [[buffer(4)]],
+    const device SfTokenRowMeta* meta    [[buffer(5)]],
+    device float4*        state    [[buffer(7)]],
+    device float*         y        [[buffer(8)]],
+    constant SfGdnParams& p        [[buffer(9)]],
+    uint3                 tg       [[threadgroup_position_in_grid]],
+    uint                  tid      [[thread_index_in_threadgroup]]
+) {
+    const SfTokenRowMeta row = meta[tg.z];
+    sf_gdn_chain_tile<false, true>(q, k, v, g, beta, state, y, p, tg.xy, tid,
+        uint(row.slot_id), 0u, tg.z + 1u, nullptr, 0u, 0u, row.tree_mask_lo);
 }
 
 // Multi-slot verify. The z dimension selects a contiguous chain of arbitrary

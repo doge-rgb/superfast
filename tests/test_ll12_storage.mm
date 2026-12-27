@@ -3,6 +3,7 @@
 #include "src/sf_runtime.mm"
 #include "pack/sf_ll12_codec.hpp"
 
+#include <cstdlib>
 #include <stdexcept>
 
 namespace sf {
@@ -134,6 +135,7 @@ struct SfMoETestAccess {
         fill(sc.x_mixed.as<uint16_t>(), 4096 * kHiddenSize, 131, 121);
         auto reference = ctx.alloc_buffer(4096 * kHiddenSize * 2u, true, "reference");
         check(reference.valid() && ctx.commit_residency(&error), error);
+        const bool profile = std::getenv("SF_PROFILE_LL12") != nullptr;
         for (uint32_t m : {1u, 2u, 4u, 6u, 7u, 8u, 12u, 13u, 14u, 15u, 16u, 24u, 32u,
                            48u, 49u, 64u, 256u, 511u, 512u, 2047u, 2048u, 4096u}) {
             for (bool single : {false, true}) {
@@ -146,8 +148,18 @@ struct SfMoETestAccess {
                                        : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                     encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, layer, dst, m);
                     [enc endEncoding];
-                    check(ctx.submit_and_wait(cb, nullptr, &error), error);
+                    double ms = 0;
+                    check(ctx.submit_and_wait(cb, profile ? &ms : nullptr, &error), error);
+                    return ms;
                 };
+                if (profile && (m == 32 || m == 256 || m == 512 || m == 4096)) {
+                    for (int i = 0; i < 15; ++i) {
+                        const double bf16 = run_layer(raw, reference);
+                        const double ll12 = run_layer(compact, sc.branch_out);
+                        if (i >= 3)
+                            std::printf("M=%u single_bf16=%d raw_ms=%.5f ll12_ms=%.5f\n", m, single, bf16, ll12);
+                    }
+                }
                 const size_t words = size_t(m) * kHiddenSize;
                 std::memset(reference.host_ptr, 0x7f, 2 * words);
                 std::memset(sc.branch_out.host_ptr, 0xfe, 2 * words);
