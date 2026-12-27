@@ -647,6 +647,8 @@ fn test_tool_roundtrips(port: u16) -> Result<(), String> {
             if idx >= 2 {
                 assert_eq!(field(delta, "type"), "input_json_delta");
                 data.push_str(field(delta, "partial_json"));
+            } else if *kind == "thinking" && field(delta, "type") == "signature_delta" {
+                assert!(!field(delta, "signature").is_empty());
             } else {
                 data.push_str(field(delta, kind));
             }
@@ -955,6 +957,32 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     assert!(ba.contains("event: content_block_delta"));
     assert!(ba.contains("event: message_delta"));
     assert!(ba.contains("event: message_stop"));
+
+    // Verify Claude 4.6/5.x effort + adaptive thinking (`output_config.effort = "xhigh"`, `thinking.type = "adaptive"`)
+    let (ce, be) = raw_http_call(
+        port,
+        "POST",
+        "/v1/messages",
+        Some(
+            r#"{"model":"claude-opus-5-5","max_tokens":12,"stream":true,"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"},"messages":[{"role":"user","content":"Think deeply"}]}"#,
+        ),
+    );
+    assert_eq!(ce, 200);
+    assert!(be.contains("\"type\":\"thinking_delta\""), "adaptive xhigh effort should emit thinking_delta: {be}");
+    assert!(be.contains("\"type\":\"signature_delta\""), "thinking block should emit signature_delta: {be}");
+
+    // Verify `thinking.type = "disabled"` overrides effort and suppresses thinking blocks
+    let (cd, bd) = raw_http_call(
+        port,
+        "POST",
+        "/v1/messages",
+        Some(
+            r#"{"model":"claude-opus-5-5","max_tokens":10,"stream":false,"thinking":{"type":"disabled"},"output_config":{"effort":"max"},"messages":[{"role":"user","content":"No think"}]}"#,
+        ),
+    );
+    assert_eq!(cd, 200);
+    assert!(!bd.contains("\"type\":\"thinking\""), "disabled thinking must omit thinking block: {bd}");
+
     test_tool_roundtrips(port)?;
 
     // 5. Verify C=64 Concurrent HTTP Streaming Stress Test!

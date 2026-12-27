@@ -73,10 +73,22 @@ impl ServerContext {
             "qwen4-35b-a3b-bf16",
             "qwen4-35b-a3b-uncensored",
             "qwen4-35b-a3b-unbound-4bit",
-            "claude-sonnet",
-            "claude-opus",
-            "claude-haiku",
+            "claude-opus-5-6",
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
             "claude-sonnet-4-6",
+            "claude-sonnet-4-5",
+            "claude-haiku-5-5",
+            "claude-haiku-4-5",
+            "claude-opus",
+            "claude-sonnet",
+            "claude-haiku",
         ] {
             if !model_aliases.iter().any(|m| m == alias) {
                 model_aliases.push(alias.to_string());
@@ -588,9 +600,10 @@ fn handle_detokenize(
 }
 
 /// Resolves Qwen4 `enable_thinking` flag across OpenAI, vLLM, oMLX, llama.cpp (`bench.py`), and Anthropic schemas:
-/// - Default is OFF (`false` -> `0`) whenever omitted, `false`, `"off"`, `"none"`, or `reasoning_budget_tokens == 0`.
-/// - Enabled (`true` -> `1`) when `enable_thinking == true`, `thinking == true` / `{"type":"enabled"}`,
-///   or `reasoning_effort` is `"low"|"medium"|"high"` WITHOUT `reasoning_budget_tokens == 0`.
+/// - Default is OFF (`false` -> `0`) whenever omitted, `false`, `"off"`, `"none"`, `"disabled"`, or `budget_tokens == 0`.
+/// - Enabled (`true` -> `1`) when `enable_thinking == true`, `thinking == true` / `{"type":"enabled"|"adaptive"}`,
+///   or effort (`output_config.effort`, `effort`, `reasoning_effort`, `reasoning.effort`) is
+///   `"minimal"|"low"|"medium"|"high"|"xhigh"|"extra"|"max"|"ultracode"` without `thinking.type == "disabled"`.
 fn resolve_enable_thinking(root: &JsonVal) -> bool {
     let budget_zero = root
         .get("reasoning_budget_tokens")
@@ -599,6 +612,11 @@ fn resolve_enable_thinking(root: &JsonVal) -> bool {
         || root
             .get("chat_template_kwargs")
             .and_then(|k| k.get("reasoning_budget_tokens"))
+            .and_then(|v| v.as_i64())
+            .map_or(false, |b| b <= 0)
+        || root
+            .get("thinking")
+            .and_then(|t| t.get("budget_tokens"))
             .and_then(|v| v.as_i64())
             .map_or(false, |b| b <= 0);
     if budget_zero {
@@ -617,27 +635,13 @@ fn resolve_enable_thinking(root: &JsonVal) -> bool {
         return b;
     }
 
-    // Anthropic / Kimi / DeepSeek `thinking` field
-    if let Some(th) = root.get("thinking") {
-        match th {
-            JsonVal::Bool(b) => return *b,
-            JsonVal::Str(s) => {
-                let low = s.to_ascii_lowercase();
-                return !matches!(low.as_str(), "off" | "false" | "disabled" | "none" | "0");
-            }
-            JsonVal::Obj(_) => {
-                if let Some(t) = th.get("type").and_then(|v| v.as_str()) {
-                    return t.eq_ignore_ascii_case("enabled");
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // `reasoning_effort` or `reasoning.effort`
+    // Extract effort across Anthropic (`output_config.effort` / `effort`) and OpenAI (`reasoning_effort` / `reasoning.effort`)
     let effort = root
-        .get("reasoning_effort")
+        .get("output_config")
+        .and_then(|o| o.get("effort"))
         .and_then(|v| v.as_str())
+        .or_else(|| root.get("effort").and_then(|v| v.as_str()))
+        .or_else(|| root.get("reasoning_effort").and_then(|v| v.as_str()))
         .or_else(|| {
             root.get("chat_template_kwargs")
                 .and_then(|k| k.get("reasoning_effort"))
@@ -648,16 +652,41 @@ fn resolve_enable_thinking(root: &JsonVal) -> bool {
                 .and_then(|r| r.get("effort"))
                 .and_then(|v| v.as_str())
         });
+    let effort_state = effort.map(|eff| {
+        let low = eff.trim().to_ascii_lowercase();
+        !matches!(low.as_str(), "" | "none" | "off" | "false" | "disabled" | "0")
+            && matches!(
+                low.as_str(),
+                "minimal" | "low" | "medium" | "high" | "xhigh" | "extra" | "max" | "ultracode"
+            )
+    });
 
-    if let Some(eff) = effort {
-        let low = eff.to_ascii_lowercase();
-        if matches!(low.as_str(), "low" | "medium" | "high") {
-            return true;
+    // Anthropic / Kimi / DeepSeek `thinking` field
+    if let Some(th) = root.get("thinking") {
+        match th {
+            JsonVal::Bool(b) => return *b,
+            JsonVal::Str(s) => {
+                let low = s.trim().to_ascii_lowercase();
+                return !matches!(low.as_str(), "off" | "false" | "disabled" | "none" | "0");
+            }
+            JsonVal::Obj(_) => {
+                if let Some(t) = th.get("type").and_then(|v| v.as_str()) {
+                    if t.eq_ignore_ascii_case("disabled") || t.eq_ignore_ascii_case("off") {
+                        return false;
+                    }
+                    if t.eq_ignore_ascii_case("enabled") {
+                        return true;
+                    }
+                    if t.eq_ignore_ascii_case("adaptive") {
+                        return effort_state.unwrap_or(true);
+                    }
+                }
+            }
+            _ => {}
         }
-        return false;
     }
 
-    false
+    effort_state.unwrap_or(false)
 }
 
 fn parse_stop_sequences(root: &JsonVal, field: &str) -> Vec<String> {
@@ -1730,7 +1759,7 @@ fn handle_anthropic_messages(
         let mut blocks = Vec::new();
         if !full_thinking.is_empty() {
             blocks.push(format!(
-                "{{\"type\":\"thinking\",\"thinking\":{}}}",
+                "{{\"type\":\"thinking\",\"thinking\":{},\"signature\":\"superfast-local-sig\"}}",
                 json_quote(&full_thinking)
             ));
         }
@@ -1809,6 +1838,13 @@ fn handle_anthropic_messages(
         if !delta.content_delta.is_empty() {
             if opened_thinking && !opened_text {
                 sse.send_event(
+                    "content_block_delta",
+                    &format!(
+                        "{{\"type\":\"content_block_delta\",\"index\":{block_index},\
+                         \"delta\":{{\"type\":\"signature_delta\",\"signature\":\"superfast-local-sig\"}}}}"
+                    ),
+                )?;
+                sse.send_event(
                     "content_block_stop",
                     &format!("{{\"type\":\"content_block_stop\",\"index\":{block_index}}}"),
                 )?;
@@ -1856,6 +1892,15 @@ fn handle_anthropic_messages(
         opened_text = true;
     }
     if opened_thinking || opened_text {
+        if opened_thinking && !opened_text {
+            sse.send_event(
+                "content_block_delta",
+                &format!(
+                    "{{\"type\":\"content_block_delta\",\"index\":{block_index},\
+                     \"delta\":{{\"type\":\"signature_delta\",\"signature\":\"superfast-local-sig\"}}}}"
+                ),
+            )?;
+        }
         sse.send_event(
             "content_block_stop",
             &format!("{{\"type\":\"content_block_stop\",\"index\":{block_index}}}"),
