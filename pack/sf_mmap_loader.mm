@@ -106,6 +106,25 @@ inline constexpr uint32_t dtype_quant_bits(SfDType dt) noexcept {
     return 16u;
 }
 
+// Metal affine kernels index interleaved bfloat2(scale, bias) by logical
+// group, independently of whether a second register-direct copy is present.
+bool valid_affine_storage(const SfTensorDesc& d) {
+    const uint64_t group = d.group_size;
+    if ((d.ndim != 2 && d.ndim != 3) || (group != 32 && group != 64 && group != 128) ||
+        !(d.flags & SF_TENSOR_FLAG_INTERLEAVED_SB) || (d.flags & SF_TENSOR_FLAG_SEPARATE_SB) ||
+        d.bias_nbytes || d.shape[d.ndim - 1] % group) return false;
+    uint64_t n = 1;
+    for (uint32_t i = 0; i < d.ndim; ++i) {
+        if (!d.shape[i] || d.shape[i] > UINT64_MAX / n) return false;
+        n *= d.shape[i];
+    }
+    const bool swizzled = d.flags & SF_TENSOR_FLAG_HAS_SWIZZLE;
+    return d.data_nbytes == (d.dtype == SF_DTYPE_Q8_AFFINE ? n : n / 2) &&
+           d.sb_nbytes == n / group * 4 &&
+           d.swizzled_nbytes == (swizzled ? d.data_nbytes : 0) &&
+           (!swizzled || d.shape[d.ndim - 2] % 8 == 0);
+}
+
 uint64_t sum_merged_intervals(std::vector<std::pair<uint64_t, uint64_t>>& ivals) {
     if (ivals.empty()) return 0;
     std::sort(ivals.begin(), ivals.end());
@@ -257,6 +276,7 @@ bool run_packer_subprocess(
 bool resolve_pack_file_or_autopack(
     const char* raw_path,
     const SfLoadOptions& opts,
+    uint64_t max_buffer_bytes,
     bool* out_consumed_draft,
     std::string* out_resolved_path,
     std::string* out_error
@@ -308,6 +328,12 @@ bool resolve_pack_file_or_autopack(
     }
 
     SfPackHeader cached_hdr{};
+    // Old Q8 caches duplicated all routed experts. Keep them intact for
+    // larger GPUs and let the packer produce its smaller default on demand.
+    if (!opts.cache_output_path && peek_sfpack_header(cache_path, &cached_hdr) &&
+        cached_hdr.default_quant_bits == 8 && cached_hdr.total_file_bytes > max_buffer_bytes) {
+        cache_path = fs::path(cache_path).replace_extension("rowmoe.sfpack").string();
+    }
     if (peek_sfpack_header(cache_path, &cached_hdr)) {
         if (!draft_dir_str.empty() && ((cached_hdr.flags & SF_PACK_FLAG_HAS_DFLASH2) != 0)) {
             if (out_consumed_draft != nullptr) *out_consumed_draft = true;
@@ -319,7 +345,8 @@ bool resolve_pack_file_or_autopack(
     // Check generic `<dir>/superfast_cached.sfpack` if it already satisfies requirements
     if (opts.cache_output_path == nullptr) {
         const std::string generic_cache = (dir / "superfast_cached.sfpack").string();
-        if (generic_cache != cache_path && peek_sfpack_header(generic_cache, &cached_hdr)) {
+        if (generic_cache != cache_path && peek_sfpack_header(generic_cache, &cached_hdr) &&
+            cached_hdr.total_file_bytes <= max_buffer_bytes) {
             if (draft_dir_str.empty() || ((cached_hdr.flags & SF_PACK_FLAG_HAS_DFLASH2) != 0)) {
                 if (!draft_dir_str.empty() && out_consumed_draft != nullptr) {
                     *out_consumed_draft = true;
@@ -459,7 +486,9 @@ bool SfMmapLoader::open(
 
     bool consumed_draft = false;
     std::string pack_file;
-    if (!resolve_pack_file_or_autopack(path, opts, &consumed_draft, &pack_file, out_error)) {
+    const uint64_t max_buf = mtl_device_opaque
+        ? [(__bridge id<MTLDevice>)mtl_device_opaque maxBufferLength] : UINT64_MAX;
+    if (!resolve_pack_file_or_autopack(path, opts, max_buf, &consumed_draft, &pack_file, out_error)) {
         return false;
     }
 
@@ -561,7 +590,6 @@ bool SfMmapLoader::open(
     if (mtl_device_opaque != nullptr) {
         @autoreleasepool {
             id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device_opaque;
-            const uint64_t max_buf = static_cast<uint64_t>([dev maxBufferLength]);
             if (mapped_bytes_ > max_buf) {
                 close();
                 set_err(out_error, ".sfpack size (" + std::to_string(file_bytes) +
@@ -634,6 +662,15 @@ bool SfMmapLoader::open(
         const bool ll = (d.flags & SF_TENSOR_FLAG_LL12_ROW) != 0;
         const bool ext = (d.flags & SF_TENSOR_FLAG_EXTERNAL_PLE) != 0;
         bool valid = ll == (compact && expert) && ext == (compact && d.role == SF_ROLE_PLE_SHARD);
+        const bool affine = d.dtype == SF_DTYPE_Q4_AFFINE || d.dtype == SF_DTYPE_Q8_AFFINE;
+        if (valid && affine) valid = valid_affine_storage(d);
+        if (valid && !ext && d.role == SF_ROLE_PLE_SHARD) {
+            const uint64_t rows = d.sub_idx == -1 ? sf::kPleTotalRows : sf::kPleRowsPerShard;
+            valid = d.sub_idx >= -1 && d.sub_idx < sf::kPleNumShards &&
+                    d.ndim == 2 && d.shape[0] == rows && d.shape[1] == sf::kPleHeadDim &&
+                    (affine || (d.dtype == SF_DTYPE_BF16 && d.data_nbytes == rows * sf::kPleHeadDim * 2 &&
+                                !d.sb_nbytes && !d.bias_nbytes));
+        }
         if (valid && ll) {
             const uint64_t n = up ? 256ULL * 1024 * 2048 : 256ULL * 2048 * 512;
             valid = !routed[d.layer_idx][up] && d.dtype == SF_DTYPE_BF16 && d.ndim == 3 &&
@@ -652,7 +689,7 @@ bool SfMmapLoader::open(
             have_manifest = true;
         }
         if (!valid) {
-            set_err(out_error, std::string("Invalid compact storage descriptor: ") + d.name);
+            set_err(out_error, std::string("Invalid tensor storage descriptor: ") + d.name);
             close();
             return false;
         }
@@ -875,11 +912,19 @@ bool SfMmapLoader::attach_draft(
         set_err(out_error, "Cannot attach_draft on a closed SfMmapLoader");
         return false;
     }
+    if (has_dflash2()) {
+        set_err(out_error, "DFlash2 is already loaded");
+        return false;
+    }
     auto sub = std::make_unique<SfMmapLoader>();
     SfLoadOptions sub_opts = opts;
     sub_opts.draft_model_path  = nullptr;
     sub_opts.cache_output_path = nullptr;
     if (!sub->open(draft_path, mtl_device_opaque_, sub_opts, out_error)) {
+        return false;
+    }
+    if (!sub->has_dflash2() || !sub->has(-1, SF_ROLE_DFLASH_FC)) {
+        set_err(out_error, "Draft pack does not contain a DFlash2 head");
         return false;
     }
 

@@ -62,9 +62,11 @@ $(BUILD)/obj/%.o: %.cpp | $(BUILD)
 
 lib: $(SHLIB)
 
+# Preserve the signed inode of the dylib mapped by any running server.
 $(SHLIB): $(ALL_OBJS) | $(BUILD)
 	@if [ -n "$(strip $(ALL_OBJS))" ]; then \
-		$(CXX) $(OBJCXXFLAGS) -dynamiclib $(ALL_OBJS) $(FRAMEWORKS) -install_name @rpath/libsuperfast.dylib -o $@; \
+		$(CXX) $(OBJCXXFLAGS) -dynamiclib $(ALL_OBJS) $(FRAMEWORKS) -install_name @rpath/libsuperfast.dylib -o $@.tmp.$$$$ && \
+		mv -f $@.tmp.$$$$ $@; \
 	else \
 		echo "[Makefile] No src/*.mm or pack/*.mm implementation files yet (Phase 1 skeleton ready)."; \
 	fi
@@ -142,17 +144,19 @@ $(BUILD)/m5_greedy_probe: bench/m5_greedy_probe.cpp $(BUILD)/m5_margin_runtime.o
 
 -include $(BUILD)/m5_ple_probe.d $(BUILD)/m5_prefill_probe.d $(BUILD)/m5_greedy_probe.d $(BUILD)/m5_margin_runtime.o.d
 
-$(BUILD)/test_ll12_storage: tests/test_ll12_storage.mm $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) | $(BUILD)
+$(BUILD)/test_ll12_storage $(BUILD)/test_q8_m5: $(BUILD)/%: tests/%.mm $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $< $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) $(FRAMEWORKS) -o $@
 
 .PHONY: test-m5
-test-m5: $(addprefix $(BUILD)/test_,device_layout ple_host ll12_storage kv_admission)
+test-m5: $(addprefix $(BUILD)/test_,device_layout ple_host ll12_storage kv_admission q8_m5)
+	python3 -B tests/test_q8_pack.py
 	$(BUILD)/test_device_layout
 	$(BUILD)/test_ple_host
 	$(BUILD)/test_kv_admission
 	$(BUILD)/test_ll12_storage
+	$(BUILD)/test_q8_m5
 
--include $(addprefix $(BUILD)/test_,device_layout.d ple_host.d ll12_storage.d kv_admission.d)
+-include $(addprefix $(BUILD)/test_,device_layout.d ple_host.d ll12_storage.d kv_admission.d q8_m5.d)
 
 M5_TARGET ?= models/qwen4-bf16-ll12.sfpack
 M5_DRAFT  ?= models/qwen4-dflash2-bf16.sfpack
@@ -164,6 +168,12 @@ test-m5-story: $(BUILD)/m5_greedy_probe
 .PHONY: test-m5-tokens
 test-m5-tokens: $(BUILD)/test_m5_tokens
 	SF_TOKENIZER_PATH="$(M5_SOURCE)/tiktoken.model" $< "$(M5_TARGET)" "$(M5_DRAFT)"
+
+M5_Q8_TARGET ?= models/qwen4-atomicchat-8bit.sfpack
+M5_Q8_SOURCE ?= $(M5_SOURCE)-MLX-AD-8bit
+.PHONY: test-m5-q8-tokens
+test-m5-q8-tokens: $(BUILD)/test_m5_tokens
+	SF_TOKENIZER_PATH="$(M5_Q8_SOURCE)/tokenizer.json" $< "$(M5_Q8_TARGET)" "$(M5_DRAFT)" --q8
 
 $(BUILD)/test_kv_pool_gpu: tests/test_kv_pool_gpu.mm $(SHLIB) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $< -L$(BUILD) -lsuperfast -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@

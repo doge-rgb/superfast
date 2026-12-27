@@ -288,9 +288,10 @@ fn handle_health(
     let mut body = String::with_capacity(512);
     let _ = write!(
         body,
-        "{{\"status\":\"ok\",\"engine\":{},\"model\":{},\"abi_version\":{},\"vocab_size\":{},\
+        "{{\"status\":\"ok\",\"loaded\":{},\"engine\":{},\"model\":{},\"abi_version\":{},\"vocab_size\":{},\
          \"max_slots\":{},\"active_slots\":{},\"waiting_queue\":{},\"max_model_len\":{},\
          \"kv_pool_tokens\":{},\"spec_mode\":{},\"capabilities\":{}}}",
+        info.model_bytes_mapped != 0,
         json_quote(&info.engine_name_str()),
         json_quote(&ctx.primary_model_id),
         info.abi_version,
@@ -401,6 +402,7 @@ fn handle_metrics(
         body,
         "\"engine\":{},\
          \"model\":{},\
+         \"quant_affine\":{},\"model_bytes_mapped\":{},\
          \"spec_mode\":{},\
          \"uptime_s\":{:.3},\
          \"http_requests_total\":{},\
@@ -441,6 +443,8 @@ fn handle_metrics(
          }}",
         json_quote(&info.engine_name_str()),
         json_quote(&ctx.primary_model_id),
+        info.capabilities & ffi::SF_CAP_QUANT_AFFINE != 0,
+        info.model_bytes_mapped,
         json_quote(ffi::spec_mode_name(info.active_spec_mode)),
         tel.uptime_s,
         ctx.handle.http_requests_total.load(Ordering::Relaxed),

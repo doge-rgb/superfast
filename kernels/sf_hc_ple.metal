@@ -73,12 +73,12 @@
 //
 // --- PART B: LAYER-1 PER-LAYER N-GRAM EMBEDDING (`layers.1.ple`, before `layers.1.attn_hc`) ---
 //
-// 6) `sf_ple_gather`: 16-head Int64 N-Gram Hash + 160M-row Gather (`Q4_G64` or `BF16`) -> `ple_emb [M, 2048]`
+// 6) `sf_ple_gather`: 16-head Int64 N-Gram Hash + 160M-row Gather -> `ple_emb [M, 2048]`
 //    - Grid: `(M, 1, 1)`, Threads/TG: `(256, 1, 1)`
 //    - `[[buffer(0)]]` `device const int32_t*        token_ids`   `[M]`
 //    - `[[buffer(1)]]` `device const SfTokenRowMeta* row_meta`    `[M]` (uses `tok_prev1`, `tok_prev2` + EOS `248044` guard)
-//    - `[[buffer(2)]]` `device const uchar*          ple_table`   Consolidated `[160003584, 128]` (`Q4` or `BF16`)
-//    - `[[buffer(3)]]` `device const bfloat2*        ple_sb`      `[160003584, 2]` (`Q4_G64` `{scale, bias}`; dummy ok if BF16)
+//    - `[[buffer(2)]]` `device const uchar*          ple_table`   Consolidated `[160003584, 128]` (Q4, Q8 or BF16)
+//    - `[[buffer(3)]]` `device const bfloat2*        ple_sb`      `[160003584, 128/group_size]` (dummy for BF16)
 //    - `[[buffer(4)]]` `constant const long*         multipliers` `[3]`
 //    - `[[buffer(5)]]` `constant const long*         vocab_sizes` `[16]`
 //    - `[[buffer(6)]]` `constant const long*         offsets`     `[16]`
@@ -269,10 +269,11 @@ kernel void sf_hc_norm_8192(
                        sf_apply_rmsnorm_zero_centered(x1.w, w1.w, inv_rms));
 }
 
-// BF16 and Q4_G64 narrow HC projections. Splitting a long K=8192 over four SIMD
+// BF16, Q4_G64 and Q8_G64 narrow HC projections. Splitting a long K=8192 over four SIMD
 // groups keeps enough threadgroups resident even for a single 4-row tile.
 // The extra four columns compute the injection gate in the same dispatch.
-kernel void sf_hc_down_split(
+template<bool Q8>
+kernel void sf_hc_down_split_impl(
     device const bfloat4* u        [[buffer(0)]],
     device const uint*    w_down   [[buffer(1)]],
     device const bfloat2* sb_down  [[buffer(2)]],
@@ -291,11 +292,13 @@ kernel void sf_hc_down_split(
     const bool down = tg.x < 256u;
     const uint n = down ? tg.x : tg.x - 256u;
     const uint m = tg.y * 4u;
-    device const uint* w = (down ? w_down : w_inj) + n * 1024u;
+    device const uint* w = (down ? w_down : w_inj) + n * (Q8 ? 2048u : 1024u);
     device const bfloat2* sb = (down ? sb_down : sb_inj) + n * 128u;
     float acc[4] = {};
-    for (uint k = tid; k < 1024u; k += 128u) {
-        if (wm.down_bits == 16u) {
+    // Match the fused Q8 residual kernel's one stream per SIMD group.
+    for (uint step = 0; step < 8u; ++step) {
+        const uint k = Q8 ? sg * 256u + step * 32u + lane : tid + step * 128u;
+        if (!Q8 && wm.down_bits == 16u) {
             device const bfloat4* row = reinterpret_cast<device const bfloat4*>(down ? w_down : w_inj)
                                       + n * 2048u + 2u * k;
             const float4 a = float4(row[0]), b = float4(row[1]);
@@ -306,11 +309,18 @@ kernel void sf_hc_down_split(
             }
             continue;
         }
-        const uint q = w[k];
         const float2 s = float2(sb[k >> 3]);
-        const uint4 shift = uint4(0, 4, 8, 12);
-        const float4 a = float4((uint4(q) >> shift) & 15u);
-        const float4 b = float4((uint4(q >> 16) >> shift) & 15u);
+        float4 a, b;
+        if (Q8) {
+            const uint2 q = reinterpret_cast<device const uint2*>(w)[k];
+            a = float4(as_type<uchar4>(q.x));
+            b = float4(as_type<uchar4>(q.y));
+        } else {
+            const uint q = w[k];
+            const uint4 shift = uint4(0, 4, 8, 12);
+            a = float4((uint4(q) >> shift) & 15u);
+            b = float4((uint4(q >> 16) >> shift) & 15u);
+        }
         #pragma unroll
         for (uint j = 0u; j < 4u; ++j) {
             const uint i = min(p.M - 1u, m + j) * 2048u + 2u * k;
@@ -331,6 +341,17 @@ kernel void sf_hc_down_split(
         else inj_out[(m + tid) * 4u + n] = float(bfloat(2.0f * sf_sigmoid(v)));
     }
 }
+
+template [[host_name("sf_hc_down_split")]]
+kernel void sf_hc_down_split_impl<false>(
+    device const bfloat4*, device const uint*, device const bfloat2*, device const uint*,
+    device const bfloat2*, device bfloat*, device float*, constant SfHcParams&,
+    constant SfHcWeightMeta&, uint2, uint, uint, uint);
+template [[host_name("sf_hc_down_split_q8")]]
+kernel void sf_hc_down_split_impl<true>(
+    device const bfloat4*, device const uint*, device const bfloat2*, device const uint*,
+    device const bfloat2*, device bfloat*, device float*, constant SfHcParams&,
+    constant SfHcWeightMeta&, uint2, uint, uint, uint);
 
 kernel void sf_hc_down_silu_inj(
     device const bfloat*      U       [[buffer(0)]],
@@ -634,16 +655,20 @@ kernel void sf_ple_gather(
     // 256 threads = 16 heads * 16 threads/head (8 elements per thread -> 128 dims/head)
     const uint head_idx = tid >> 4;   // 0..15
     const uint lane16   = tid & 15u;  // 0..15
-    const uint col0     = lane16 * 8u;
-
     const long r_idx = sf_ple_row_index(tok0, tok1, tok2, head_idx, multipliers, vocab_sizes, offsets);
-    const ulong ur   = ulong(r_idx);
+    const ulong2 addr = sf_ple_offsets(ulong(r_idx), lane16, p.shard_format);
+    device const uchar* src = ple_table + addr.x;
 
     bfloat4 v0, v1;
-    if (p.is_q4_shards != 0u) {
-        // Consolidated Q4_G64 [160003584, 128]: 16 uint32/row, 2 bfloat2/row (64-bit offsets!)
-        const uint pk = reinterpret_cast<device const uint*>(ple_table)[ur * 16ul + lane16];
-        const bfloat2 sbv = ple_sb[ur * 2ul + (lane16 >> 3)];
+    if ((p.shard_format & 255u) == 8u) {
+        const uchar4 lo = *reinterpret_cast<device const uchar4*>(src);
+        const uchar4 hi = *reinterpret_cast<device const uchar4*>(src + 4);
+        const float2 sb = float2(ple_sb[addr.y]);
+        v0 = bfloat4(fma(float4(lo), float4(sb.x), float4(sb.y)));
+        v1 = bfloat4(fma(float4(hi), float4(sb.x), float4(sb.y)));
+    } else if (p.shard_format != 0u) {
+        const uint pk = *reinterpret_cast<device const uint*>(src);
+        const bfloat2 sbv = ple_sb[addr.y];
         const float sc = float(sbv.x), bi = float(sbv.y);
         v0 = bfloat4(bfloat(fma(float(pk & 0xFu), sc, bi)),
                      bfloat(fma(float((pk >> 4) & 0xFu), sc, bi)),
@@ -654,15 +679,13 @@ kernel void sf_ple_gather(
                      bfloat(fma(float((pk >> 24) & 0xFu), sc, bi)),
                      bfloat(fma(float((pk >> 28) & 0xFu), sc, bi)));
     } else {
-        // Consolidated BF16 [160003584, 128] (20.48 GB -> 64-bit byte/elem offset mandatory!)
-        device const bfloat4* src = reinterpret_cast<device const bfloat4*>(
-            reinterpret_cast<device const bfloat*>(ple_table) + ur * 128ul + col0);
-        v0 = src[0];
-        v1 = src[1];
+        device const bfloat4* raw = reinterpret_cast<device const bfloat4*>(src);
+        v0 = raw[0];
+        v1 = raw[1];
     }
 
     device bfloat4* dst = reinterpret_cast<device bfloat4*>(
-        ple_emb_out + ulong(row) * 2048ul + head_idx * 128u + col0);
+        ple_emb_out + ulong(row) * 2048ul + tid * 8u);
     dst[0] = v0;
     dst[1] = v1;
 }

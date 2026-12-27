@@ -463,8 +463,6 @@ sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine)
     ctx_cfg.kv_pool_tokens     = eng->cfg.kv_pool_tokens;
     ctx_cfg.prefill_chunk_size = eng->cfg.prefill_chunk_size;
     ctx_cfg.max_batch_verify_m = sf::kMaxBatchVerifyRows;
-    ctx_cfg.enable_mtp         = true;
-    ctx_cfg.enable_dflash2     = true;
     ctx_cfg.binary_archive_path = derive_binary_archive_path(cfg->binary_archive_path, eng->model_path_str);
 
     if (!eng->runtime.init(

@@ -36,8 +36,8 @@
 //    - `[[buffer(3)]]` `device uchar*         y_raw`  `bfloat [M, ld_y]` (or `float [M, ld_y]` if `flags & 0x4`)
 //    - `[[buffer(4)]]` `constant SfQmmParams& p`
 //
-// 3) `sf_qmm_tiled_prefill` (BM=64, BN=64, BK=32). The _q4 and _bf16
-//    variants require K divisible by 32. The Q4 path uses groups of 64.
+// 3) `sf_qmm_tiled_prefill` (BM=64, BN=64, BK=32). The _q4, _q8 and _bf16
+//    variants require K divisible by 32. Q4 and Q8 use groups of 64.
 //    - Grid: `( (N + 63) / 64, (M + 63) / 64, 1 )`, Threads/TG: `(128, 1, 1)` (4 SGs)
 //    - `[[buffer(0)]]` `device const bfloat*  x`      `[M, ld_x]`
 //    - `[[buffer(1)]]` `device const uchar*   w_rm`   Row-Major `data_offset`
@@ -406,6 +406,15 @@ SF_INLINE void sf_rowmajor_dot2_1_to_8(
     }
 }
 
+// A 16-weight packet stays within one affine group. Keep the same FP32
+// reduction order in the one- and two-column Q8 decode paths.
+SF_INLINE float sf_qmm_q8_packet(uint4 q, float2 sb, float4 a, float4 b, float4 c, float4 d,
+                                 float xsum, float acc) {
+    const float qs = (dot(a, float4(as_type<uchar4>(q.x))) + dot(b, float4(as_type<uchar4>(q.y)))) +
+                     (dot(c, float4(as_type<uchar4>(q.z))) + dot(d, float4(as_type<uchar4>(q.w))));
+    return fma(qs, sb.x, fma(xsum, sb.y, acc));
+}
+
 // Pure scalar-register M=1 fast path (zero float[8] array allocation -> full GPU occupancy!)
 SF_INLINE void sf_rowmajor_dot2_m1_only(
     device const bfloat* x_base,
@@ -492,7 +501,25 @@ SF_INLINE void sf_rowmajor_dot2_m1_only(
         out1 = has_n1 ? simd_sum(a1) : 0.0f;
         return;
     }
-    // Fallback to general M=1..8 helper for Q8 / BF16
+    if (quant_bits == 8u && (group_size & 15u) == 0u && group_size >= 16u) {
+        const uint groups = K / group_size;
+        device const uint4* row = reinterpret_cast<device const uint4*>(w_rm) + n0 * (K >> 4);
+        device const bfloat2* scale = sb + n0 * groups;
+        for (uint k = lane * 16u; k < K; k += 512u) {
+            const uint g = group_size == 64u ? (k >> 6) : k / group_size;
+            const uint4 q0 = row[k >> 4], q1 = has_n1 ? row[(K + k) >> 4] : uint4(0u);
+            const float2 s0 = float2(scale[g]), s1 = has_n1 ? float2(scale[groups + g]) : float2(0.0f);
+            device const bfloat4* u = reinterpret_cast<device const bfloat4*>(x_base + k);
+            const float4 a = float4(u[0]), b = float4(u[1]), c = float4(u[2]), d = float4(u[3]);
+            const float sum = dot((a + b) + (c + d), float4(1.0f));
+            a0 = sf_qmm_q8_packet(q0, s0, a, b, c, d, sum, a0);
+            if (has_n1) a1 = sf_qmm_q8_packet(q1, s1, a, b, c, d, sum, a1);
+        }
+        out0 = simd_sum(a0);
+        out1 = has_n1 ? simd_sum(a1) : 0.0f;
+        return;
+    }
+    // Fallback to general M=1..8 helper for BF16 or smaller affine groups.
     float acc0[8], acc1[8];
     sf_rowmajor_dot2_1_to_8(x_base, K, 1u, w_rm, sb, n0, has_n1, K, quant_bits, group_size, lane, acc0, acc1);
     out0 = acc0[0];
@@ -521,7 +548,7 @@ kernel void sf_qmm_rowmajor_gemv(
     const uint ld_y = (p.ld_y != 0u) ? p.ld_y : p.N;
     const uint m_cnt = min(8u, p.M - m_base);
 
-    if (m_cnt == 1u && p.quant_bits == 4u) {
+    if (m_cnt == 1u && (p.quant_bits == 4u || p.quant_bits == 8u)) {
         float v0 = 0.0f, v1 = 0.0f;
         sf_rowmajor_dot2_m1_only(
             x + ulong(m_base) * ld_x, w_rm, sb, ulong(n0), has_n1, p.K, p.quant_bits, p.group_size, lane, v0, v1
@@ -550,14 +577,14 @@ kernel void sf_qmm_rowmajor_gemv(
     }
 }
 
-// Dense decode (M = 1..4, up to 8 for compact BF16 verification). One output column per SIMD group doubles
-// parallelism on the smaller projections. The host passes N % 4 == 0,
-// K % 512 == 0 and ld_x % 8 == 0. Each uint4 holds eight BF16 elements.
+// Dense decode (up to 8 rows for compact BF16 verification and Q8_G64). One output column per SIMD group doubles
+// parallelism on the smaller projections. N and ld_x are multiples of 4 and 8.
+// K is a multiple of 512 (Q8_G64 only needs 64). A uint4 holds eight BF16 elements.
 SF_INLINE float sf_qmm_dot4(float4 a, float4 b) {
     return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w)));
 }
 
-template <uint Rows, bool Lossless>
+template <uint Rows, bool Lossless, bool Q8>
 SF_INLINE void sf_qmm_decode_rows(
     device const uint4* x, device const uint* w, device const bfloat2* sb,
     device uchar* y, constant SfQmmParams& p, uint n, uint lane
@@ -565,7 +592,21 @@ SF_INLINE void sf_qmm_decode_rows(
     float acc[Rows] = {};
     const uint width = p.K >> 3;
     const uint stride = p.ld_x >> 3;
-    if (Lossless || p.quant_bits == 16u) {
+    if (Q8) {
+        // One vector per 16 quantized elements, reused across all active rows.
+        device const uint4* row = reinterpret_cast<device const uint4*>(w) + n * (p.K >> 4);
+        for (uint k = lane; k < (p.K >> 4); k += 32u) {
+            const uint4 q = row[k];
+            const float2 s = float2(sb[n * (p.K >> 6) + (k >> 2)]);
+            #pragma unroll
+            for (uint r = 0; r < Rows; ++r) {
+                const uint4 u = x[r * stride + 2u * k], v = x[r * stride + 2u * k + 1u];
+                const float4 a = float4(as_type<bfloat4>(u.xy)), b = float4(as_type<bfloat4>(u.zw));
+                const float4 c = float4(as_type<bfloat4>(v.xy)), d = float4(as_type<bfloat4>(v.zw));
+                acc[r] = sf_qmm_q8_packet(q, s, a, b, c, d, dot((a + b) + (c + d), float4(1.0f)), acc[r]);
+            }
+        }
+    } else if (Lossless || p.quant_bits == 16u) {
         device const uint4* row = reinterpret_cast<device const uint4*>(w) + n * width;
         #pragma unroll 2
         for (uint k = lane; k < width; k += 32u) {
@@ -620,34 +661,46 @@ SF_INLINE void sf_qmm_decode_rows(
     }
 }
 
-template<bool Lossless>
+template<bool Lossless, bool Q8>
 kernel void sf_qmm_decode_gemv(
     device const uint4*   x  [[buffer(0)]],
     device const uint*    w  [[buffer(1)]],
     device const bfloat2* sb [[buffer(2)]],
     device uchar*         y  [[buffer(3)]],
     constant SfQmmParams& p  [[buffer(4)]],
-    uint tg [[threadgroup_position_in_grid]],
+    uint2 tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint n = tg * 4u + sg;
-    switch (p.M) {
-        case 1: sf_qmm_decode_rows<1, Lossless>(x, w, sb, y, p, n, lane); break;
-        case 2: sf_qmm_decode_rows<2, Lossless>(x, w, sb, y, p, n, lane); break;
-        case 3: sf_qmm_decode_rows<3, Lossless>(x, w, sb, y, p, n, lane); break;
-        case 4: sf_qmm_decode_rows<4, Lossless>(x, w, sb, y, p, n, lane); break;
-        case 5: sf_qmm_decode_rows<5, Lossless>(x, w, sb, y, p, n, lane); break;
-        case 6: sf_qmm_decode_rows<6, Lossless>(x, w, sb, y, p, n, lane); break;
-        case 7: sf_qmm_decode_rows<7, Lossless>(x, w, sb, y, p, n, lane); break;
-        case 8: sf_qmm_decode_rows<8, Lossless>(x, w, sb, y, p, n, lane); break;
+    const uint n = tg.x * 4u + sg;
+    // A wide Q8 verification chain is a grid of independent eight-row
+    // GEMVs, including the final partial tile. Use the original strided
+    // row layout for fused projections and the FP32 vocabulary output.
+    uint rows = p.M;
+    if (Q8) {
+        const uint first = tg.y * 8u;
+        x += first * (p.ld_x >> 3);
+        y += first * p.ld_y * ((p.flags & SF_QMM_FLAG_OUT_F32) ? 4u : 2u);
+        rows = min(8u, p.M - first);
+    }
+    switch (rows) {
+        case 1: sf_qmm_decode_rows<1, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 2: sf_qmm_decode_rows<2, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 3: sf_qmm_decode_rows<3, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 4: sf_qmm_decode_rows<4, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 5: sf_qmm_decode_rows<5, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 6: sf_qmm_decode_rows<6, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 7: sf_qmm_decode_rows<7, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 8: sf_qmm_decode_rows<8, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
     }
 }
 
-template [[host_name("sf_qmm_decode_gemv")]] kernel void sf_qmm_decode_gemv<false>(
-    device const uint4*, device const uint*, device const bfloat2*, device uchar*, constant SfQmmParams&, uint, uint, uint);
-template [[host_name("sf_qmm_ll12_gemv")]] kernel void sf_qmm_decode_gemv<true>(
-    device const uint4*, device const uint*, device const bfloat2*, device uchar*, constant SfQmmParams&, uint, uint, uint);
+template [[host_name("sf_qmm_decode_gemv")]] kernel void sf_qmm_decode_gemv<false, false>(
+    device const uint4*, device const uint*, device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint);
+template [[host_name("sf_qmm_decode_q8_g64")]] kernel void sf_qmm_decode_gemv<false, true>(
+    device const uint4*, device const uint*, device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint);
+template [[host_name("sf_qmm_ll12_gemv")]] kernel void sf_qmm_decode_gemv<true, false>(
+    device const uint4*, device const uint*, device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint);
 
 // Narrow Q8 and BF16 projections, notably the 256-expert router. Instead
 // of 32 threadgroups for a whole batch, split each 2048-element dot over
@@ -1209,7 +1262,7 @@ kernel void sf_qmm_prefill_impl(
     const uint r_base = tid >> 2;        // 0..31
     const uint c_off  = (tid & 3u) * 8u; // 0, 8, 16, 24
 
-    const uint group_size = Bits == 4 ? 64u : max(1u, p.group_size); // BF16 has no groups.
+    const uint group_size = Bits == 4 || Bits == 8 ? 64u : max(1u, p.group_size); // BF16 has no groups.
     const uint group_shift = 31u - clz(group_size);
     const ulong grp_per_row = sf_qmm_group_index(p.K, group_size, group_shift);
 
@@ -1321,6 +1374,10 @@ kernel void sf_qmm_prefill_impl<0>(device const bfloat*, device const uchar*,
 
 template [[host_name("sf_qmm_tiled_prefill_q4")]]
 kernel void sf_qmm_prefill_impl<4>(device const bfloat*, device const uchar*,
+    device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint, uint);
+
+template [[host_name("sf_qmm_tiled_prefill_q8")]]
+kernel void sf_qmm_prefill_impl<8>(device const bfloat*, device const uchar*,
     device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint, uint);
 
 template [[host_name("sf_qmm_tiled_prefill_bf16")]]

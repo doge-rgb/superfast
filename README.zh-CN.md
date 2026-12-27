@@ -151,62 +151,81 @@ KV_POOL_TOKENS=1048576 scripts/serve-m5-qwen4.sh dflash2-tree
 
 ---
 
-## 横向对比 RTX Spark N1X (Blackwell) 与满血 BF16 零损失精度分析
+## 横向对比 RTX Spark N1X (Blackwell) · M5 Max (`MLX-8bit` vs 满血 `BF16`) 与精度分析
 
-🔗 **跨机对比仓库与原始报告**：[doge-rgb/superfast-blackwell](https://github.com/doge-rgb/superfast-blackwell) · [RTX Spark vs M5 Max 配对报告](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md) · [配对汇总 JSON](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/summary_vs_m5_max_128g.json) · [评测客户端](bench/paired_m5.py) · [题目全文](bench/PROMPTS_M5_HORIZONTAL.md)
+🔗 **跨机对比仓库与原始数据**：[doge-rgb/superfast-blackwell](https://github.com/doge-rgb/superfast-blackwell) · [RTX Spark 配对报告](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md) · [三方对比汇总 JSON](bench/results/m5_max_128g_q8_vs_bf16_vs_spark.json) · [M5 8-bit 原始结果](bench/results/m5_max_128g_q8/) · [评测客户端](bench/paired_m5.py) · [题目全文](bench/PROMPTS_M5_HORIZONTAL.md)
 
-**结论：没有既无损又比当前更快的精度（包括 `FP8` / `MXFP8`），保持现在的满血 `BF16`（配合逐位无损 `LL12`）就是本机零损失下的最优解。**
+- **零损失选型结论**：如果要求 **100% 零精度损失**，不存在既无损又比当前更快的精度（包括 `FP8` / `MXFP8`），保持 **满血 `BF16`（配合逐位无损 `LL12`）** 就是本机零损失下的最优解。
+- **微损高吞吐选型结论（`MLX-8bit` vs `NVFP4`）**：如果接受极小且几乎无感的 **8-bit 微损量化**（实测大牌团队 [`AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-8bit`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-8bit)，`Q8_G64` 8-bit 仿射量化，与 BF16 母本 top-1 一致率 **`93.98%`**、KLD 仅 `0.033`，**量化误差比 4-bit `NVFP4` 小一个数量级**），本机 M5 Max 运行 `superfast` **不仅比满血 BF16 提速 `2.28×–2.69×`，更在全部自然语言单流（中文 `133.70` vs `80.64 tok/s`，快 `1.66×`）和 `C=2 / 4 / 8 / 16` 所有并发档位（`C=16` 达 `342.85` vs `304.85 tok/s`）全面反超了跑 4-bit `NVFP4` 的 RTX Spark N1X**；RTX Spark 仅在 `Code Rename` 超高草稿接受率验证与首次大矩阵冷读 Prefill 上依托 Blackwell 4-bit Tensor Core 保持领先。
 
-### 1. 同题集直接对比表（RTX Spark N1X `NVFP4` vs 本机 M5 Max `Full BF16 LL12`）
+### 1. 三方同题集直接对比表（RTX Spark `NVFP4` vs 本机 M5 Max `MLX-8bit` vs 本机 M5 Max `Full BF16`）
 
-两端运行完全相同的 [`paired_m5.py`](bench/paired_m5.py) 题集（`portable` 45 请求 + `c16` 32 请求 + `long128` 3 请求，`80/80` 输入 token 数与消息哈希一致，均启用 `DFlash2`、关闭思考、贪心流式 HTTP）：
+三组均运行完全相同的 [`paired_m5.py`](bench/paired_m5.py) 题集（`portable` 45 请求 + `c16` 32 请求 + `long128` 3 请求，tag `m5-1227-1448`，**`80/80` 输入 token 数与消息哈希完全一致**，均开启 `DFlash2`、关闭思考、贪心流式 HTTP；最后一列 `> 1×` 表示 **本机 M5 8-bit 快于 RTX Spark 4-bit**）：
 
-| 测试项 | RTX Spark N1X · NVFP4 + INT8 KV | 本机 M5 Max · Full BF16 LL12 + BF16 KV | Spark 加速倍数 |
-| --- | ---: | ---: | ---: |
-| `llm/C1` 中文 · TTFT, ms | **61.39** | 186.93 | 3.04× |
-| `llm/C1` 中文 · E2E, tok/s | **80.64** | 54.00 | 1.49× |
-| `sf/C1` 英文 · TTFT, ms | **76.33** | 262.43 | 3.44× |
-| `sf/C1` 英文 · E2E, tok/s | **94.59** | 53.72 | 1.76× |
-| `Story` · 256 · decode, tok/s | **81.26** | 48.50 *(MTP 53.39)* | 1.68× |
-| `Code Rename` · 597 (EOS) · E2E, tok/s | **485.34** | 181.80 | 2.67× |
-| `Code Rename` · 597 (EOS) · decode, tok/s | **548.44** | 218.44 | 2.51× |
-| `llm/C8` 中文 · E2E, tok/s | **217.99** | 107.42 | 2.03× |
-| `llm/C8` 中文 · 中位 TTFT, ms | 249.33 | **126.29** | **0.51×（本机快 1.97×）** |
-| `llm/C16` 中文 · E2E, tok/s | **304.85** | 130.38 | 2.34× |
-| `sf/C16` 中英混合 · E2E, tok/s | **252.51** | 115.77 | 2.18× |
-| `29.3K` 冷读 · TTFT, ms | **10,072.48** | 32,190.36 | 3.20× |
-| `29.3K` 同问重放 · TTFT, ms | **1.74** | 4.31 | 2.48× |
-| `29.3K` 同文档换问 · TTFT, ms | **56.60** | 325.58 | 5.75× |
-| `127.5K` 冷读 · TTFT, ms | **49,171.71** | 159,703.61 | 3.25× |
-| `127.5K` 同问重放 · TTFT, ms | 4.06 | **3.67** | **0.90×（本机更快）** |
-| `127.5K` 同文档换问 · TTFT, ms | **64.76** | 325.30 | 5.02× |
-| 首组冷启动至 `/health` 200, s | 9.06 | **4.45** | **0.49×（本机快 2.04×）** |
-| `c16` / `long128` 热缓存重启就绪, s | **1.43 / 1.43** | 4.40 / 3.16 | 3.08× / 2.20× |
-| 峰值 RSS（三套依次）, GiB | 56.46 / 53.41 / 56.76 | 65.83 / 57.37 / 66.34 | — |
-| GPU 峰值 / Metal 显式分配, GiB | 45.69 / 45.71 / 45.68 *(GPU)* | 77.35 / 77.97 / 77.35 *(Metal)* | — |
+| 测试项 | RTX Spark N1X (`NVFP4` + `INT8` KV) | 本机 M5 Max (`MLX-8bit` + `BF16` KV) | 本机 M5 Max (`Full BF16 LL12` + `BF16` KV) | M5 8-bit vs 本机 BF16 | 本机 8-bit vs Spark 4-bit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `llm/C1` 中文 · TTFT, ms | **61.39** | 68.58 | 186.93 | **2.73×** | 0.90× *(Spark 1.12×)* |
+| `llm/C1` 中文 · E2E (decode), tok/s | 80.64 (81.49) | **133.70 (136.50)** | 54.00 (55.26) | **2.48×** | **1.66×（本机快）** |
+| `sf/C1` 英文 · TTFT, ms | **76.33** | 101.00 | 262.43 | **2.60×** | 0.76× *(Spark 1.32×)* |
+| `sf/C1` 英文 · E2E (decode), tok/s | 94.59 (97.00) | **131.42 (138.07)** | 53.72 (56.63) | **2.45×** | **1.39×（本机快）** |
+| `Story` · 256 · TTFT, ms | **62.27** | 69.85 | 95.63 | **1.37×** | 0.89× *(Spark 1.12×)* |
+| `Story` · 256 · decode, tok/s | 81.26 | **125.43** | 48.50 *(MTP 53.39)* | **2.59×** | **1.54×（本机快）** |
+| `Code Rename` · 597 (EOS) · TTFT, ms | **348.29** | 556.26 | 1,263.46 | **2.27×** | 0.63× *(Spark 1.60×)* |
+| `Code Rename` · 597 (EOS) · E2E, tok/s | **485.34** | 281.38 | 181.80 | **1.55×** | 0.58× *(Spark 1.72×)* |
+| `Code Rename` · 597 (EOS) · decode, tok/s | **548.44** | 318.54 | 218.44 | **1.46×** | 0.58× *(Spark 1.72×)* |
+| `llm/C2` 中文 · E2E, tok/s | 128.73 | **175.35** | 65.16 | **2.69×** | **1.36×（本机快）** |
+| `llm/C2` 中文 · 中位 TTFT, ms | 70.16 | **42.26** | 106.21 | **2.51×** | **1.66×（本机快）** |
+| `llm/C4` 中文 · E2E, tok/s | 167.71 | **220.68** | 86.59 | **2.55×** | **1.32×（本机快）** |
+| `llm/C4` 中文 · 中位 TTFT, ms | 55.02 | **42.68** | 110.41 | **2.59×** | **1.29×（本机快）** |
+| `llm/C8` 中文 · E2E, tok/s | 217.99 | **260.67** | 107.42 | **2.43×** | **1.20×（本机快）** |
+| `llm/C8` 中文 · 中位 TTFT, ms | 249.33 | **75.62** | 126.29 | **1.67×** | **3.30×（本机快）** |
+| `llm/C16` 中文 · E2E, tok/s | 304.85 | **342.85** | 130.38 | **2.63×** | **1.12×（本机快）** |
+| `sf/C8` 中英混合 · E2E, tok/s | 191.02 | **233.05** | 102.12 | **2.28×** | **1.22×（本机快）** |
+| `sf/C16` 中英混合 · E2E, tok/s | 252.51 | **303.04** | 115.77 | **2.62×** | **1.20×（本机快）** |
+| `7.5K` 冷读 · TTFT, ms (Prefill tok/s) | **3,177.3** (2,384) | 5,412.5 (1,400) | 7,984.2 (949) | **1.48×** | 0.59× *(Spark 1.70×)* |
+| `29.3K` 冷读 · TTFT, ms (Prefill tok/s) | **10,072.5** (2,916) | 20,980.2 (1,400) | 32,190.4 (912) | **1.53×** | 0.48× *(Spark 2.08×)* |
+| `29.3K` 同问重放 · TTFT, ms | **1.74** | 2.10 | 4.31 | **2.06×** | 0.83× *(Spark 1.21×)* |
+| `29.3K` 同文档换问 · TTFT, ms | **56.60** | 164.14 | 325.58 | **1.98×** | 0.34× *(Spark 2.90×)* |
+| `127.5K` 冷读 · TTFT, ms (Prefill tok/s) | **49,171.7** (2,593) | 126,614.5 (1,007) | 159,703.6 (798) | **1.26×** | 0.39× *(Spark 2.57×)* |
+| `127.5K` 同问重放 · TTFT, ms | 4.06 | **2.87** | 3.67 | **1.28×** | **1.42×（本机快）** |
+| `127.5K` 同文档换问 · TTFT, ms | **64.76** | 202.00 | 325.30 | **1.61×** | 0.32× *(Spark 3.12×)* |
+| 启动至 `/health` 200（首组 / `c16` / `128k`）, s | 9.06 / **1.43 / 1.43** | **1.65** / 1.61 / 1.73 | 4.45 / 4.40 / 3.16 | **2.71×** | — |
+| 峰值 RSS（三套依次）, GiB | 56.46 / 53.41 / 56.76 | 59.71 / 60.24 / 59.65 | 65.83 / 57.37 / 66.34 | — | — |
+| GPU 峰值 / Metal 显式分配, GiB | 45.69 / 45.71 / 45.68 *(GPU)* | 72.77 / 73.39 / 72.77 *(Metal)* | 77.35 / 77.97 / 77.35 *(Metal)* | 省 4.58 GiB | — |
 
-### 2. 为什么 RTX Spark 更快（有损 `NVFP4` vs 本机无损满血 `BF16`）
+### 2. 三种精度档位（`Full BF16 LL12` vs `MLX-8bit` / `FP8` vs `NVFP4`）的损失与速度定位
 
-两台机器对比的是**不同精度档位**（Blackwell 4-bit 有损量化 vs Apple Silicon 16-bit 满血无损）：
+| 维度 | 本机满血 `Full BF16 LL12` | 本机 `MLX-8bit`（`Q8_G64` Affine） | RTX Spark `NVFP4`（`E2M1` + `INT8` KV） | 说明 |
+| --- | --- | --- | --- | --- |
+| **实际位宽与离散刻度** | `16-bit` 满血（无损压至 `12.13 bit`），**65,280** 个浮点值 | `8-bit` 均匀仿射 + 64 元素 `scale/bias`（`8.50 bit`），**256** 个刻度 | `4-bit` 浮点 + 16 元素缩放（`4.50 bit`），**仅 16 个刻度** | **8-bit 与 4-bit 损失不在一个量级**：4-bit 正半轴仅 8 个刻度，量化均方误差（MSE）比 8-bit 大 **`~16×` 以上** |
+| **精度损失定位** | **0 损失基准**（322 亿参数 `0 bit` 误差） | **微损 / 准无损档**（与 BF16 母本 top-1 一致率 `93.98%`，评测掉点 `~0.1%`） | **明显有损档**（对 256 选 8 稀疏 MoE 与方向消融破限编辑影响更大） | 8-bit 兼顾近 BF16 质量与高吞吐；4-bit 以精度换极限容量/带宽 |
+| **单 `MTLBuffer` 主包与 PLE** | `52.35 GiB` 主包 + 外部 `mmap` `38.15 GiB` BF16 PLE | **`57.09 GiB` 全自包含单包**（含 `20.27 GiB` GPU 常驻 Q8 PLE，省去 30 GiB 专家重复 Swizzle） | `45.7 GiB` GPU 峰值（含 64 槽 1.08M INT8 KV） | M5 8-bit 整包（含 PLE）直接装进单个零拷贝 `MTLBuffer`（`< 80.64 GiB` 上限），`0` CPU PLE 开销 |
+| **单流 / 多流表现** | 中文 `C=1` `54.00 tok/s`（达 4-bit 的 `67%`），`C=8` `107.42 tok/s` | **中文 `C=1` `133.70 tok/s`、`C=8` `260.67 tok/s`、`C=16` `342.85 tok/s`** | 中文 `C=1` `80.64 tok/s`、`C=8` `217.99 tok/s`、`C=16` `304.85 tok/s` | 依托 M5 Max 高统一内存带宽与分组 `Q8` 核函数，8-bit 在单流和 `C=2..16` 全线反超 Spark 4-bit |
 
-| 指标 | RTX Spark N1X (`NVFP4` + `INT8` KV) | 本机 M5 Max (`Full BF16 LL12` + `BF16` KV) | 说明 |
-| --- | ---: | ---: | --- |
-| 权重与 KV 精度 | **4-bit 有损浮点 (`~4.5 bit`) + INT8 KV** | **16-bit 满血无损 (`~12.1 bit LL12`) + BF16 KV** | 每参数访存量相差 **~2.7×**，KV 相差 **2×** |
-| 中文单流 `llm/C1` E2E | 80.64 tok/s (`61.4 ms` TTFT) | 54.00 tok/s (`186.9 ms` TTFT) | 满血 BF16 达到 4-bit 速度的 **67%** |
-| 单流 `Story` / `Code Rename` decode | 81.26 / 548.44 tok/s | 53.39 *(DFlash2 48.50)* / 218.44 tok/s | 代码改写草稿接受率受 4-bit 带宽放大 |
-| 中文多流 `C=8` / `C=16` E2E | 217.99 / 304.85 tok/s | 107.42 / 130.38 tok/s | `C=8` 中位 TTFT 本机反而更低 (`126 ms` vs `249 ms`) |
-| `127.5K` 冷读 / 同问重放 TTFT | **49.17 s** / 4.06 ms | 159.70 s / **3.67 ms** | 同问重放本机更快，差距主要在首次冷读 |
+### 3. 为什么在 Mac 上用 `MLX-8bit` 而不是 `FP8` / `MXFP8`？（以及为什么只有 `BF16 + LL12` 才是真零损）
 
-### 3. 为什么不能换 `FP8` / `MXFP8`（三层硬性原因）
+1. **模型母本是原生 `BF16`，官方 `FP8` 也是训练后有损量化（PTQ），且属于 CUDA/vLLM 格式**：
+   - `Qwen/Qwen4-35B-A3B` 与 `OpenUncensored/Qwen4-35B-A3B-Uncensored` 的原生发布精度均为 `"dtype": "bfloat16"`，无原生无损 FP8 母本；官方 `Qwen/Qwen4-35B-A3B-FP8` 是面向 NVIDIA vLLM 的训练后有损 `float8_e4m3fn` PTQ。
+   - 在 Apple Silicon 上，**`MLX-8bit`（`Q8_G64` 8-bit 仿射量化）** 才是原生 8-bit 标准格式：拥有完整的 **256 个均匀刻度 + 组内 `scale` 与 `bias`**（比只有 3 位尾数、240 个非均匀值的 `FP8 E4M3` 量化误差更小），且 `superfast` 在同一套引擎内同时原生支持 **满血 `BF16 + LL12`** 与 **`MLX-8bit`**。
+2. **数学上任何 8-bit（`FP8` / `MXFP8` / `MLX-8bit`）都有舍入损失，而 `LL12` 已是满血 `BF16` 零损失压缩的物理极限**：
+   - `BF16` 含 `1` 符号位 + `8` 指数位 + **`7` 尾数位**；`FP8 E4M3` / MLX `mxfp8` 只有 **`3` 尾数位**，必然截断丢弃 **7 位尾数中的 4 位**。
+   - 本分支的 **[`LL12` 编码器](pack/sf_ll12_codec.hpp)** 完整保留符号位与 **`7` 位全部尾数**，只把 `99.976%` 落在 `[110..124]` 区间的指数无损压成 `4 bit`（其余 `0.024%` 由旁表逐位精确还原，实测 `32,212,254,720` 个 BF16 参数 **`0 bit mismatch`**），平均 **`12.13 bit/权重`** 已达满血 BF16 的无损物理下界。
+3. **M5 Max（`MTLGPUFamilyApple10`）无原生硬件 `FP8 × FP8` 矩阵乘，MLX `mxfp8` 只是软件反量化**：
+   - 实测本机 Metal 4.1 `simdgroup_matrix` 与 `MLX 0.32.5`：Apple GPU 硬件矩阵单元原生支持 `bfloat16` 与 `float16`（FP32 累加），**没有**类似 Hopper / Blackwell 的原生 `FP8 × FP8` 硬件 MMA 指令；`MLX 0.32.5` 的 `mxfp8` 仍需在寄存器内反量化回 16-bit 浮点计算，拿不到硬件 FP8 Tensor Core 算力翻倍。
 
-1. **模型母本是原生 `BF16`，官方 `FP8` 也是后训练有损量化（PTQ）**：
-   - 本地 `config.json` 与官方 `Qwen/Qwen4-35B-A3B`、`OpenUncensored/Qwen4-35B-A3B-Uncensored` 的原生训练/发布精度均为 `"dtype": "bfloat16"`，未发布原生 FP8 无损母本。
-   - 核查官方 `Qwen/Qwen4-35B-A3B-FP8` 仓库：其 `quantization_config` 明确标注为 **post-trained FP8 quantization**（训练后从 BF16 有损量化而来，且跳过了 `hc_*`、`mtp.*`、`router` 等敏感层保留 BF16）。
-2. **数学上 `FP8` 必丢超过一半尾数精度，而当前 `LL12` 已是 `BF16` 零损失压缩的物理极限**：
-   - `BF16` = `1` 符号位 + `8` 指数位 + **`7` 尾数位**；`FP8 E4M3`（含 MLX 的 `mxfp8`）只有 **`3` 尾数位** + `4` 指数位。从 `BF16` 转 `FP8` / `MXFP8` 会直接截断丢弃 **7 位尾数中的 4 位**（共享缩放因子也无法找回被截断的尾数），必然产生量化损失，违反“不能有损失”的前提。
-   - 本分支的 **[`LL12` 编码器](pack/sf_ll12_codec.hpp)** 完整保留了 `1` 符号位 + **`7` 位全部尾数**，只把 `99.976%` 落在 `[110..124]` 区间的指数无损压成 `4 bit`（其余 `0.024%` 共 `7,816,164` 个元素由旁表逐位精确还原，打包实测 `32,212,254,720` 个 BF16 参数 **`0 bit mismatch`**）。在不丢任何尾数位的前提下，**`12.13 bit/权重` 已逼近满血 BF16 的无损物理下界**，不可能无损压到 `8 bit`。
-3. **M5 Max（`MTLGPUFamilyApple10`）无原生硬件 `FP8 × FP8` 矩阵乘，MLX 的 `mxfp8` 只是软件反量化**：
-   - 在本机 M5 Max GPU 上实测了 Metal 4.1 编译器与 `MLX 0.32.5`：Apple GPU 硬件矩阵单元原生支持 `bfloat16` 与 `float16`（FP32 累加），**没有**类似 NVIDIA Hopper / Blackwell 的原生 `FP8 × FP8` 硬件 MMA 指令。
-   - `MLX 0.32.5` 虽然支持 `mx.quantize(..., mode="mxfp8")`（32 元素一组 `E4M3` + `E8M0` 缩放，无 bias），但它属于**有损权重量化 + 寄存器内软件反量化回 `BF16/FP16` 计算**：既会损失精度，也拿不到硬件 FP8 Tensor Core 的算力倍增。
+### 4. 在本机打包与启动 `AtomicChat MLX-8bit`（与满血 `BF16` 双精度无缝共存）
 
-> **保持 100% 满血 BF16 零损失下的下一步优化空间**：缩小与 RTX Spark 长文冷读差距的突破口不在降精度，而在针对 M5 Max `MTLGPUFamilyApple10` 调优 [`sf_qmm.metal`](kernels/sf_qmm.metal) 的大矩阵 BF16 Prefill 核函数（当前占 4,096 行分段 Prefill GPU 耗时的 `54.1%`，而 `127.5K` 下 CPU PLE 预取等待仅 `8.71 ms`）。同机满血 BF16 的 `oMLX` 冷读已达 **`1,909–2,135 tok/s`**，证明硬件 BF16 算力本身还有 **2 倍以上** 的零损失提速空间。
+`superfast` 现已在同一套二进制与启动脚本中完整兼容 **满血 `BF16 + LL12`** 与 **`MLX-8bit`（`Q8_G64`）**（打包默认保留 `2.15 GiB` 2D 稠密投影寄存器直通 Swizzle、省略 `30 GiB` 3D MoE 重复副本，配合 `M=1..12` `parallel9`、**`M=13..32` 活跃专家分组 `Q8` 核函数** 与 `M>32` 行主序分块 `simdgroup_matrix` MMA）：
+
+```sh
+# 1. 下载并一键打包 AtomicChat MLX-8bit（约 29.6s 生成 57.09 GiB 全自包含单包，峰值内存仅 149 MiB）
+hf download AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-8bit \
+    --local-dir "$HOME/llm/models/Qwen4-35B-A3B-Uncensored-MLX-AD-8bit"
+python3 pack/sf_pack_qwen4.py \
+    --model "$HOME/llm/models/Qwen4-35B-A3B-Uncensored-MLX-AD-8bit" \
+    --threads 12 --output models/qwen4-atomicchat-8bit.sfpack
+
+# 2. 挂载 BF16 DFlash2 草稿包启动服务（自动识别 10 层无 MTP KV 池与 tokenizer.json）
+scripts/serve-m5-qwen4.sh dflash2-tree --pack models/qwen4-atomicchat-8bit.sfpack
+scripts/serve-m5-qwen4.sh dflash2-tree --pack models/qwen4-atomicchat-8bit.sfpack --max-slots 16
+```

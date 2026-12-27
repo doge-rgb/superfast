@@ -79,8 +79,8 @@ struct Runner {
                  (cap.finish_reason == SF_FINISH_LENGTH && emitted == uint32_t(limit))),
                 label + " invalid generated stream");
         require(cached == expected_cached, label + " unexpected prefix hit length");
-        if (expected_cached) {
-            require(mode == SF_SPEC_MTP && resumed == 1 && !fallback && proposed > 0,
+        if (expected_cached && mode == SF_SPEC_MTP) {
+            require(resumed == 1 && !fallback && proposed > 0,
                     label + " expected a resumed MTP proposal without fallback");
         }
         require(!after.bf16_fallback_dispatches, label + " routed MoE fell back to BF16");
@@ -165,22 +165,80 @@ struct Runner {
                 generate(id + "-suffix-replay", suffix, limit, SF_SPEC_MTP, warm, len + 1));
     }
 };
+
+int q8_parity(Runner& run, const sf_engine_info_t& info) {
+    constexpr auto caps = SF_CAP_QUANT_AFFINE | SF_CAP_DFLASH2 | SF_CAP_RADIX_CACHE;
+    require((info.capabilities & caps) == caps && !(info.capabilities & SF_CAP_MTP) &&
+            info.draft_bytes_mapped, "requires affine target without MTP and a DFlash2 draft");
+    const uint64_t bytes_per_layer = 2 * (2 * sf::kQsaNumKvHeads * sf::kQsaHeadDim +
+        sf::kQsaIdxHeadDim + sf::kQsaIdxHeadDim / sf::kQsaCompressRatio);
+    require(run.stats().kv_pool_bytes == info.kv_pool_tokens * bytes_per_layer * sf::kNumFullAttnLayers,
+            "unexpected QSA layer count");
+    auto chat = [&](const std::string& text) {
+        sf_chat_msg_t msg{"user", text.c_str()};
+        Tokens ids(4096);
+        size_t n = 0;
+        checked(sf_engine_encode_chat(run.engine, &msg, 1, 0, ids.data(), ids.size(), &n), "chat");
+        ids.resize(n);
+        return ids;
+    };
+    auto metrics = [&]() {
+        sf_metrics_t m{};
+        checked(sf_engine_metrics(run.engine, &m), "draft metrics");
+        return m;
+    };
+    constexpr auto cold = SF_REQ_FLAG_NO_PREFIX_CACHE | SF_REQ_FLAG_NO_SAM_COPY;
+    const auto fixture = read_file("tests/golden/http_prompts.json");
+    for (std::string name : {"story", "code"}) {
+        const auto prompt = chat(parse_str_after_key(fixture, name));
+        std::printf("%s input=[", name.c_str());
+        for (size_t i = 0; i < prompt.size(); ++i) std::printf("%s%d", i ? "," : "", prompt[i]);
+        std::puts("]");
+        run.reset();
+        const auto before = metrics();
+        const auto ref = run.generate(name, prompt, 64, SF_SPEC_NONE, cold | SF_REQ_FLAG_IGNORE_EOS);
+        const auto mid = metrics();
+        require(mid.draft_proposed_total == before.draft_proposed_total, "none proposed drafts");
+        run.reset();
+        const auto tree = run.generate(name, prompt, 64, SF_SPEC_DFLASH2_TREE,
+                                       SF_REQ_FLAG_NO_PREFIX_CACHE | SF_REQ_FLAG_IGNORE_EOS);
+        run.compare(name, ref, tree);
+        const auto post = metrics();
+        require(post.draft_accepted_total > mid.draft_accepted_total, "no accepted drafts");
+        std::printf("%s accepted/proposed=%llu/%llu dflash=%llu copy=%llu sam=%llu\n", name.c_str(),
+            post.draft_accepted_total - mid.draft_accepted_total, post.draft_proposed_total - mid.draft_proposed_total,
+            post.dflash_accepted_total - mid.dflash_accepted_total, post.copy_accepted_total - mid.copy_accepted_total,
+            post.sam_accepted_total - mid.sam_accepted_total);
+    }
+    std::string doc = "港口资料\n";
+    for (int i = 1; i <= 24; ++i)
+        doc += "第" + std::to_string(i) + "号码头有" + std::to_string(i + 10) + "艘船。\n";
+    auto a = chat(doc + "第3号码头有几艘船？只回答数字。");
+    auto b = chat(doc + "第9号码头有几艘船？只回答数字。");
+    const auto split = (a.size() - 32) / sf::kKvPageTokens * sf::kKvPageTokens;
+    require(split && split <= common_prefix(a, b) && a != b, "no document checkpoint");
+    run.reset();
+    auto ref_a = run.generate("first", a, 16, SF_SPEC_NONE, cold);
+    auto ref_b = run.generate("changed", b, 16, SF_SPEC_NONE, cold);
+    require(ref_a.tokens != ref_b.tokens, "question did not affect answer");
+    run.reset();
+    run.compare("cold", ref_a, run.generate("cold", a, 16, SF_SPEC_DFLASH2_TREE, 0));
+    run.compare("repeat", ref_a, run.generate("repeat", a, 16, SF_SPEC_DFLASH2_TREE, 0, a.size()));
+    run.compare("change", ref_b, run.generate("change", b, 16, SF_SPEC_DFLASH2_TREE, 0, split));
+    run.compare("replay", ref_a, run.generate("replay", a, 16, SF_SPEC_DFLASH2_TREE, 0, a.size()));
+    const auto m = run.stats();
+    require(!m.ple_rows && !m.ll12_routed_bytes && !m.mtp_proposed_total && m.max_verify_rows > 1 &&
+            metrics().dflash_accepted_total, "expected GPU PLE and actual tree verification without MTP");
+    run.reset();
+    return run.failures ? 1 : 0;
+}
 } // namespace
 
 int main(int argc, char** argv) try {
-    require(argc == 3, "usage: test_m5_tokens TARGET.sfpack DRAFT.sfpack");
+    const bool q8 = argc == 4 && std::string(argv[3]) == "--q8";
+    require(argc == 3 || q8, "usage: test_m5_tokens TARGET.sfpack DRAFT.sfpack [--q8]");
     const char* tokenizer = std::getenv("SF_TOKENIZER_PATH");
     require(tokenizer && *tokenizer, "set SF_TOKENIZER_PATH to the original model/tokenizer");
-    constexpr auto fixture = "tests/golden/golden_bf16_greedy.json";
-    const auto cases = load_golden_cases(fixture);
-    auto get = [&](const std::string& name) -> const GoldenCase& {
-        auto i = std::find_if(cases.begin(), cases.end(), [&](const auto& gc) { return gc.id == name; });
-        require(i != cases.end(), "missing golden case " + name);
-        return *i;
-    };
-    const auto source = read_file(fixture);
-    std::printf("Golden fixtures: model=%s spec=%s. Strict token and finish parity required.\n",
-                parse_str_after_key(source, "model").c_str(), parse_str_after_key(source, "spec").c_str());
     sf_init_cfg_t cfg{};
     cfg.abi_version = SF_ABI_VERSION;
     cfg.max_slots = 1;
@@ -198,10 +256,21 @@ int main(int argc, char** argv) try {
     std::unique_ptr<sf_engine_t, decltype(&sf_engine_destroy)> engine(raw, sf_engine_destroy);
     sf_engine_info_t info{};
     checked(sf_engine_info(raw, &info), "engine info");
+    Runner run{raw};
+    if (q8) return q8_parity(run, info);
+    constexpr auto fixture = "tests/golden/golden_bf16_greedy.json";
+    const auto cases = load_golden_cases(fixture);
+    auto get = [&](const std::string& name) -> const GoldenCase& {
+        auto i = std::find_if(cases.begin(), cases.end(), [&](const auto& gc) { return gc.id == name; });
+        require(i != cases.end(), "missing golden case " + name);
+        return *i;
+    };
+    const auto source = read_file(fixture);
+    std::printf("Golden fixtures: model=%s spec=%s. Strict token and finish parity required.\n",
+                parse_str_after_key(source, "model").c_str(), parse_str_after_key(source, "spec").c_str());
     constexpr auto caps = SF_CAP_BF16_NATIVE | SF_CAP_MTP | SF_CAP_DFLASH2 | SF_CAP_RADIX_CACHE;
     require((info.capabilities & caps) == caps && info.draft_bytes_mapped,
             "requires BF16 target, MTP, Radix and DFlash2 draft");
-    Runner run{raw};
     for (auto name : {"smoke_math", "smoke_paris", "smoke_beijing", "json_struct"}) run.golden(get(name));
     run.grouped_prefill(get("smoke_math"));
     for (size_t len : {256u, 257u}) run.boundary(get("json_struct"), len);

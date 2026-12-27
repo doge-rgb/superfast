@@ -35,8 +35,8 @@ fn print_usage(prog: &str) {
          \n\
          Options:\n\
            --lib <PATH>                  Path to libsuperfast.dylib (default: ./build/libsuperfast.dylib)\n\
-           --model <PATH>                Path to Qwen4 .sfpack file or safetensors directory\n\
-           --draft-model <PATH>          Optional path to DFlash2 .sfpack or safetensors directory\n\
+           --model, --pack <PATH>        Path to Qwen4 .sfpack file or safetensors directory\n\
+           --draft-model, --draft <PATH> Optional path to DFlash2 .sfpack or safetensors directory\n\
            --tokenizer <PATH>            Optional path to tokenizer.json / tiktoken.model\n\
            --binary-archive <PATH>       Optional path to on-disk MTLBinaryArchive cache\n\
            --model-name <ALIAS>          Override primary served model ID\n\
@@ -118,8 +118,8 @@ fn parse_cli() -> Result<CliArgs, String> {
             }
             "--mock-test" => mock_test = true,
             "--lib" => lib_path = Some(next_val()?),
-            "--model" | "-m" => model_path = Some(next_val()?),
-            "--draft-model" | "--drafter" => draft_model_path = Some(next_val()?),
+            "--model" | "--pack" | "-m" => model_path = Some(next_val()?),
+            "--draft-model" | "--draft" | "--drafter" => draft_model_path = Some(next_val()?),
             "--tokenizer" => tokenizer_path = Some(next_val()?),
             "--binary-archive" => binary_archive_path = Some(next_val()?),
             "--model-name" | "--alias" => model_name = Some(next_val()?),

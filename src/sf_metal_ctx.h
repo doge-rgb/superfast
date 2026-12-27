@@ -324,6 +324,11 @@ public:
 #endif
 
 private:
+    // The runtime opens the pack between device creation and pool allocation
+    // so both direct and auto-packed models use the actual optional heads.
+    friend class SfRuntime;
+    bool init_device(const SfContextConfig& cfg, std::string* out_err);
+    bool init_pools(bool enable_mtp, bool enable_dflash2, std::string* out_err);
     bool allocate_state_and_scratch_pools(std::string* out_err);
 
     SfContextConfig   cfg_{};

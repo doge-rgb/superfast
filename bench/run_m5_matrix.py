@@ -29,6 +29,8 @@ RUNS = {
     'omlx128': ('omlx', 'mtp', 'long128'),
     'tree128': ('sf', 'dflash2-tree', 'long128'),
 }
+DEFAULT_RUNS = tuple(RUNS)
+RUNS.update({f'q8_{suite}': ('sf', 'dflash2-tree', suite) for suite in ('portable', 'c16', 'long128')})
 libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
 
 
@@ -98,6 +100,10 @@ def serve(args, key, backup, directory):
         raise FileExistsError(str(out))
     if sf:
         cmd = [ROOT / 'scripts/serve-m5-qwen4.sh', mode]
+        if key.startswith('q8_'):
+            cmd.extend(['--pack', 'models/qwen4-atomicchat-8bit.sfpack',
+                        '--draft', 'models/qwen4-dflash2-bf16.sfpack',
+                        '--tokenizer', args.llm / 'models/Qwen4-35B-A3B-Uncensored-MLX-AD-8bit/tokenizer.json'])
         if suite == 'c16':
             cmd.extend(['--max-slots', '16'])
         env = dict(os.environ, PORT='18080', KV_POOL_TOKENS='524288')
@@ -147,6 +153,11 @@ def serve(args, key, backup, directory):
                 report['health_s'] = round(time.monotonic() - start, 3)
                 if sf:
                     assert h['spec_mode'] == mode and h['max_slots'] == (16 if suite == 'c16' else 8)
+                    if key.startswith('q8_'):
+                        caps = h['capabilities']
+                        if (not h['loaded'] or h['kv_pool_tokens'] != 524288 or 'mtp' in caps
+                                or not {'quant_affine', 'dflash2', 'radix_cache'}.issubset(caps)):
+                            raise RuntimeError(f'Wrong Q8 service configuration: {h}')
                 else:
                     assert h['engine_pool']['loaded_count'] == 1
                 break
@@ -155,7 +166,7 @@ def serve(args, key, backup, directory):
             record(True)
             report['before'] = info()
             print(key, 'health', report['health_s'], 's', flush=True)
-            call = [sys.executable, '-u', ROOT / 'bench/paired_m5.py', 'run', '--base-url', base, '--tag', args.tag,
+            call = [sys.executable, '-B', '-u', ROOT / 'bench/paired_m5.py', 'run', '--base-url', base, '--tag', args.tag,
                     '--strategy', mode, '--out', out, '--model', MODEL]
             if suite != 'core':
                 call.extend(['--suite', suite])
@@ -191,13 +202,17 @@ def main():
     p.add_argument('--llm', type=Path, default=Path('/Users/ben/llm'))
     p.add_argument('--tag', required=True)
     p.add_argument('--out', type=Path, required=True)
-    p.add_argument('--runs', nargs='+', choices=RUNS, default=list(RUNS))
+    p.add_argument('--runs', nargs='+', choices=RUNS, default=DEFAULT_RUNS)
     args = p.parse_args()
     args.llm = args.llm.resolve()
     args.out = args.out.resolve()
     args.out.mkdir(exist_ok=True, parents=True)
     original = args.llm / 'omlx'
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    if all(RUNS[key][0] == 'sf' for key in args.runs):
+        for key in args.runs:
+            serve(args, key, None, None)
+        return
     # Original files are never opened for writing. Keep backups through final comparison.
     with tempfile.TemporaryDirectory(prefix='m5_originals_') as tmp:
         backup = Path(tmp)

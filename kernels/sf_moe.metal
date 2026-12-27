@@ -1069,6 +1069,43 @@ SF_INLINE float sf_moe_dot4_bf16(float4 x, float4 w) {
     return fma(x.x, w.x, fma(x.y, w.y, fma(x.z, w.z, x.w * w.w)));
 }
 
+// Q8_G64 decode: a lane reads one aligned 16-byte vector per output.
+// The four gate/up (two down) columns reuse X and its affine bias term.
+// Both K values are exact multiples of the 512-element SIMD wave.
+template <bool GateUp>
+SF_INLINE float4 sf_moe_q8_columns(
+    device const bfloat* x, device const uchar* weights, device const bfloat2* sb,
+    uint row, uint lane
+) {
+    constexpr uint stride = (GateUp ? 2048u : 512u) / 16u;
+    constexpr uint cols = GateUp ? 4u : 2u;
+    device const uint4* w = reinterpret_cast<device const uint4*>(weights);
+    device const uint4* xs = reinterpret_cast<device const uint4*>(x);
+    float4 acc(0.0f);
+    for (uint k = lane; k < stride; k += 32u) {
+        const uint4 lo = xs[k * 2u], hi = xs[k * 2u + 1u];
+        const float4 a = float4(as_type<bfloat4>(lo.xy)), b = float4(as_type<bfloat4>(lo.zw));
+        const float4 c = float4(as_type<bfloat4>(hi.xy)), d = float4(as_type<bfloat4>(hi.zw));
+        const float4 t = (a + b) + (c + d);
+        const float bias_sum = (t.x + t.y) + (t.z + t.w);
+        #pragma unroll
+        for (uint j = 0; j < cols; ++j) {
+            const uint offset = (j & 1u) + (j >> 1u) * 512u;
+            const uint idx = (row + offset) * stride + k;
+            const uint4 q = w[idx];
+            const float2 s = float2(sb[idx >> 2u]);
+            const float qsum = sf_moe_dot4_bf16(a, float4(as_type<uchar4>(q.x)))
+                             + sf_moe_dot4_bf16(b, float4(as_type<uchar4>(q.y)))
+                             + sf_moe_dot4_bf16(c, float4(as_type<uchar4>(q.z)))
+                             + sf_moe_dot4_bf16(d, float4(as_type<uchar4>(q.w)));
+            acc[j] = fma(qsum, s.x, fma(bias_sum, s.y, acc[j]));
+        }
+    }
+    #pragma unroll
+    for (uint j = 0; j < cols; ++j) acc[j] = simd_sum(acc[j]);
+    return acc;
+}
+
 template <uint K, bool GateUp, bool LL12 = false>
 SF_INLINE float4 sf_moe_bf16_columns(
     device const bfloat* x, device const uchar* weights, uint row, uint lane,
@@ -1711,6 +1748,10 @@ kernel void sf_moe_up_select(
         const float4 v = sf_moe_bf16_columns<2048, true, true>(xi,
             routed ? experts_gu_rm : sh_gate_up_rm, g, lane, routed ? experts_gu_sb : sh_gate_up_sb);
         g0 = v.x; g1 = v.y; u0 = v.z; u1 = v.w;
+    } else if (Bits == 8u) {
+        const float4 v = sf_moe_q8_columns<true>(xi, routed ? experts_gu_rm : sh_gate_up_rm,
+            routed ? experts_gu_sb : sh_gate_up_sb, g, lane);
+        g0 = v.x; g1 = v.y; u0 = v.z; u1 = v.w;
     } else {
         sf_moe_dot4_gate_up_single_x(xi,
             routed ? experts_gu_rm : sh_gate_up_rm,
@@ -1734,6 +1775,12 @@ kernel void sf_moe_up_select(
 
 template [[host_name("sf_moe_q4_up_select")]]
 kernel void sf_moe_up_select<4>(device const bfloat*, device const uchar*, device const bfloat2*,
+    device uint*, device const uchar*, device const bfloat2*, device const uchar*, device const bfloat2*,
+    device bfloat*, device bfloat*, device float*, constant SfMoeParams&, constant SfSharedExpertParams&,
+    device const float*, device float*, uint2, uint, uint);
+
+template [[host_name("sf_moe_q8_up_select")]]
+kernel void sf_moe_up_select<8>(device const bfloat*, device const uchar*, device const bfloat2*,
     device uint*, device const uchar*, device const bfloat2*, device const uchar*, device const bfloat2*,
     device bfloat*, device bfloat*, device float*, constant SfMoeParams&, constant SfSharedExpertParams&,
     device const float*, device float*, uint2, uint, uint);
@@ -1798,7 +1845,7 @@ kernel void sf_moe_q4_down_all9(
 // Grid = (1024, M, 1), 288 threads/TG. All nine weight streams can be
 // in flight together even at M=1. Only partials touch threadgroup memory,
 // preserving the shared-first, ascending-slot accumulation order.
-template <bool LL12>
+template <uint PackedBits>
 kernel void sf_moe_down_parallel_impl(
     device const bfloat*  routed_mid    [[buffer(0)]],
     device const bfloat*  shared_mid    [[buffer(1)]],
@@ -1827,9 +1874,11 @@ kernel void sf_moe_down_parallel_impl(
     device const bfloat* x = routed ? routed_mid + slot * 512u : shared_mid + row * 512u;
     device const uchar* weights = routed ? experts_dn_rm : sh_down_rm;
     float2 value;
-    if (LL12) {
+    if (PackedBits == 12u) {
         value = sf_moe_bf16_columns<512, false, true>(x, weights, n, lane,
             routed ? experts_dn_sb : sh_down_sb).xy;
+    } else if (PackedBits == 8u) {
+        value = sf_moe_q8_columns<false>(x, weights, routed ? experts_dn_sb : sh_down_sb, n, lane).xy;
     } else if (bits == 16u) {
         value = sf_moe_bf16_columns<512, false>(x, weights, n, lane).xy;
     } else {
@@ -1855,13 +1904,19 @@ kernel void sf_moe_down_parallel_impl(
 }
 
 template [[host_name("sf_moe_down_parallel9")]]
-kernel void sf_moe_down_parallel_impl<false>(device const bfloat*, device const bfloat*,
+kernel void sf_moe_down_parallel_impl<0>(device const bfloat*, device const bfloat*,
+    device const float*, device const uint*, device const float*, device const uchar*, device const bfloat2*,
+    device const uchar*, device const bfloat2*, device bfloat2*, constant SfMoeParams&,
+    constant SfSharedExpertParams&, uint2, uint, uint);
+
+template [[host_name("sf_moe_q8_down_parallel9")]]
+kernel void sf_moe_down_parallel_impl<8>(device const bfloat*, device const bfloat*,
     device const float*, device const uint*, device const float*, device const uchar*, device const bfloat2*,
     device const uchar*, device const bfloat2*, device bfloat2*, constant SfMoeParams&,
     constant SfSharedExpertParams&, uint2, uint, uint);
 
 template [[host_name("sf_moe_ll12_down_parallel9")]]
-kernel void sf_moe_down_parallel_impl<true>(device const bfloat*, device const bfloat*,
+kernel void sf_moe_down_parallel_impl<12>(device const bfloat*, device const bfloat*,
     device const float*, device const uint*, device const float*, device const uchar*, device const bfloat2*,
     device const uchar*, device const bfloat2*, device bfloat2*, constant SfMoeParams&,
     constant SfSharedExpertParams&, uint2, uint, uint);
@@ -2108,3 +2163,113 @@ kernel void sf_pack_moe_ll12(
         }
     }
 }
+
+// Short Q8 batches. Each SIMD group selects up to two tokens. An expert
+// occurs at most once in a row, so one mask covers the entire 32-row batch.
+// The rank byte identifies the destination within the original top-8 list.
+kernel void sf_moe_group_q8(
+    device const float* logits [[buffer(0)]],
+    device uint* ids [[buffer(1)]],
+    device float* weights [[buffer(2)]],
+    constant SfMoeParams& p [[buffer(3)]],
+    device uint4* groups [[buffer(4)]],
+    device uint4* indirect [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup atomic_uint masks[256];
+    threadgroup atomic_uint next;
+    threadgroup uchar ranks[256][32];
+    if (tid < 256u) atomic_store_explicit(&masks[tid], 0u, memory_order_relaxed);
+    if (!tid) atomic_store_explicit(&next, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint row = sg; row < p.M; row += 16u) {
+        float probs[8];
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j)
+            probs[j] = float(bfloat(logits[row * 256u + lane + j * 32u]));
+        const uint e = sf_moe_select_rank(probs, lane, lane, 8u, true,
+                                          ids + row * 8u, weights + row * 8u);
+        if (lane < 8u) {
+            ranks[e][row] = uchar(lane);
+            atomic_fetch_or_explicit(&masks[e], 1u << row, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256u) {
+        uint mask = atomic_load_explicit(&masks[tid], memory_order_relaxed);
+        if (mask) {
+            uint dst = atomic_fetch_add_explicit(&next, (popcount(mask) + 3u) / 4u, memory_order_relaxed);
+            while (mask) {
+                uint packed = 0, count = 0;
+                while (mask && count < 4u) {
+                    const uint row = ctz(mask);
+                    packed |= (row * 8u + ranks[tid][row]) << (count * 8u);
+                    mask &= mask - 1u;
+                    ++count;
+                }
+                groups[dst++] = uint4(tid, count, packed, 0u);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!tid) {
+        const uint count = atomic_load_explicit(&next, memory_order_relaxed);
+        indirect[0] = uint4(64u, count, 1u, 0u);
+        indirect[1] = uint4(256u, count, 1u, 0u);
+    }
+}
+
+// Unroll a group of 1, 2 or 3-4 assignments sharing the same expert
+// columns. Reuse the direct affine dot without staging a padded MMA tile.
+template<bool Up, uint Rows>
+SF_INLINE void sf_moe_q8_group_dot(
+    device const bfloat* x, device const uchar* w, device const bfloat2* sb,
+    device const float* weights, device bfloat2* y, uint4 g, uint col, uint lane
+) {
+    const uint row = g.x * (Up ? 1024u : 2048u) + col;
+    float4 acc[Rows];
+    #pragma unroll
+    for (uint i = 0; i < Rows; ++i) {
+        const uint slot = (g.z >> (8u * i)) & 255u;
+        const uint base = Up ? (slot >> 3u) * 2048u : slot * 512u;
+        acc[i] = sf_moe_q8_columns<Up>(x + base, w, sb, row, lane);
+    }
+    #pragma unroll
+    for (uint i = 0; i < Rows; ++i) {
+        if (lane == 0u && i < g.y) {
+            const uint slot = (g.z >> (8u * i)) & 255u;
+            bfloat2 v;
+            #pragma unroll
+            for (uint j = 0; j < 2u; ++j) {
+                const float a = acc[i][j];
+                if (Up) v[j] = bfloat(float(bfloat(sf_silu(a))) * float(bfloat(acc[i][j + 2u])));
+                else v[j] = bfloat(float(bfloat(a)) * weights[slot]);
+            }
+            y[slot * (Up ? 256u : 1024u) + col / 2u] = v;
+        }
+    }
+}
+
+template<bool Up>
+kernel void sf_moe_q8_group_project(
+    device const bfloat* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+    device const uint4* groups [[buffer(2)]], device bfloat2* y [[buffer(3)]],
+    device const float* weights [[buffer(4)]], device const bfloat2* sb [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint4 g = groups[tg.y];
+    const uint col = tg.x * 8u + sg * 2u;
+    if (g.y == 1u) sf_moe_q8_group_dot<Up, 1>(x, w, sb, weights, y, g, col, lane);
+    else if (g.y == 2u) sf_moe_q8_group_dot<Up, 2>(x, w, sb, weights, y, g, col, lane);
+    else sf_moe_q8_group_dot<Up, 4>(x, w, sb, weights, y, g, col, lane);
+}
+
+template [[host_name("sf_moe_group_up_q8")]] kernel void sf_moe_q8_group_project<true>(
+    device const bfloat*, device const uchar*, device const uint4*, device bfloat2*,
+    device const float*, device const bfloat2*, uint2, uint, uint);
+template [[host_name("sf_moe_group_down_q8")]] kernel void sf_moe_q8_group_project<false>(
+    device const bfloat*, device const uchar*, device const uint4*, device bfloat2*,
+    device const float*, device const bfloat2*, uint2, uint, uint);

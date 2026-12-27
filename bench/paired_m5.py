@@ -247,7 +247,7 @@ BUSY = ("active_slots", "waiting_queue_len", "http_active_streams")
 
 def check_snapshot(snapshot, mode):
     if any(type(snapshot.get(k)) is not int or snapshot[k] < 0 for k in COUNTERS + BUSY):
-        raise ValueError("Expected superfast LL12 telemetry. Omit --metrics for oMLX.")
+        raise ValueError("Expected superfast runtime telemetry. Omit --metrics for oMLX.")
     if not snapshot.get("spec_mode") or (mode and snapshot["spec_mode"] != mode):
         raise ValueError(f"Expected --strategy {mode}, server reports {snapshot.get('spec_mode')}")
     if any(snapshot[k] for k in BUSY):
@@ -269,7 +269,13 @@ def check_metrics(result):
     change = {key: after[key] - before[key] for key in COUNTERS}
     if min(change.values()) < 0 or change["emitted_tokens_total"] != total_usage(result):
         raise ValueError(f"Counter reset or unrelated traffic. Expected {total_usage(result)} tokens, got {change}")
-    if change["bf16_fallback_dispatches"] or not sum(change[key] for key in LL12):
+    if any(before.get(k) != after.get(k) for k in ("quant_affine", "model_bytes_mapped", "ll12_routed_bytes")):
+        raise ValueError("Target changed during measurement")
+    if before.get("quant_affine") is True:
+        if (not before.get("model_bytes_mapped") or before.get("ll12_routed_bytes") != 0 or
+                any(change[k] for k in (*LL12, "bf16_fallback_dispatches"))):
+            raise ValueError(f"Expected an affine target without BF16/LL12 routed dispatches, got {change}")
+    elif change["bf16_fallback_dispatches"] or not sum(change[key] for key in LL12):
         raise ValueError(f"Expected only LL12 routed dispatches, got {change}")
     return change
 
@@ -436,7 +442,7 @@ def main():
     p.add_argument("--base-url", required=True)
     p.add_argument("--model", required=True)
     p.add_argument("--strategy", choices=["none", "mtp", "dflash2-tree"])
-    p.add_argument("--metrics", action="store_true", help="Check superfast LL12 counters and active strategy")
+    p.add_argument("--metrics", action="store_true", help="Check superfast LL12 or affine routing, usage and active strategy")
     p.add_argument("--out", required=True, type=Path)
     args = cli.parse_args()
     if args.action == "compare":

@@ -375,25 +375,68 @@ static void interleave_sb_block(
     }
 }
 
-static void sha256_region(const uint8_t* p, uint64_t nbytes, uint8_t out_hash[32],
-                          const uint8_t* side, uint32_t side_bytes) noexcept {
+static bool pread_all(int fd, void* dest, size_t len, uint64_t offset) noexcept {
+    auto* p = static_cast<uint8_t*>(dest);
+    while (len) {
+        const ssize_t n = ::pread(fd, p, len, static_cast<off_t>(offset));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        p += n;
+        len -= n;
+        offset += n;
+    }
+    return true;
+}
+
+// Avoid faulting tens of GiB of packed PLE pages into the process just to hash them.
+static bool sha256_region(int fd, sf::pack::SfTensorDesc& d, std::vector<uint8_t>& buf) {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
-    uint64_t rem = nbytes;
-    while (rem > 0) {
-        const uint32_t chunk = (rem > 0x40000000ULL) ? 0x40000000u : static_cast<uint32_t>(rem);
-        CC_SHA256_Update(&ctx, p, chunk);
-        p   += chunk;
-        rem -= chunk;
-    }
-    if (side_bytes) CC_SHA256_Update(&ctx, side, side_bytes);
-    CC_SHA256_Final(out_hash, &ctx);
+    auto update = [&](uint64_t offset, uint64_t bytes) {
+        while (bytes) {
+            const size_t n = std::min<uint64_t>(bytes, buf.size());
+            if (!pread_all(fd, buf.data(), n, offset)) return false;
+            CC_SHA256_Update(&ctx, buf.data(), static_cast<CC_LONG>(n));
+            offset += n;
+            bytes -= n;
+        }
+        return true;
+    };
+    if (!update(d.data_offset, d.data_nbytes)) return false;
+    if ((d.flags & sf::pack::SF_TENSOR_FLAG_LL12_ROW) && !update(d.sb_offset, d.sb_nbytes)) return false;
+    CC_SHA256_Final(d.sha256, &ctx);
+    return true;
 }
 
 struct MappedInput {
     int            fd   = -1;
     const uint8_t* base = nullptr;
     uint64_t       size = 0;
+};
+
+// These windows bound resident input pages for both the dense matrices and
+// the 128 PLE shards. Keep the original mmap path for unquantized tensors.
+struct AffineWindow {
+    std::vector<uint8_t> scale, bias;
+    bool read(const std::vector<MappedInput>& inputs, const CPackJob& job, uint32_t part,
+              uint64_t row, uint64_t rows, void* data, uint32_t* sb) {
+        const uint64_t stride = job.K * job.quant_bits / 8;
+        const uint64_t groups = job.K / job.group_size;
+        auto get = [&](const SrcSlice& s, void* dst, uint64_t width) {
+            if (row + rows > s.nbytes / width) return false;
+            return pread_all(inputs[s.file_idx].fd, dst, rows * width, s.offset + row * width);
+        };
+        auto aux = [&](const SrcSlice& s, auto& v) {
+            const uint64_t width = groups * (s.src_dtype == SRC_DT_F32 ? 4u : 2u);
+            v.resize(rows * width);
+            return get(s, v.data(), width);
+        };
+        const auto& s = job.s_slice[part];
+        const auto& b = job.b_slice[part];
+        if (!get(job.w_slice[part], data, stride) || !aux(s, scale) || !aux(b, bias)) return false;
+        interleave_sb_block(scale.data(), s.src_dtype, bias.data(), b.src_dtype, sb, rows * groups);
+        return true;
+    }
 };
 
 // Use bounded buffers even for 1 GiB gate_up tensors. Side tables are small
@@ -496,36 +539,22 @@ static bool execute_one_job(
 
         // Process in L2-cache-friendly row blocks (multiple of 8 rows, ~4-8 MiB)
         const uint64_t block_rows = std::max<uint64_t>(64ULL, (4ULL << 20) / std::max<uint64_t>(1ULL, row_data_b) & ~7ULL);
-        std::vector<uint32_t> sb_buf;
+        AffineWindow window;
+        std::vector<uint32_t> data_buf, sb_buf;
         std::vector<uint32_t> swiz_buf;
 
         for (uint32_t p = 0; p < job.num_parts; ++p) {
             const uint64_t N_part    = job.part_rows[p];
-            const SrcSlice& ws       = job.w_slice[p];
-            const SrcSlice& ss       = job.s_slice[p];
-            const SrcSlice& bs       = job.b_slice[p];
-            const uint8_t* w_base    = inputs[static_cast<size_t>(ws.file_idx)].base + ws.offset;
-            const uint8_t* s_base    = inputs[static_cast<size_t>(ss.file_idx)].base + ss.offset;
-            const uint8_t* b_base    = inputs[static_cast<size_t>(bs.file_idx)].base + bs.offset;
-            const uint64_t s_elem_sz = (ss.src_dtype == SRC_DT_F32) ? 4ULL : 2ULL;
-            const uint64_t b_elem_sz = (bs.src_dtype == SRC_DT_F32) ? 4ULL : 2ULL;
-
-            // 1. Direct write of row-major packed U32 weights
-            if (!pwrite_all(out_fd, w_base, N_part * row_data_b, cur_data_off)) return false;
-            cur_data_off += N_part * row_data_b;
-
-            // 2. Chunked interleave of bfloat2{scale, bias} + optional g15d swizzle
+            // Read each weight block once for both views.
             uint64_t r0 = 0;
             while (r0 < N_part) {
                 const uint64_t nr = std::min(block_rows, N_part - r0);
                 const uint64_t n_groups = nr * groups_per_r;
+                data_buf.resize(nr * row_data_b / 4);
                 sb_buf.resize(static_cast<size_t>(n_groups));
-                interleave_sb_block(
-                    s_base + r0 * groups_per_r * s_elem_sz, ss.src_dtype,
-                    b_base + r0 * groups_per_r * b_elem_sz, bs.src_dtype,
-                    sb_buf.data(),
-                    n_groups
-                );
+                if (!window.read(inputs, job, p, r0, nr, data_buf.data(), sb_buf.data())) return false;
+                if (!pwrite_all(out_fd, data_buf.data(), nr * row_data_b, cur_data_off)) return false;
+                cur_data_off += nr * row_data_b;
                 if (!pwrite_all(out_fd, sb_buf.data(), nr * row_sb_b, cur_sb_off + r0 * row_sb_b)) {
                     return false;
                 }
@@ -533,7 +562,7 @@ static bool execute_one_job(
                 if (job.do_swizzle != 0) {
                     const uint64_t swiz_bytes = (nr / 8ULL) * strip_swiz_b;
                     swiz_buf.resize(static_cast<size_t>(swiz_bytes / 4ULL));
-                    const auto* src_u32 = reinterpret_cast<const uint32_t*>(w_base + r0 * row_data_b);
+                    const auto* src_u32 = data_buf.data();
                     if (job.quant_bits == 4u) {
                         sf::pack::swizzle_q4_matrix_g15d(src_u32, swiz_buf.data(), nr, K);
                     } else {
@@ -587,7 +616,7 @@ static bool execute_one_job(
             return true;
         }
 
-        // Quantized Q4/Q8 3D MoE experts: batch 16 experts per pwrite (~16 MiB) for peak NVMe throughput
+        // At most 8 MiB per Q8 gate/up view per worker.
         const uint64_t row_data_b   = (K * job.quant_bits) / 8ULL;
         const uint64_t groups_per_r = K / job.group_size;
         const uint64_t row_sb_b     = groups_per_r * 4ULL;
@@ -595,7 +624,8 @@ static bool execute_one_job(
         const uint64_t exp_sb_b     = N_total * row_sb_b;
         const uint64_t exp_swiz_b   = exp_data_b; // g15d swizzle has identical byte size to packed U32!
 
-        constexpr uint64_t kExpBatch = 16ULL;
+        constexpr uint64_t kExpBatch = 4ULL;
+        AffineWindow window;
         std::vector<uint8_t>  data_batch(static_cast<size_t>(kExpBatch * exp_data_b));
         std::vector<uint32_t> sb_batch(static_cast<size_t>((kExpBatch * exp_sb_b) / 4ULL));
         std::vector<uint32_t> swiz_batch;
@@ -610,24 +640,13 @@ static bool execute_one_job(
                 uint64_t row_off = 0;
                 for (uint32_t p = 0; p < job.num_parts; ++p) {
                     const uint64_t N_p       = job.part_rows[p];
-                    const SrcSlice& ws       = job.w_slice[p];
-                    const SrcSlice& ss       = job.s_slice[p];
-                    const SrcSlice& bs       = job.b_slice[p];
-                    const uint8_t* w_src     = inputs[static_cast<size_t>(ws.file_idx)].base + ws.offset + e * N_p * row_data_b;
-                    const uint64_t s_elem_sz = (ss.src_dtype == SRC_DT_F32) ? 4ULL : 2ULL;
-                    const uint64_t b_elem_sz = (bs.src_dtype == SRC_DT_F32) ? 4ULL : 2ULL;
-                    const uint8_t* s_src     = inputs[static_cast<size_t>(ss.file_idx)].base + ss.offset + e * N_p * groups_per_r * s_elem_sz;
-                    const uint8_t* b_src     = inputs[static_cast<size_t>(bs.file_idx)].base + bs.offset + e * N_p * groups_per_r * b_elem_sz;
-
                     uint8_t* w_dst = data_batch.data() + bi * exp_data_b + row_off * row_data_b;
-                    std::memcpy(w_dst, w_src, static_cast<size_t>(N_p * row_data_b));
-
                     uint32_t* sb_dst = sb_batch.data() + (bi * N_total + row_off) * groups_per_r;
-                    interleave_sb_block(s_src, ss.src_dtype, b_src, bs.src_dtype, sb_dst, N_p * groups_per_r);
+                    if (!window.read(inputs, job, p, e * N_p, N_p, w_dst, sb_dst)) return false;
 
                     if (job.do_swizzle != 0) {
                         uint32_t* sw_dst = swiz_batch.data() + (bi * exp_swiz_b + row_off * row_data_b) / 4ULL;
-                        const auto* w_u32 = reinterpret_cast<const uint32_t*>(w_src);
+                        const auto* w_u32 = reinterpret_cast<const uint32_t*>(w_dst);
                         if (job.quant_bits == 4u) {
                             sf::pack::swizzle_q4_matrix_g15d(w_u32, sw_dst, N_p, K);
                         } else {
@@ -752,6 +771,11 @@ extern "C" int sf_execute_pack_plan(
     uint32_t num_threads,
     const char* manifest, uint64_t manifest_len
 ) {
+    // Q8 is often packed alongside a resident server. Avoid displacing its
+    // file-backed pages with the one-pass reads and writes on these handles.
+    auto streaming_io = [&](int fd) {
+        if (io_header->default_quant_bits == 8u) (void)::fcntl(fd, F_NOCACHE, 1);
+    };
     // 1. mmap all input safetensors shards PROT_READ
     std::vector<MappedInput> inputs(num_src_files);
     auto cleanup_inputs = [&]() {
@@ -769,6 +793,7 @@ extern "C" int sf_execute_pack_plan(
             cleanup_inputs();
             return -10;
         }
+        streaming_io(fd);
         struct stat st {};
         if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
             ::close(fd);
@@ -793,6 +818,7 @@ extern "C" int sf_execute_pack_plan(
         cleanup_inputs();
         return -20;
     }
+    streaming_io(out_fd);
     if (::ftruncate(out_fd, static_cast<off_t>(total_file_bytes)) != 0) {
         ::close(out_fd);
         cleanup_inputs();
@@ -878,14 +904,7 @@ extern "C" int sf_execute_pack_plan(
     if (::ftruncate(out_fd, total_file_bytes) != 0) { ::close(out_fd); return -39; }
     io_header->total_file_bytes = total_file_bytes;
 
-    // 4. Pass 2: mmap output PROT_READ and compute per-descriptor SHA-256 largest-first across all threads
-    void* out_map_raw = ::mmap(nullptr, static_cast<size_t>(total_file_bytes), PROT_READ, MAP_SHARED, out_fd, 0);
-    if (out_map_raw == MAP_FAILED || out_map_raw == nullptr) {
-        ::close(out_fd);
-        return -40;
-    }
-    const auto* out_map = static_cast<const uint8_t*>(out_map_raw);
-
+    // 4. Stream per-descriptor SHA-256 largest-first, with one bounded buffer per worker.
     std::vector<uint32_t> desc_order(num_descs);
     std::iota(desc_order.begin(), desc_order.end(), 0u);
     std::sort(desc_order.begin(), desc_order.end(), [&](uint32_t a, uint32_t b) {
@@ -894,25 +913,24 @@ extern "C" int sf_execute_pack_plan(
 
     {
         std::atomic<uint32_t> next_d{0};
+        std::atomic<bool> failed{false};
         std::vector<std::thread> pool;
         const uint32_t nw = std::min(workers, std::max(1u, num_descs));
         pool.reserve(nw);
         for (uint32_t t = 0; t < nw; ++t) {
             pool.emplace_back([&]() {
-                while (true) {
+                std::vector<uint8_t> buf(4u << 20);
+                while (!failed.load(std::memory_order_relaxed)) {
                     const uint32_t ord = next_d.fetch_add(1, std::memory_order_relaxed);
                     if (ord >= num_descs) break;
                     sf::pack::SfTensorDesc& d = io_descs[desc_order[ord]];
-                    const bool ll = d.flags & sf::pack::SF_TENSOR_FLAG_LL12_ROW;
-                    sha256_region(out_map + d.data_offset, d.data_nbytes, d.sha256,
-                                  out_map + d.sb_offset, ll ? uint32_t(d.sb_nbytes) : 0u);
+                    if (!sha256_region(out_fd, d, buf)) failed.store(true);
                 }
             });
         }
         for (auto& th : pool) th.join();
+        if (failed.load()) { ::close(out_fd); return -40; }
     }
-
-    ::munmap(out_map_raw, static_cast<size_t>(total_file_bytes));
 
     // 5. Compute table_sha256 over SfPackHeader[0..95] + SfTensorDesc[0..num_descs-1] and pwrite header + table
     {
@@ -1249,6 +1267,8 @@ def resolve_linear_or_raw(
         b = repo.take(b_key)
         if w.dtype != "U32":
             raise ValueError(f"Quantized weight '{w_key}' must have dtype U32, got {w.dtype}")
+        if s.dtype not in ("BF16", "F16", "F32") or b.dtype not in ("BF16", "F16", "F32"):
+            raise ValueError(f"Invalid affine scale or bias dtype for '{base_key}': {s.dtype}, {b.dtype}")
         if s.shape != b.shape:
             raise ValueError(f"Scales/biases shape mismatch for '{base_key}': {s.shape} vs {b.shape}")
         if w.shape[:-1] != expected_shape[:-1] or s.shape[:-1] != expected_shape[:-1]:
@@ -1328,8 +1348,10 @@ class PlannedJob:
 
 
 class PackPlanner:
-    def __init__(self, enable_swizzle: bool = True, compact_ll12: bool = False):
+    def __init__(self, enable_swizzle: bool = True, compact_ll12: bool = False,
+                 moe_swizzle: Optional[bool] = None):
         self.enable_swizzle = enable_swizzle
+        self.moe_swizzle = moe_swizzle
         self.compact_ll12 = compact_ll12
         self.manifest = b""
         self.cursor = 0  # Relative to header.data_offset (which is 16 KiB aligned => 256 B aligned)
@@ -1717,7 +1739,12 @@ class PackPlanner:
             gs = first.group_size
             data_nb = E * N_total * ((K * bits) // 8)
             sb_nb = E * N_total * (K // gs) * 4
-            do_swiz = self.enable_swizzle and all(
+            if any((p.quant_bits, p.group_size) != (bits, gs) for p in parts):
+                raise ValueError(f"Inconsistent affine layouts in {name}")
+            # Q8_G64 reads row-major experts at every M. Its unused second
+            # view costs 30 GiB and would exceed maxBufferLength on a 128 GiB Mac.
+            use_swizzle = (bits, gs) != (8, 64) if self.moe_swizzle is None else self.moe_swizzle
+            do_swiz = self.enable_swizzle and use_swizzle and all(
                 can_swizzle_q4(p.logical_shape[1], K)
                 if bits == 4
                 else can_swizzle_q8(p.logical_shape[1], K)
@@ -2610,6 +2637,7 @@ def build_sfpack(
     threads: int = 0,
     dry_run: bool = False,
     compact_ll12: bool = False,
+    moe_swizzle: Optional[bool] = None,
 ) -> None:
     if compact_ll12 and (model_dir is None or dflash_dir is not None):
         raise ValueError("--compact-ll12 is target-only. Pack a separate drafter with --dflash.")
@@ -2619,7 +2647,7 @@ def build_sfpack(
     t0 = time.perf_counter()
     repo_root = Path(__file__).resolve().parent.parent
     file_table: List[str] = []
-    planner = PackPlanner(enable_swizzle=enable_swizzle, compact_ll12=compact_ll12)
+    planner = PackPlanner(enable_swizzle=enable_swizzle, compact_ll12=compact_ll12, moe_swizzle=moe_swizzle)
     src_hasher = hashlib.sha256()
 
     default_bits = 16
@@ -2804,7 +2832,7 @@ def build_sfpack(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build 16 KiB-aligned zero-copy .sfpack for superfast")
-    ap.add_argument("--model", type=Path, default=None, help="Path to Qwen4-35B-A3B MLX-4bit or BF16 safetensors dir")
+    ap.add_argument("--model", type=Path, default=None, help="Path to Qwen4-35B-A3B MLX-4bit, MLX-8bit or BF16 safetensors dir")
     ap.add_argument("--dflash", type=Path, default=None, help="Optional path to DFlash2 safetensors dir")
     ap.add_argument("--output", "-o", type=Path, required=True, help="Output .sfpack path")
     ap.add_argument(
@@ -2814,6 +2842,8 @@ def main() -> None:
         help="Quantize DFlash2 2D linear layers to Q4_G64 (fits M3 Ultra SLC) or keep BF16 (default: q4_g64)",
     )
     ap.add_argument("--no-swizzle", action="store_true", help="Disable dual-view applegpu_g15d swizzle payload")
+    ap.add_argument("--moe-swizzle", action=argparse.BooleanOptionalAction, default=None,
+                    help="Override 3D expert swizzle only (default: off for Q8_G64, on for other affine layouts)")
     ap.add_argument("--compact-ll12", action="store_true",
                     help="Write a v2 BF16 target with external PLE and lossless LL12 routed experts")
     ap.add_argument("--threads", type=int, default=0, help="Worker thread count (default: auto up to 32)")
@@ -2826,6 +2856,7 @@ def main() -> None:
         output_path=args.output,
         dflash_quant=args.dflash_quant,
         enable_swizzle=not args.no_swizzle,
+        moe_swizzle=args.moe_swizzle,
         threads=args.threads,
         dry_run=args.dry_run,
         compact_ll12=args.compact_ll12,

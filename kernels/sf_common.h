@@ -59,10 +59,16 @@ struct SfHcParams {
 
 struct SfPleParams {
     uint32_t M;            // Active token rows
-    uint32_t is_q4_shards; // 1 if PLE shards are Q4_G64, 0 if BF16
+    uint32_t shard_format; // 0 = BF16, 1 = legacy Q4_G64, else bits | (log2(group_size) << 8)
     float    eps;          // 1e-6f
     uint32_t pad0;
 };
+
+SF_INLINE uint32_t sf_ple_shard_format(uint32_t bits, uint32_t group_size) {
+    if (bits == 16u) return 0u;
+    const uint32_t shift = group_size == 32u ? 5u : group_size == 128u ? 7u : 6u;
+    return bits | (shift << 8);
+}
 
 struct SfGdnParams {
     uint32_t M;            // Total rows across active batch/tree
@@ -92,9 +98,9 @@ struct SfMoeParams {
     uint32_t top_k;        // 8
     uint32_t hidden_size;  // 2048
     uint32_t inter_size;   // 512
-    uint32_t group_size;   // 64 (or 0 for BF16)
+    uint32_t group_size;   // 32, 64, 128 (or 0 for BF16)
     uint32_t gate_bits;    // 8 or 16 (router gate precision)
-    uint32_t expert_bits;  // 4 or 16 (expert precision)
+    uint32_t expert_bits;  // 4, 8 or 16 (expert precision)
 };
 
 struct SfDFlashParams {
@@ -290,6 +296,15 @@ SF_INLINE long sf_ple_row_index(
         h ^= (long(tok2) * multipliers[2]);
     }
     return (h % vocab_sizes[head_idx]) + offsets[head_idx];
+}
+
+// One lane reads eight columns. Return the byte offset and the bfloat2
+// index separately. Even a Q4 table crosses the 32-bit byte address limit.
+SF_INLINE ulong2 sf_ple_offsets(ulong row, uint lane16, uint format) {
+    if (format == 1u) format = sf_ple_shard_format(4u, 64u);
+    const ulong chunk = row * 16ul + lane16;
+    if (format == 0u) return ulong2(chunk * 16ul, 0ul);
+    return ulong2(chunk * (format & 255u), (chunk * 8ul) >> (format >> 8));
 }
 
 // LL12 preserves the original lane order of eight BF16 words, including

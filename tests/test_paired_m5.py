@@ -13,6 +13,20 @@ import paired_m5 as bench
 
 
 class PairedM5Test(unittest.TestCase):
+    def test_affine_metrics_require_positive_identification(self):
+        before = dict.fromkeys(bench.COUNTERS + bench.BUSY, 0)
+        before.update(spec_mode="dflash2-tree", ll12_routed_bytes=0, model_bytes_mapped=1024)
+        after = dict(before, emitted_tokens_total=8)
+        data = dict(strategy=before["spec_mode"], metrics_before=before, metrics_after=after,
+                    batches={"sample": {"requests": [{"completion_tokens": 8}]}})
+        with self.assertRaises(ValueError):
+            bench.check_metrics(data)
+        before["quant_affine"] = after["quant_affine"] = True
+        self.assertEqual(bench.check_metrics(data)["emitted_tokens_total"], 8)
+        for key in (*bench.LL12, "bf16_fallback_dispatches", "model_bytes_mapped", "emitted_tokens_total"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bench.check_metrics(dict(data, metrics_after=dict(after, **{key: after[key] + 1})))
+
     def test_portable_plan(self):
         # A portable plan is exactly the fixed prefix of the archived core
         # plan. Pin the digest to catch order, whitespace and sampling drift.

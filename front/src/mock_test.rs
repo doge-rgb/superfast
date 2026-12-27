@@ -857,6 +857,7 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     assert_eq!(code_h, 200, "/health failed: {body_h}");
     let hj = JsonVal::parse(&body_h)?;
     assert_eq!(hj.get("status").and_then(|v| v.as_str()), Some("ok"));
+    assert_eq!(hj.get("loaded").and_then(|v| v.as_bool()), Some(true));
 
     let (code_p, _) = raw_http_call(port, "GET", "/props", None);
     assert_eq!(

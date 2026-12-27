@@ -173,6 +173,10 @@ id<MTLComputePipelineState> SfMetalContext::get_pso(std::string_view kernel_name
 }
 
 bool SfMetalContext::init(const SfContextConfig& cfg, std::string* out_err) {
+    return init_device(cfg, out_err) && init_pools(cfg.enable_mtp, cfg.enable_dflash2, out_err);
+}
+
+bool SfMetalContext::init_device(const SfContextConfig& cfg, std::string* out_err) {
     @autoreleasepool {
         cfg_ = cfg;
         cfg_.max_slots = std::clamp<uint32_t>(cfg_.max_slots, 1u, kMaxSlots);
@@ -228,10 +232,14 @@ bool SfMetalContext::init(const SfContextConfig& cfg, std::string* out_err) {
         }
 
         // Compile any `.metal` shaders currently present in `cfg_.kernels_dir`
-        if (!compile_kernels_dir(cfg_.kernels_dir, cfg_.binary_archive_path, out_err)) {
-            return false;
-        }
+        return compile_kernels_dir(cfg_.kernels_dir, cfg_.binary_archive_path, out_err);
+    }
+}
 
+bool SfMetalContext::init_pools(bool enable_mtp, bool enable_dflash2, std::string* out_err) {
+    @autoreleasepool {
+        cfg_.enable_mtp = enable_mtp;
+        cfg_.enable_dflash2 = enable_dflash2;
         // Allocate persistent GPU state pools & contiguous 256B-aligned scratch arena
         if (!allocate_state_and_scratch_pools(out_err)) {
             return false;
