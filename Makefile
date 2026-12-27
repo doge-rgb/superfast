@@ -130,10 +130,17 @@ $(BUILD)/test_ple_host: tests/test_ple_host.mm $(BUILD)/obj/src/sf_ple_host.o | 
 $(BUILD)/m5_ple_probe: bench/m5_ple_probe.mm $(BUILD)/obj/src/sf_ple_host.o | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $< $(BUILD)/obj/src/sf_ple_host.o $(FRAMEWORKS) -o $@
 
-$(BUILD)/m5_greedy_probe: bench/m5_greedy_probe.cpp $(SHLIB) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $< -L$(BUILD) -lsuperfast -Wl,-rpath,@executable_path -o $@
+$(BUILD)/m5_prefill_probe: bench/m5_prefill_probe.mm $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) $< $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) $(FRAMEWORKS) -o $@
 
--include $(BUILD)/m5_ple_probe.d $(BUILD)/m5_greedy_probe.d
+# Keep the diagnostic readout out of the service and its benchmark timings.
+$(BUILD)/m5_margin_runtime.o: src/sf_runtime.mm $(METAL_SRCS) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) -DSF_VERIFY_PROBE -fPIC -c $< -o $@
+
+$(BUILD)/m5_greedy_probe: bench/m5_greedy_probe.cpp $(BUILD)/m5_margin_runtime.o $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -DSF_VERIFY_PROBE $< $(BUILD)/m5_margin_runtime.o $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) $(FRAMEWORKS) -o $@
+
+-include $(BUILD)/m5_ple_probe.d $(BUILD)/m5_prefill_probe.d $(BUILD)/m5_greedy_probe.d $(BUILD)/m5_margin_runtime.o.d
 
 $(BUILD)/test_ll12_storage: tests/test_ll12_storage.mm $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $< $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) $(FRAMEWORKS) -o $@

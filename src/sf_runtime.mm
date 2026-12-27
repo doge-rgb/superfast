@@ -5,6 +5,9 @@
 // ============================================================================
 
 #include "sf_runtime.h"
+#ifdef SF_VERIFY_PROBE
+#include "bench/m5_verify_trace.hpp"
+#endif
 
 #include <arm_neon.h>
 #include <mach/mach.h>
@@ -2598,6 +2601,8 @@ kernel void sf_rt_moe_build_csr_tiled32(
     }
 }
 
+constexpr uint sf_rt_moe_nb(uint rows) { return rows == 8u ? 2u : 4u; }
+
 // UP shares gathered X between gate and value, writing SwiGLU directly in
 // CSR order. DOWN reads contiguous CSR panels and restores slot order on
 // store. M=8 uses register gathers. M=32 shares X among four SIMD groups.
@@ -2612,12 +2617,12 @@ SF_INLINE void sf_rt_moe_tile(
     device bfloat* output,
     threadgroup bfloat* sm_x,
     uint4 tile, uint tile_x, uint sg, uint lane, uint tid, uint2 panel,
-    threadgroup bfloat* sm_w = nullptr
+    threadgroup bfloat* sm_w_sg = nullptr
 ) {
     constexpr uint K = Up ? 2048u : 512u;
     constexpr uint N = Up ? 1024u : 2048u;
     constexpr uint MB = Rows / 8u;
-    constexpr uint NB = (Rows == 8u) ? 2u : 4u;
+    constexpr uint NB = sf_rt_moe_nb(Rows);
     constexpr uint Width = Up ? NB / 2u : NB;
     constexpr uint Groups = K / 64u;
     const uint column = (tile_x * 4u + sg) * Width * 8u;
@@ -2654,13 +2659,10 @@ SF_INLINE void sf_rt_moe_tile(
             device const bfloat4* src = reinterpret_cast<device const bfloat4*>(xi + k0);
             dst[0] = src[0];
             dst[1] = src[1];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        // The row-major pack serves both GEMV and MMA. Each group decodes
-        // eight contiguous 32-column weight strips into its own 8x36 tile.
-        // The two SIMD barriers publish the tile and protect its next reuse.
-        simdgroup_matrix<bfloat, 8, 8> row_b[NB][4];
+        // Disjoint strips let each SIMD group stage every weight tile before
+        // publishing them together. Rows=32 shares both barriers with X.
         if (RowLL12) {
             const uint wr = lane >> 2u, v = lane & 3u;
             #pragma unroll
@@ -2669,16 +2671,15 @@ SF_INLINE void sf_rt_moe_tile(
                 const uint4 decoded = sf_moe_ll12(reinterpret_cast<device const uchar*>(bf),
                     reinterpret_cast<device const uchar*>(sb), idx);
                 // Odd rows are 8-byte aligned, so store two bfloat4 vectors.
-                threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(sm_w + wr * 36u + v * 8u);
+                threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(
+                    sm_w_sg + (j * 8u + wr) * 36u + v * 8u);
                 dst[0] = as_type<bfloat4>(decoded.xy);
                 dst[1] = as_type<bfloat4>(decoded.zw);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                #pragma unroll
-                for (uint s = 0; s < 4u; ++s)
-                    simdgroup_load(row_b[j][s], sm_w + s * 8u, 36u, ulong2(0), true);
-                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
+        if (Rows == 32u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        else if (RowLL12) simdgroup_barrier(mem_flags::mem_threadgroup);
+
         uint4 decoded[NB];
         if (LL12) {
             #pragma unroll
@@ -2717,7 +2718,7 @@ SF_INLINE void sf_rt_moe_tile(
                     b[j] = sf_unpack_g15d_q4_tile((packed[j] >> (s * 8u)) & 0xFFu,
                         float(sb0[j].x), float(sb0[j].y), float(sb1[j].x), float(sb1[j].y));
                 } else if (RowLL12) {
-                    b[j] = row_b[j][s];
+                    simdgroup_load(b[j], sm_w_sg + j * 8u * 36u + s * 8u, 36u, ulong2(0, 0), true);
                 } else if (LL12) {
                     const bfloat2 pair = as_type<bfloat2>(decoded[j][s]);
                     b[j].thread_elements()[0] = pair.x;
@@ -2734,6 +2735,7 @@ SF_INLINE void sf_rt_moe_tile(
             }
         }
         if (Rows == 32u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        else if (RowLL12) simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     #pragma unroll
@@ -2801,10 +2803,11 @@ kernel void sf_rt_moe_up_ll12_impl(
     uint                  tid        [[thread_index_in_threadgroup]]
 ) {
     threadgroup bfloat sm_x[Rows == 32u ? 32 * 36 : 1];
-    threadgroup bfloat sm_w[RowLL12 ? 4 * 8 * 36 : 1];
+    constexpr uint WeightStride = RowLL12 ? sf_rt_moe_nb(Rows) * 8u * 36u : 0u;
+    threadgroup bfloat sm_w[RowLL12 ? 4u * WeightStride : 1u];
     const uint4 tile = tiles[tg.y];
     sf_rt_moe_tile<true,false,Rows,!RowLL12,RowLL12>(x, bf, sw, sb, slots, nullptr, out, sm_x,
-        tile, tg.x, sg, lane, tid, uint2(0u, 512u), sm_w + (RowLL12 ? sg * 8u * 36u : 0u));
+        tile, tg.x, sg, lane, tid, uint2(0u, 512u), sm_w + sg * WeightStride);
 }
 
 #define SF_LL12_UP(NAME, ROWS, RM) template [[host_name(NAME)]] \
@@ -2882,10 +2885,11 @@ kernel void sf_rt_moe_down_ll12_impl(
     uint                  tid        [[thread_index_in_threadgroup]]
 ) {
     threadgroup bfloat sm_x[Rows == 32u ? 32 * 36 : 1];
-    threadgroup bfloat sm_w[RowLL12 ? 4 * 8 * 36 : 1];
+    constexpr uint WeightStride = RowLL12 ? sf_rt_moe_nb(Rows) * 8u * 36u : 0u;
+    threadgroup bfloat sm_w[RowLL12 ? 4u * WeightStride : 1u];
     const uint4 tile = tiles[tg.y];
     sf_rt_moe_tile<false,false,Rows,!RowLL12,RowLL12>(x, bf, sw, sb, slots, weights, out, sm_x,
-        tile, tg.x, sg, lane, tid, panel, sm_w + (RowLL12 ? sg * 8u * 36u : 0u));
+        tile, tg.x, sg, lane, tid, panel, sm_w + sg * WeightStride);
 }
 
 #define SF_LL12_DOWN(NAME, ROWS, RM) template [[host_name(NAME)]] \
@@ -5993,6 +5997,9 @@ bool SfRuntime::run_verify_forward(
         // 1. 4-Stream Tiled Embedding Lookup -> `H_main [total_M, 8192]`
         encode_embed_lookup_impl(enc, pc, sc.token_ids, weights_.embed_tokens, sc.H_main, total_M, static_cast<uint32_t>(kHcHiddenSize));
 
+#ifdef SF_VERIFY_PROBE
+        probe::VerifyTrace trace(enc, sc, total_M, tasks[0].plan.base_pos);
+#endif
         // Carry the residual into the next norm except across PLE, which reads H_main.
         const bool fuse_hc = pc.single_bf16 && total_M >= 2u && total_M <= 48u;
         // 2. 40 Backbone Layers (`0 .. 39`) in ONE Single ComputeCommandEncoder!
@@ -6015,6 +6022,9 @@ bool SfRuntime::run_verify_forward(
                     buffer_barrier(enc);
                     encode_gdn_layer_impl(enc, pc, sc, sb, lw0.gdn, lw0.gdn_ord, sc.x_mixed, sc.row_meta, sc.commit_slot_ids, sc.branch_out, 1u, num_seqs, false, -1, all_inplace_mode0, true);
                 }
+#ifdef SF_VERIFY_PROBE
+                trace.stage(0, lw0.gdn_ord, true, inj_a);
+#endif
                 buffer_barrier(enc);
                 encode_hc_post_impl(enc, pc, H_a, sc.branch_out, inj_a, pc.dummy_buf, 1u, 0xFFFFFFFFu);
 
@@ -6022,6 +6032,9 @@ bool SfRuntime::run_verify_forward(
                 encode_hc_pre_impl(enc, pc, sc, H_a, lw0.mlp_hc, sc.x_mixed, inj_a, 1u, true);
                 buffer_barrier(enc);
                 encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, lw0.moe, sc.branch_out, 1u);
+#ifdef SF_VERIFY_PROBE
+                trace.stage(0, lw0.gdn_ord, false, inj_a);
+#endif
                 buffer_barrier(enc);
                 encode_hc_post_impl(enc, pc, H_a, sc.branch_out, inj_a, pc.dummy_buf, 1u, 0xFFFFFFFFu);
             }
@@ -6043,6 +6056,9 @@ bool SfRuntime::run_verify_forward(
                     encode_gdn_layer_impl(enc, pc, sc, sb, lw.gdn, lw.gdn_ord, sc.x_mixed, sc.row_meta, sc.commit_slot_ids, sc.branch_out, 1u, num_seqs, false, -1, all_inplace_mode0, true);
                 }
 
+#ifdef SF_VERIFY_PROBE
+                trace.stage(l, lw.gdn_ord, true, inj_a);
+#endif
                 // Fuse Attn `hc_inject` (`H_a -> H_b`) + MLP `hc_pre` (`inj_b`)
                 buffer_barrier(enc);
                 encode_hc_fused_step_m1(
@@ -6054,6 +6070,9 @@ bool SfRuntime::run_verify_forward(
                 buffer_barrier(enc);
                 encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, lw.moe, sc.branch_out, 1u);
 
+#ifdef SF_VERIFY_PROBE
+                trace.stage(l, lw.gdn_ord, false, inj_b);
+#endif
                 const uint32_t tap_slot = (any_dflash_active && lw.dflash_tap_ord >= 0)
                                               ? static_cast<uint32_t>(lw.dflash_tap_ord)
                                               : 0xFFFFFFFFu;
@@ -6108,6 +6127,9 @@ bool SfRuntime::run_verify_forward(
                         all_chains && !all_inplace_mode0
                     );
                 }
+#ifdef SF_VERIFY_PROBE
+                trace.stage(l, lw.gdn_ord, true, sc.hc_inj_w);
+#endif
                 if (!fuse_hc) {
                     buffer_barrier(enc);
                     encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, total_M, 0xFFFFFFFFu);
@@ -6118,6 +6140,9 @@ bool SfRuntime::run_verify_forward(
                 encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.mlp_hc, sc.x_mixed, sc.hc_inj_w, total_M, true, 0xFFFFFFFFu, fuse_hc, fuse_hc);
                 buffer_barrier(enc);
                 encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, lw.moe, sc.branch_out, total_M);
+#ifdef SF_VERIFY_PROBE
+                trace.stage(l, lw.gdn_ord, false, sc.hc_inj_w);
+#endif
                 if (!fuse_hc || l + 1 == kPleLayerIdx) {
                     buffer_barrier(enc);
                     encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, total_M);
@@ -6168,6 +6193,9 @@ bool SfRuntime::run_verify_forward(
             return false;
         }
 
+#ifdef SF_VERIFY_PROBE
+        trace.report();
+#endif
         stats_.max_verify_slots = std::max<uint64_t>(stats_.max_verify_slots, tasks.size());
         stats_.max_verify_rows = std::max<uint64_t>(stats_.max_verify_rows, total_M);
         out_batch->verify_gpu_ms = gpu_ms;
@@ -6210,6 +6238,15 @@ bool SfRuntime::run_verify_forward(
                 }
             }
 
+#ifdef SF_VERIFY_PROBE
+            // Standalone diagnostic only. Observe the actual accepted path and
+            // native greedy scores before the draft pass reuses this scratch.
+            if (pc.single_bf16 && fast_zero_logits && !any_gpu_gumbel) {
+                extern void observe_verify(const spec::SpecTreePlan&, const std::vector<int32_t>&,
+                                           const SfScratchArena&, const SfWeightTensor&);
+                observe_verify(t.plan, win_vec, sc, weights_.lm_head);
+            }
+#endif
             if (all_inplace_mode0) {
                 // `in_place_single` already committed GDN S, GDN conv, PLE conv, QSA KV & DFlash2 ctx!
                 sl.last_h8192.resize(kHcHiddenSize);
