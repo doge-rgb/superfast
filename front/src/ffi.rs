@@ -1,5 +1,6 @@
 //! Zero-dependency POSIX `dlopen`/`dlsym` FFI bindings to `include/sf_abi.h` (ABI v1).
 
+use crate::api::ReasoningEffort;
 use crate::tools::{ChatTurn, Tools};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
@@ -424,11 +425,11 @@ pub struct EngineInitOptions {
 }
 
 // Keep only one long chat tokenization. Compare the original role/content
-// bytes as well as thinking mode and cache namespace on every hit.
+// bytes as well as reasoning effort and cache namespace on every hit.
 struct ChatEncoding {
     tools: Tools,
     turns: Vec<ChatTurn>,
-    thinking: bool,
+    effort: ReasoningEffort,
     salt: u64,
     tokens: Vec<i32>,
 }
@@ -690,7 +691,7 @@ impl LoadedEngine {
         &self,
         turns: &[ChatTurn],
         tools: &Tools,
-        thinking: bool,
+        effort: ReasoningEffort,
         salt: u64,
         flags: u32,
     ) -> Result<Vec<i32>, String> {
@@ -700,13 +701,13 @@ impl LoadedEngine {
             || !(8192..=2_097_152).contains(&bytes)
             || turns.len() > 256
         {
-            return tools.encode(self, turns, thinking);
+            return tools.encode(self, turns, effort);
         }
         {
             let last = self.last_chat.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(chat) = last.as_ref() {
                 if chat.salt == salt
-                    && chat.thinking == thinking
+                    && chat.effort == effort
                     && chat.turns == turns
                     && chat.tools == *tools
                 {
@@ -714,12 +715,12 @@ impl LoadedEngine {
                 }
             }
         }
-        let tokens = tools.encode(self, turns, thinking)?;
+        let tokens = tools.encode(self, turns, effort)?;
         if tokens.len() <= self.info.max_model_len as usize {
             let entry = ChatEncoding {
                 tools: tools.clone(),
                 turns: turns.to_vec(),
-                thinking,
+                effort,
                 salt,
                 tokens: tokens.clone(),
             };

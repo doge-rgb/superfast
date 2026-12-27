@@ -114,7 +114,7 @@ static void sweep(const char* pack, bool compressed, bool timing, std::vector<Re
             record(std::move(draft), "MTP and DFlash tree");
         }
 
-        auto verify = [&](int rows, int streams, bool sample) {
+        auto verify = [&](int rows, int streams, bool sample, int k = -1, int second_k = -1) {
             std::vector<SfSlotVerifyTask> batch(streams);
             for (int i = 0; i < streams; ++i) {
                 auto& task = batch[i];
@@ -123,6 +123,11 @@ static void sweep(const char* pack, bool compressed, bool timing, std::vector<Re
                 task.in_place_single = streams > 2 && rows == streams;
                 task.need_full_logits = streams == 2 ? sample != (i == 1) : sample;
                 s.sample_params = {0xacab123456ULL + i, task.need_full_logits ? 0.85f : 0.f, 1.f, 0};
+                if (k >= 0) {
+                    task.need_full_logits = !i || second_k >= 0;
+                    s.sample_params = {0xacab123456ULL + i, task.need_full_logits ? 0.6f : 0.f,
+                                       0.95f, i ? second_k : k};
+                }
                 auto& plan = task.plan;
                 plan.init_root(852 + i, s.committed_len, s.ple_hist.prev1, s.ple_hist.prev2);
                 const int count = (rows + i) / streams;
@@ -133,7 +138,19 @@ static void sweep(const char* pack, bool compressed, bool timing, std::vector<Re
             }
             SfBatchVerifyOutput out;
             check(runtime.run_verify_forward(batch, &out, &error), error);
-            if (timing && streams <= 2) {
+            if (k >= 0) {
+                // The full logits are still on device for the arbitrary-P fallback.
+                // Check every sibling independently at its actual Philox position.
+                const float* row = runtime.ctx().scratch().logits_f32.as<float>();
+                for (int i = 0; i < streams; ++i) {
+                    const auto& plan = batch[i].plan;
+                    for (size_t j = 0; j < plan.nodes.size(); ++j, row += kVocabSize) {
+                        auto pos = plan.base_pos + plan.nodes[j].depth;
+                        check(out.target_winners[i][j] == spec::sample_token_exact(row, kVocabSize,
+                              pos, slots[i].sample_params), "filtered verify winner mismatch");
+                    }
+                }
+            } else if (timing && streams <= 2) {
                 // Warm the pipelines above, then repeat without committing
                 // any rows. The next run uses the same prefix and plan.
                 double ms[5];
@@ -157,6 +174,10 @@ static void sweep(const char* pack, bool compressed, bool timing, std::vector<Re
         for (bool sample : {false, true})
             for (int rows = 1; rows <= 48; ++rows) verify(rows, 1, sample);
         for (int rows : {2, 4, 5, 6, 7, 8, 10, 12, 15, 16, 24, 31, 40, 48}) verify(rows, 2, true);
+        if (!timing) {
+            for (int rows = 1; rows <= 48; ++rows) verify(rows, 1, true, 20);
+            for (int k : {-1, 0, 1, 2, 20, 64, 65}) verify(11, 2, true, 7, k);
+        }
         // Independent roots use direct MoE beyond the speculative crossover.
         // Run after the fixed plans because each in-place step advances state.
         for (int i = 2; i < 8; ++i) {
@@ -169,7 +190,18 @@ static void sweep(const char* pack, bool compressed, bool timing, std::vector<Re
             for (int j = 0; j < s.prompt_len; ++j) s.tokens.push_back(600 + i * 53 + j);
             runtime.ctx().mark_slot_needs_zero(i);
             SfPrefillResult out;
-            check(runtime.run_prefill_chunk(s, s.tokens.data(), s.prompt_len, {}, true, false, &out, &error), error);
+            s.hybrid_mtp_len = -1;
+            s.sample_params = {0x13572468ULL + i, 0.6f, 0.95f, i == 2 ? 64 : 20};
+            check(runtime.run_prefill_chunk(s, s.tokens.data(), s.prompt_len, {}, true, true, &out, &error), error);
+            const int expected = spec::sample_token_exact(runtime.ctx().scratch().logits_f32.as<float>(),
+                kVocabSize, s.prompt_len - 1, s.sample_params);
+            check(out.greedy_token == expected, "filtered prefill winner mismatch");
+            state::SfRecurrentSnapshot snap;
+            snap.seq_len = s.prompt_len;
+            snap.last_x_mixed_2048.assign(out.last_x_mixed_2048.begin(), out.last_x_mixed_2048.end());
+            check(runtime.sample_cached_prompt(snap, s.sample_params, out, &error), error);
+            check(out.greedy_token == expected, "filtered prefix hit winner mismatch");
+            record({{expected}, {}}, "filtered prefill");
         }
         for (int streams : {5, 6, 7, 8}) {
             verify(streams, streams, false);

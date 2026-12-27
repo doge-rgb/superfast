@@ -112,6 +112,54 @@ struct SampleParams {
     int32_t  top_k       = 0; // <= 0 disables top_k
 };
 
+// Metal returns sanitized FP32 logits and original vocabulary IDs, ordered by
+// descending logit then ascending ID. Nucleus accumulation must use that same
+// order and precision on both paths. Philox is keyed by ID, never shortlist rank.
+struct TokenLogit { float logit; int32_t id; };
+static_assert(sizeof(TokenLogit) == 8);
+
+template<class CandidateAt>
+inline int32_t sample_filtered_exact(int32_t limit, uint64_t seq_pos,
+                                     const SampleParams& params, CandidateAt at) {
+    if (limit == 1) return at(0).id;
+    const double inv_temp = 1.0 / static_cast<double>(params.temperature);
+    if (params.top_p > 0.0f && params.top_p < 1.0f) {
+        const double max_l = static_cast<double>(at(0).logit) * inv_temp;
+        std::array<double, 64> small;
+        std::vector<double> large;
+        if (limit > int(small.size())) large.resize(limit);
+        double* probs = large.empty() ? small.data() : large.data();
+        double sum_p = 0.0;
+        for (int32_t j = 0; j < limit; ++j) {
+            const double p = std::exp(static_cast<double>(at(j).logit) * inv_temp - max_l);
+            probs[j] = p;
+            sum_p += p;
+        }
+        const double thresh = static_cast<double>(params.top_p) * sum_p;
+        double cum = 0.0;
+        int32_t cut = 1;
+        for (int32_t j = 0; j < limit; ++j) {
+            cum += probs[static_cast<size_t>(j)];
+            cut = j + 1;
+            if (cum >= thresh) break;
+        }
+        limit = cut;
+    }
+
+    int32_t best_id = at(0).id;
+    double best_score = -std::numeric_limits<double>::infinity();
+    for (int32_t j = 0; j < limit; ++j) {
+        const auto [logit, id] = at(j);
+        const double s = static_cast<double>(logit) * inv_temp +
+                         Philox4x32::gumbel_f64(params.seed, seq_pos, static_cast<uint32_t>(id));
+        if (s > best_score || (s == best_score && id < best_id)) {
+            best_score = s;
+            best_id = id;
+        }
+    }
+    return best_id;
+}
+
 inline int32_t sample_token_exact(
     const float* logits,
     int32_t vocab_size,
@@ -205,38 +253,9 @@ inline int32_t sample_token_exact(
         }
     }
 
-    if (nucleus) {
-        const double max_l = static_cast<double>(safe_logit(logits[idx[0]])) * inv_temp;
-        std::vector<double> probs(static_cast<size_t>(limit));
-        double sum_p = 0.0;
-        for (int32_t j = 0; j < limit; ++j) {
-            const double p = std::exp(static_cast<double>(safe_logit(logits[idx[j]])) * inv_temp - max_l);
-            probs[j] = p;
-            sum_p += p;
-        }
-        const double thresh = static_cast<double>(params.top_p) * sum_p;
-        double cum = 0.0;
-        int32_t cut = 1;
-        for (int32_t j = 0; j < limit; ++j) {
-            cum += probs[static_cast<size_t>(j)];
-            cut = j + 1;
-            if (cum >= thresh) break;
-        }
-        limit = cut;
-    }
-
-    int32_t best_id = idx[0];
-    double best_score = -std::numeric_limits<double>::infinity();
-    for (int32_t j = 0; j < limit; ++j) {
-        const int32_t id = idx[static_cast<size_t>(j)];
-        const double s = static_cast<double>(safe_logit(logits[id])) * inv_temp +
-                         Philox4x32::gumbel_f64(params.seed, seq_pos, static_cast<uint32_t>(id));
-        if (s > best_score || (s == best_score && id < best_id)) {
-            best_score = s;
-            best_id = id;
-        }
-    }
-    return best_id;
+    return sample_filtered_exact(limit, seq_pos, params, [&](int32_t j) {
+        return TokenLogit{safe_logit(logits[idx[j]]), idx[j]};
+    });
 }
 
 // ============================================================================

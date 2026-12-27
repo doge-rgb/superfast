@@ -599,94 +599,88 @@ fn handle_detokenize(
     Ok(false)
 }
 
-/// Resolves Qwen4 `enable_thinking` flag across OpenAI, vLLM, oMLX, llama.cpp (`bench.py`), and Anthropic schemas:
-/// - Default is OFF (`false` -> `0`) whenever omitted, `false`, `"off"`, `"none"`, `"disabled"`, or `budget_tokens == 0`.
-/// - Enabled (`true` -> `1`) when `enable_thinking == true`, `thinking == true` / `{"type":"enabled"|"adaptive"}`,
-///   or effort (`output_config.effort`, `effort`, `reasoning_effort`, `reasoning.effort`) is
-///   `"minimal"|"low"|"medium"|"high"|"xhigh"|"extra"|"max"|"ultracode"` without `thinking.type == "disabled"`.
-fn resolve_enable_thinking(root: &JsonVal) -> bool {
-    let budget_zero = root
-        .get("reasoning_budget_tokens")
-        .and_then(|v| v.as_i64())
-        .map_or(false, |b| b <= 0)
-        || root
-            .get("chat_template_kwargs")
-            .and_then(|k| k.get("reasoning_budget_tokens"))
-            .and_then(|v| v.as_i64())
-            .map_or(false, |b| b <= 0)
-        || root
-            .get("thinking")
-            .and_then(|t| t.get("budget_tokens"))
-            .and_then(|v| v.as_i64())
-            .map_or(false, |b| b <= 0);
-    if budget_zero {
-        return false;
+/// Qwen4 has four distinct headers. Medium and high use the same header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReasoningEffort {
+    Off,
+    Low,
+    High,
+    XHigh,
+}
+
+impl ReasoningEffort {
+    pub(crate) fn enabled(self) -> bool {
+        self != Self::Off
     }
 
-    // Explicit `enable_thinking` inside `chat_template_kwargs` or top-level
-    if let Some(b) = root
-        .get("chat_template_kwargs")
-        .and_then(|k| k.get("enable_thinking"))
-        .and_then(|v| v.as_bool())
-    {
-        return b;
-    }
-    if let Some(b) = root.get("enable_thinking").and_then(|v| v.as_bool()) {
-        return b;
-    }
-
-    // Extract effort across Anthropic (`output_config.effort` / `effort`) and OpenAI (`reasoning_effort` / `reasoning.effort`)
-    let effort = root
-        .get("output_config")
-        .and_then(|o| o.get("effort"))
-        .and_then(|v| v.as_str())
-        .or_else(|| root.get("effort").and_then(|v| v.as_str()))
-        .or_else(|| root.get("reasoning_effort").and_then(|v| v.as_str()))
-        .or_else(|| {
-            root.get("chat_template_kwargs")
-                .and_then(|k| k.get("reasoning_effort"))
-                .and_then(|v| v.as_str())
-        })
-        .or_else(|| {
-            root.get("reasoning")
-                .and_then(|r| r.get("effort"))
-                .and_then(|v| v.as_str())
-        });
-    let effort_state = effort.map(|eff| {
-        let low = eff.trim().to_ascii_lowercase();
-        !matches!(low.as_str(), "" | "none" | "off" | "false" | "disabled" | "0")
-            && matches!(
-                low.as_str(),
-                "minimal" | "low" | "medium" | "high" | "xhigh" | "extra" | "max" | "ultracode"
-            )
-    });
-
-    // Anthropic / Kimi / DeepSeek `thinking` field
-    if let Some(th) = root.get("thinking") {
-        match th {
-            JsonVal::Bool(b) => return *b,
-            JsonVal::Str(s) => {
-                let low = s.trim().to_ascii_lowercase();
-                return !matches!(low.as_str(), "off" | "false" | "disabled" | "none" | "0");
-            }
-            JsonVal::Obj(_) => {
-                if let Some(t) = th.get("type").and_then(|v| v.as_str()) {
-                    if t.eq_ignore_ascii_case("disabled") || t.eq_ignore_ascii_case("off") {
-                        return false;
-                    }
-                    if t.eq_ignore_ascii_case("enabled") {
-                        return true;
-                    }
-                    if t.eq_ignore_ascii_case("adaptive") {
-                        return effort_state.unwrap_or(true);
-                    }
-                }
-            }
-            _ => {}
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
         }
     }
 
-    effort_state.unwrap_or(false)
+    fn parse(value: &JsonVal) -> Option<Self> {
+        match value {
+            JsonVal::Bool(false) => Some(Self::Off),
+            JsonVal::Bool(true) => Some(Self::High),
+            JsonVal::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "off" | "none" | "disabled" | "false" | "0" => Some(Self::Off),
+                "minimal" | "low" => Some(Self::Low),
+                "medium" | "high" | "enabled" | "adaptive" | "true" | "1" => Some(Self::High),
+                "extra" | "max" | "ultracode" | "xhigh" => Some(Self::XHigh),
+                _ => None,
+            },
+            _ => match value.as_i64() {
+                Some(0) => Some(Self::Off),
+                Some(1) => Some(Self::High),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn resolve(root: &JsonVal) -> Self {
+        let kwargs = root.get("chat_template_kwargs");
+        let thinking = root.get("thinking");
+        let reasoning = root.get("reasoning");
+        let budgets = [
+            root.get("reasoning_budget_tokens"),
+            root.get("budget_tokens"),
+            kwargs.and_then(|k| k.get("reasoning_budget_tokens")),
+            thinking.and_then(|t| t.get("budget_tokens")),
+            reasoning.and_then(|r| r.get("budget_tokens")),
+        ];
+        if budgets
+            .into_iter()
+            .flatten()
+            .any(|b| b.as_f64().is_some_and(|n| n <= 0.0))
+        {
+            return Self::Off;
+        }
+
+        // Explicit disables take priority. Otherwise an effort beats a generic
+        // enable switch, including Anthropic adaptive thinking.
+        let settings = [
+            root.get("output_config").and_then(|o| o.get("effort")),
+            root.get("effort"),
+            root.get("reasoning_effort"),
+            kwargs.and_then(|k| k.get("reasoning_effort")),
+            reasoning.and_then(|r| r.get("effort")),
+            thinking.map(|t| t.get("type").unwrap_or(t)),
+            kwargs.and_then(|k| k.get("enable_thinking")),
+            root.get("enable_thinking"),
+        ];
+        let mut selected = None;
+        for effort in settings.into_iter().flatten().filter_map(Self::parse) {
+            if effort == Self::Off {
+                return Self::Off;
+            }
+            selected.get_or_insert(effort);
+        }
+        selected.unwrap_or(Self::Off)
+    }
 }
 
 fn parse_stop_sequences(root: &JsonVal, field: &str) -> Vec<String> {
@@ -732,8 +726,51 @@ struct CommonSampling {
     cache_salt_hash: u64,
     flags: u32,
     spec_mode_override: u32,
-    enable_thinking: bool,
+    effort: ReasoningEffort,
     ignore_eos: bool,
+}
+
+fn parse_sampling_controls(
+    root: &JsonVal,
+    default_temperature: f32,
+) -> Result<(f32, f32, i32), String> {
+    let temperature = match root.get("temperature") {
+        None | Some(JsonVal::Null) => default_temperature,
+        Some(v) => {
+            let f = v
+                .as_f64()
+                .ok_or_else(|| "temperature must be a finite number".to_string())?;
+            if f < 0.0 || !f.is_finite() {
+                return Err("temperature must be >= 0.0".to_string());
+            }
+            f as f32
+        }
+    };
+
+    let top_p = match root.get("top_p") {
+        None | Some(JsonVal::Null) if temperature > 0.0 => 0.95,
+        None | Some(JsonVal::Null) => 1.0,
+        Some(v) => {
+            let f = v
+                .as_f64()
+                .ok_or_else(|| "top_p must be a finite number".to_string())?;
+            if f <= 0.0 || f > 1.0 {
+                return Err("top_p must be in (0.0, 1.0]".to_string());
+            }
+            f as f32
+        }
+    };
+
+    let top_k = match root.get("top_k") {
+        None | Some(JsonVal::Null) if temperature > 0.0 => 20,
+        None | Some(JsonVal::Null) => 0,
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| "top_k must be an integer".to_string())?
+            .clamp(0, i32::MAX as i64) as i32,
+    };
+
+    Ok((temperature, top_p, top_k))
 }
 
 fn parse_common_sampling(
@@ -761,39 +798,7 @@ fn parse_common_sampling(
         }
     };
 
-    let temperature = match root.get("temperature") {
-        None | Some(JsonVal::Null) => ctx.default_temperature,
-        Some(v) => {
-            let f = v
-                .as_f64()
-                .ok_or_else(|| "temperature must be a finite number".to_string())?;
-            if f < 0.0 || !f.is_finite() {
-                return Err("temperature must be >= 0.0".to_string());
-            }
-            f as f32
-        }
-    };
-
-    let top_p = match root.get("top_p") {
-        None | Some(JsonVal::Null) => 1.0f32,
-        Some(v) => {
-            let f = v
-                .as_f64()
-                .ok_or_else(|| "top_p must be a finite number".to_string())?;
-            if f <= 0.0 || f > 1.0 {
-                return Err("top_p must be in (0.0, 1.0]".to_string());
-            }
-            f as f32
-        }
-    };
-
-    let top_k = match root.get("top_k") {
-        None | Some(JsonVal::Null) => 0,
-        Some(v) => v
-            .as_i64()
-            .ok_or_else(|| "top_k must be an integer".to_string())?
-            .clamp(-1, i32::MAX as i64) as i32,
-    };
+    let (temperature, top_p, top_k) = parse_sampling_controls(root, ctx.default_temperature)?;
 
     let seed = match root.get("seed") {
         None | Some(JsonVal::Null) => NEXT_SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed),
@@ -813,7 +818,7 @@ fn parse_common_sampling(
         _ => 0,
     };
 
-    let enable_thinking = resolve_enable_thinking(root);
+    let effort = ReasoningEffort::resolve(root);
     let ignore_eos = root
         .get("ignore_eos")
         .and_then(|v| v.as_bool())
@@ -832,7 +837,7 @@ fn parse_common_sampling(
         .unwrap_or(false);
 
     let mut flags: u32 = 0;
-    if enable_thinking {
+    if effort.enabled() {
         flags |= SF_REQ_FLAG_ENABLE_THINKING;
     }
     if ignore_eos {
@@ -859,7 +864,7 @@ fn parse_common_sampling(
         cache_salt_hash,
         flags,
         spec_mode_override,
-        enable_thinking,
+        effort,
         ignore_eos,
     })
 }
@@ -950,7 +955,7 @@ fn handle_openai_chat_completions(
     let prompt_tokens = match ctx.handle.engine().encode_request(
         &turns,
         &tools,
-        sampling.enable_thinking,
+        sampling.effort,
         sampling.cache_salt_hash,
         sampling.flags,
     ) {
@@ -1024,7 +1029,7 @@ fn handle_openai_chat_completions(
 
     let mut assembler = TokenTextAssembler::new(
         ctx.handle.engine(),
-        sampling.enable_thinking,
+        sampling.effort.enabled(),
         sampling.ignore_eos,
         stop_sequences,
         tools.enabled(),
@@ -1374,7 +1379,7 @@ fn handle_openai_responses(
     let prompt_tokens = match ctx.handle.engine().encode_request(
         &turns,
         &tools,
-        sampling.enable_thinking,
+        sampling.effort,
         sampling.cache_salt_hash,
         sampling.flags,
     ) {
@@ -1443,7 +1448,7 @@ fn handle_openai_responses(
 
     let mut assembler = TokenTextAssembler::new(
         ctx.handle.engine(),
-        sampling.enable_thinking,
+        sampling.effort.enabled(),
         sampling.ignore_eos,
         Vec::new(),
         tools.enabled(),
@@ -1638,8 +1643,8 @@ fn handle_anthropic_count_tokens(
             return Ok(false);
         }
     };
-    let enable_thinking = resolve_enable_thinking(&root);
-    match Tools::new(&root).encode(ctx.handle.engine(), &turns, enable_thinking) {
+    let effort = ReasoningEffort::resolve(&root);
+    match Tools::new(&root).encode(ctx.handle.engine(), &turns, effort) {
         Ok(toks) => {
             let body = format!("{{\"input_tokens\":{}}}", toks.len());
             write_json_response(stream, "200 OK", &body, req.keep_alive)?;
@@ -1704,7 +1709,7 @@ fn handle_anthropic_messages(
     let prompt_tokens = match ctx.handle.engine().encode_request(
         &turns,
         &tools,
-        sampling.enable_thinking,
+        sampling.effort,
         sampling.cache_salt_hash,
         sampling.flags,
     ) {
@@ -1772,7 +1777,7 @@ fn handle_anthropic_messages(
 
     let mut assembler = TokenTextAssembler::new(
         ctx.handle.engine(),
-        sampling.enable_thinking,
+        sampling.effort.enabled(),
         sampling.ignore_eos,
         stop_sequences,
         tools.enabled(),
@@ -2002,4 +2007,58 @@ fn handle_anthropic_messages(
     sse.send_event("message_stop", "{\"type\":\"message_stop\"}")?;
     sse.finish()?;
     Ok(!req.http_11)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampling_defaults_and_explicit_overrides() {
+        let parse = |body: &str| {
+            parse_sampling_controls(&JsonVal::parse(body).unwrap(), crate::DEFAULT_TEMPERATURE)
+                .unwrap()
+        };
+        assert_eq!(parse("{}"), (0.6, 0.95, 20));
+        assert_eq!(
+            parse(r#"{"temperature":null,"top_p":null,"top_k":null}"#),
+            (0.6, 0.95, 20)
+        );
+        assert_eq!(parse(r#"{"temperature":1}"#), (1.0, 0.95, 20));
+        assert_eq!(parse(r#"{"temperature":0}"#), (0.0, 1.0, 0));
+        assert_eq!(parse(r#"{"top_k":0,"top_p":1}"#), (0.6, 1.0, 0));
+        assert_eq!(parse(r#"{"top_k":-1}"#), (0.6, 0.95, 0));
+        assert_eq!(parse(r#"{"top_p":1}"#), (0.6, 1.0, 20));
+        assert_eq!(parse(r#"{"top_k":64,"top_p":0.8}"#), (0.6, 0.8, 64));
+        let empty = JsonVal::parse("{}").unwrap();
+        assert_eq!(parse_sampling_controls(&empty, 0.0).unwrap(), (0.0, 1.0, 0));
+    }
+
+    #[test]
+    fn effort_aliases_and_disable_precedence() {
+        use ReasoningEffort::*;
+        for (body, expected) in [
+            ("{}", Off),
+            (r#"{"reasoning_effort":"minimal"}"#, Low),
+            (r#"{"reasoning":{"effort":"ultracode"}}"#, XHigh),
+            (r#"{"effort":"extra","enable_thinking":true}"#, XHigh),
+            (
+                r#"{"chat_template_kwargs":{"reasoning_effort":"low"}}"#,
+                Low,
+            ),
+            (r#"{"thinking":{"type":"adaptive"}}"#, High),
+            (r#"{"thinking":{"type":"enabled"}}"#, High),
+            (r#"{"thinking":{"type":"enabled"},"effort":"none"}"#, Off),
+            (r#"{"thinking":false,"effort":"max"}"#, Off),
+            (r#"{"thinking":0,"effort":"low"}"#, Off),
+            (r#"{"thinking":{"budget_tokens":0},"effort":"xhigh"}"#, Off),
+            (
+                r#"{"reasoning_budget_tokens":-1,"enable_thinking":true}"#,
+                Off,
+            ),
+        ] {
+            let root = JsonVal::parse(body).unwrap();
+            assert_eq!(ReasoningEffort::resolve(&root), expected, "{body}");
+        }
+    }
 }

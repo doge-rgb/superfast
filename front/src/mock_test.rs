@@ -11,11 +11,12 @@
 //!   6. `C=64` simultaneous streaming HTTP connections with multi-token speculative step bursts!
 //!   7. Native Qwen4 tool calls and results across all three APIs, including split XML tags
 
-use crate::api::{handle_connection, ServerContext};
+use crate::api::{handle_connection, ReasoningEffort, ServerContext};
 use crate::engine_loop::RunningEngine;
 use crate::ffi::{self, EngineInitOptions, LoadedEngine, SF_SPEC_DFLASH2_TREE};
 use crate::http::serve_listener;
 use crate::json::JsonVal;
+use crate::tools::{ChatTurn, Tools};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -745,6 +746,44 @@ pub fn run_mock_self_test() -> Result<(), String> {
     res
 }
 
+fn check_effort_headers(engine: &LoadedEngine) -> Result<(), String> {
+    // Repeat the same long prompt so a cache keyed by just "thinking on"
+    // would incorrectly reuse the low header for high and max.
+    let turns = [ChatTurn::new("user", "x".repeat(8192))];
+    let tool = JsonVal::parse(r#"{"tools":[{"name":"Ping","input_schema":{"type":"object"}}]}"#)?;
+    for tools in [Tools::default(), Tools::new(&tool)] {
+        for (client, native) in [
+            ("off", "off"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("max", "xhigh"),
+        ] {
+            let root = JsonVal::parse(&format!(
+                r#"{{"thinking":{{"type":"adaptive"}},"output_config":{{"effort":"{client}"}}}}"#
+            ))?;
+            let effort = ReasoningEffort::resolve(&root);
+            assert_eq!(effort.enabled(), native != "off");
+            let ids = engine.encode_request(&turns, &tools, effort, 0, 0)?;
+            if !tools.enabled() && matches!(native, "off" | "high") {
+                assert_eq!(ids, engine.encode_chat(&turns, native == "high")?);
+                continue;
+            }
+            let mut prefix = vec![ffi::QWEN4_TOK_IM_START];
+            prefix
+                .extend(engine.ordinary(&format!("system\nReasoning effort is set to {native}."))?);
+            assert!(ids.starts_with(&prefix), "incorrect header for {client}");
+            let end = if native == "off" {
+                ffi::QWEN4_TOK_THINK_END
+            } else {
+                ffi::QWEN4_TOK_THINK_START
+            };
+            assert_eq!(ids.last(), Some(&end));
+        }
+    }
+    Ok(())
+}
+
 fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     let opts = EngineInitOptions {
         lib_path: dylib_path.to_string_lossy().into_owned(),
@@ -768,13 +807,14 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     let loaded = Arc::new(LoadedEngine::load(&opts)?);
     assert_eq!(loaded.info().abi_version, ffi::SF_ABI_VERSION);
     assert_eq!(loaded.info().vocab_size, 248_320);
+    check_effort_headers(&loaded)?;
 
     let mut running = RunningEngine::start(loaded);
     let ctx = Arc::new(ServerContext::new(
         Arc::clone(&running.handle),
         None,
         &opts.model_path,
-        1.0,
+        crate::DEFAULT_TEMPERATURE,
     ));
 
     let listener =
@@ -972,8 +1012,14 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
         ),
     );
     assert_eq!(ce, 200);
-    assert!(be.contains("\"type\":\"thinking_delta\""), "adaptive xhigh effort should emit thinking_delta: {be}");
-    assert!(be.contains("\"type\":\"signature_delta\""), "thinking block should emit signature_delta: {be}");
+    assert!(
+        be.contains("\"type\":\"thinking_delta\""),
+        "adaptive xhigh effort should emit thinking_delta: {be}"
+    );
+    assert!(
+        be.contains("\"type\":\"signature_delta\""),
+        "thinking block should emit signature_delta: {be}"
+    );
 
     // Verify `thinking.type = "disabled"` overrides effort and suppresses thinking blocks
     let (cd, bd) = raw_http_call(
@@ -985,7 +1031,10 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
         ),
     );
     assert_eq!(cd, 200);
-    assert!(!bd.contains("\"type\":\"thinking\""), "disabled thinking must omit thinking block: {bd}");
+    assert!(
+        !bd.contains("\"type\":\"thinking\""),
+        "disabled thinking must omit thinking block: {bd}"
+    );
 
     // Verify Claude Desktop `claude-opus-5-5` Max effort with oversized `max_tokens: 1048576` + large system prompt
     // clamps `max_tokens` to remaining context (`1048576 - 64 - prompt_len`) instead of rejecting with 529!
@@ -997,8 +1046,14 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
           \"messages\":[{{\"role\":\"user\",\"content\":\"你好\"}}]}}"
     );
     let (cm, bm) = raw_http_call(port, "POST", "/v1/messages", Some(&max_payload));
-    assert_eq!(cm, 200, "128k max_tokens + system prompt must clamp and succeed, not 529: {bm}");
-    assert!(bm.contains("\"type\":\"thinking_delta\""), "Max effort must stream thinking_delta: {bm}");
+    assert_eq!(
+        cm, 200,
+        "128k max_tokens + system prompt must clamp and succeed, not 529: {bm}"
+    );
+    assert!(
+        bm.contains("\"type\":\"thinking_delta\""),
+        "Max effort must stream thinking_delta: {bm}"
+    );
 
     test_tool_roundtrips(port)?;
 

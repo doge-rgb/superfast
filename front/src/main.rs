@@ -20,6 +20,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+const DEFAULT_TEMPERATURE: f32 = 0.6;
+
 struct CliArgs {
     opts: EngineInitOptions,
     host: String,
@@ -49,7 +51,7 @@ fn print_usage(prog: &str) {
            --prefill-chunk-size <TOKENS> Prefill chunk (auto: 16384 at 512 GiB or more, else 4096)\n\
            --spec-mode <MODE>            dflash2-tree | dflash2 | mtp | none (default: dflash2-tree)\n\
            --max-verify-rows <N>         Max speculative/copy verify rows at C=1 (default: 32)\n\
-           --default-temperature <FLOAT> Default sampling temperature when omitted (default: 1.0)\n\
+           --default-temperature <FLOAT> Default sampling temperature when omitted (default: {DEFAULT_TEMPERATURE})\n\
            --no-sam-copy                 Disable O(1) Baker Skeleton SAM & Copy drafters\n\
            --no-radix-cache              Disable Radix prefix cache (QSA + GDN S checkpoints)\n\
            --no-drafter-q4               Keep DFlash2 linear weights in BF16 instead of Q4_G64\n\
@@ -98,7 +100,7 @@ fn parse_cli() -> Result<CliArgs, String> {
     let mut enable_sam_and_copy = true;
     let mut quantize_drafter_q4 = true;
     let mut gdn_state_bf16_ckpt = true;
-    let mut default_temperature: f32 = 1.0;
+    let mut default_temperature = DEFAULT_TEMPERATURE;
     let mut mock_test = false;
 
     let mut i = 1;

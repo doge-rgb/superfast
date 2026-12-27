@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 
 #include "sf_config.h"
+#include "sf_spec.hpp"
 #include "sf_pack.h"
 #include "sf_common.h"
 
@@ -236,6 +237,68 @@ kernel void test_expert_unpack(device const uchar* packed [[buffer(0)]],
             if (ptr) return [dev newBufferWithBytes:ptr length:sz options:MTLResourceStorageModeShared];
             return [dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
         };
+
+        // A readout can have ties across reduction blocks, 0/-0, denormals
+        // and non-finite logits. Compare full ordered lists, not just argmax.
+        {
+            using namespace sf::spec;
+            constexpr uint32_t V = sf::kVocabSize, M = 5;
+            auto pso = getPSO(libQmm, "sf_lm_topk_reduce");
+            auto logits = mkBuf(nullptr, M * V * sizeof(float));
+            float* x = static_cast<float*>(logits.contents);
+            SplitMix64 bits(0xdec0deULL);
+            for (uint32_t i = 0; i < V; ++i) {
+                x[i] = float(int(bits.next() % 123456) - 70000) / 5000.f;
+                x[V+i] = i % 513 == 0 ? 1.f : -1.f;
+                x[2*V+i] = i % 2 ? 0.f : -0.f;
+                x[3*V+i] = i % 3 ? NAN : INFINITY;
+                x[4*V+i] = -float(i % 7919 + 1);
+            }
+            x[2*V+V-1] = std::numeric_limits<float>::denorm_min();
+            x[4*V-1] = -INFINITY;
+            x[5*V-1] = -0.001f;
+            auto a = mkBuf(nullptr, M * (V / 512) * 64 * sizeof(TokenLogit));
+            auto b = mkBuf(nullptr, a.length);
+            for (uint32_t k : {1, 2, 7, 20, 31, 32, 33, 63, 64}) {
+                auto cb = [queue commandBuffer];
+                auto enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:logits offset:0 atIndex:0];
+                uint32_t width = V;
+                do {
+                    const uint32_t groups = (width + 511) / 512;
+                    const uint32_t cfg[] = {width, k, width == V, 0};
+                    [enc setBuffer:a offset:0 atIndex:1];
+                    [enc setBuffer:b offset:0 atIndex:2];
+                    [enc setBytes:cfg length:sizeof(cfg) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(groups, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    std::swap(a, b);
+                    width = groups * k;
+                } while (width > k);
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                assert(cb.status == MTLCommandBufferStatusCompleted);
+                for (uint32_t r = 0; r < M; ++r) {
+                    const float* row = x + r * V;
+                    const auto* got = static_cast<const TokenLogit*>(a.contents) + r * k;
+                    std::vector<int32_t> ids(V);
+                    std::iota(ids.begin(), ids.end(), 0);
+                    auto safe = [&](int i) { return std::isfinite(row[i]) ? row[i] : -INFINITY; };
+                    std::partial_sort(ids.begin(), ids.begin()+k, ids.end(), [&](int i, int j) {
+                        return safe(i) == safe(j) ? i < j : safe(i) > safe(j);
+                    });
+                    for (uint32_t j = 0; j < k; ++j)
+                        assert(got[j].id == ids[j] && got[j].logit == safe(ids[j]));
+                    for (float p : {0.001f, 0.5f, 0.95f, 1.f}) {
+                        SampleParams sp{bits.next(), 0.6f, p, int(k)};
+                        uint64_t pos = 1048500 + r;
+                        int expected = sample_token_exact(row, V, pos, sp);
+                        assert(expected == sample_filtered_exact(k, pos, sp, [got](int j) { return got[j]; }));
+                    }
+                }
+            }
+            std::puts("[PASS] GPU top-K lists and coupled top-P Philox match full vocabulary");
+        }
 
         SplitMix64 rng(0x53463431ULL);
         // Exercise every possible BF16 payload and an equal number of

@@ -52,7 +52,7 @@ struct SfLmGumbelRowHost {
 };
 static_assert(sizeof(SfLmGumbelRowHost) == 32, "SfLmGumbelRowHost ABI");
 
-inline bool needs_filtered_cpu_sampling(const sf::spec::SampleParams& sp) noexcept {
+inline bool needs_filtered_sampling(const sf::spec::SampleParams& sp) noexcept {
     if (!std::isfinite(sp.temperature) || sp.temperature <= 0.0f) return false;
     return (sp.top_p > 0.0f && sp.top_p < 1.0f) ||
            (sp.top_k > 0 && sp.top_k < sf::kVocabSize);
@@ -3272,6 +3272,7 @@ struct SfRuntime::PipelineCache {
     PsoRef lm_greedy_stage1       = nil;
     PsoRef lm_gumbel_stage1       = nil;
     PsoRef lm_greedy_reduce       = nil;
+    PsoRef lm_topk_reduce         = nil;
     PsoRef lm_greedy_topk         = nil;
     PsoRef lm_top16_stage1        = nil;
     PsoRef lm_top16_gumbel_stage1 = nil;
@@ -3899,6 +3900,7 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.lm_greedy_stage1       = fetch("sf_lm_head_greedy_stage1",     true);
     pc.lm_gumbel_stage1       = fetch("sf_lm_head_gumbel_stage1",     true);
     pc.lm_greedy_reduce       = fetch("sf_lm_head_greedy_reduce",     true);
+    pc.lm_topk_reduce         = fetch("sf_lm_topk_reduce",            true);
     pc.lm_greedy_topk         = fetch("sf_lm_head_greedy_topk",       true);
     pc.lm_top16_stage1        = fetch("sf_lm_head_top16_stage1",      true);
     pc.lm_top16_gumbel_stage1 = fetch("sf_lm_head_top16_gumbel_stage1", true);
@@ -5388,6 +5390,45 @@ static void encode_slot_zeros_compute_impl(
     [enc dispatchThreadgroups:MTLSizeMake(2048, n_zero, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+static uint32_t shortlist_size(const spec::SampleParams& sp) {
+    return sp.top_k > 0 && sp.top_k <= 64 && needs_filtered_sampling(sp) ? uint32_t(sp.top_k) : 0;
+}
+
+// QSA is finished. Borrow two halves of its split-KV scratch for intermediate
+// lists, then return only K pairs per row in the idle argmax workspace.
+template <typename PC>
+static void encode_shortlist(id<MTLComputeCommandEncoder> enc, const PC& pc,
+                             const SfScratchArena& sc, uint32_t rows, uint32_t k) {
+    constexpr uint32_t block = 512;
+    static_assert(((kVocabSize + block - 1) / block) * 64 * sizeof(spec::TokenLogit)
+                  <= 16 * kQsaNumQHeads * kQsaHeadDim * sizeof(float));
+    const uint64_t half_bytes = sc.qsa_split_kv.nbytes / 2;
+    auto input = sc.qsa_split_kv.subslice(half_bytes, half_bytes);
+    auto output = sc.qsa_split_kv.subslice(0, half_bytes);
+    [enc setComputePipelineState:pc.lm_topk_reduce];
+    bind_buf(enc, sc.logits_f32, pc.dummy_buf, 0);
+    uint32_t width = kVocabSize;
+    for (;;) {
+        const uint32_t groups = (width + block - 1) / block;
+        const uint32_t cfg[] = {width, k, width == kVocabSize, 0};
+        buffer_barrier(enc);
+        bind_buf(enc, input, pc.dummy_buf, 1);
+        bind_buf(enc, groups == 1 ? sc.greedy_Stage1_ids : output, pc.dummy_buf, 2);
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(groups, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        if (groups == 1) break;
+        width = groups * k;
+        std::swap(input, output);
+    }
+}
+
+static int32_t shortlist_winner(const SfScratchArena& sc, uint32_t row, uint32_t stride,
+                                 uint64_t pos, const spec::SampleParams& sp) {
+    const auto* pairs = sc.greedy_Stage1_ids.as<spec::TokenLogit>() + row * stride;
+    if (sp.temperature <= 0.f) return pairs[0].id; // greedy slot in a mixed batch
+    return spec::sample_filtered_exact(sp.top_k, pos, sp, [pairs](int j) { return pairs[j]; });
+}
+
 template <typename PC>
 static void encode_lm_head_impl(
     id<MTLComputeCommandEncoder> enc,
@@ -5398,11 +5439,13 @@ static void encode_lm_head_impl(
     uint32_t M,
     bool need_full_logits,
     bool need_top16,
-    bool use_gpu_gumbel = false
+    bool use_gpu_gumbel = false,
+    uint32_t shortlist = 0
 ) {
     buffer_barrier(enc);
     if (need_full_logits || need_top16 || M > sc.max_verify_m) {
         encode_qmm_impl(enc, pc, x_slice, lm_w, sc.logits_f32, M, kQmmFlagOutF32);
+        if (shortlist) encode_shortlist(enc, pc, sc, M, shortlist);
         if (need_top16) {
             buffer_barrier(enc);
             uint32_t vk[2] = {static_cast<uint32_t>(kVocabSize), 16u};
@@ -5664,7 +5707,7 @@ static void encode_mtp_forward_impl(
 static bool prepare_prompt_sampling(
     const SfScratchArena& sc, const spec::SampleParams& sp, int32_t length
 ) {
-    if (!(sp.temperature > 0.0f) || needs_filtered_cpu_sampling(sp)) return false;
+    if (!(sp.temperature > 0.0f) || needs_filtered_sampling(sp)) return false;
     sc.lm_gumbel_rows.as<SfLmGumbelRowHost>()[0] = SfLmGumbelRowHost{
         sp.seed, static_cast<uint64_t>(length - 1), 1.0f / sp.temperature, sp.temperature, 1u, 0u
     };
@@ -5674,7 +5717,8 @@ static bool prepare_prompt_sampling(
 static int32_t prompt_winner(
     const SfScratchArena& sc, const spec::SampleParams& sp, int32_t length
 ) {
-    return needs_filtered_cpu_sampling(sp)
+    if (const auto k = shortlist_size(sp)) return shortlist_winner(sc, 0, k, length - 1, sp);
+    return needs_filtered_sampling(sp)
         ? spec::sample_token_exact(sc.logits_f32.as<float>(), kVocabSize, length - 1, sp)
         : sc.greedy_out_ids.as<int32_t>()[0];
 }
@@ -5695,7 +5739,7 @@ bool SfRuntime::sample_cached_prompt(
             return false;
         }
         encode_lm_head_impl(enc, *pso_cache_, sc, sc.x_mixed, weights_.lm_head, 1u,
-                            needs_filtered_cpu_sampling(params), false, gumbel);
+                            needs_filtered_sampling(params), false, gumbel, shortlist_size(params));
         [enc endEncoding];
         if (!ctx_.submit_and_wait(cb, &result.gpu_ms, out_err)) return false;
         result.greedy_token = prompt_winner(sc, params, snap.seq_len);
@@ -5786,7 +5830,8 @@ bool SfRuntime::run_prefill_chunk(
         }
 
         const bool use_gpu_gumbel = compute_last_logits && prepare_prompt_sampling(sc, slot.sample_params, end_pos);
-        const bool real_full_logits = compute_last_logits && need_full_logits && !use_gpu_gumbel;
+        const bool real_full_logits = compute_last_logits && !use_gpu_gumbel &&
+            (need_full_logits || needs_filtered_sampling(slot.sample_params));
 
         id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
         if (cb == nil) {
@@ -5885,7 +5930,7 @@ bool SfRuntime::run_prefill_chunk(
                 enc, pc, sc, sc.x_mixed, weights_.lm_head, 1u,
                 /*need_full_logits=*/real_full_logits,
                 /*need_top16=*/false,
-                /*use_gpu_gumbel=*/use_gpu_gumbel
+                /*use_gpu_gumbel=*/use_gpu_gumbel, shortlist_size(slot.sample_params)
             );
         }
 
@@ -6012,6 +6057,7 @@ bool SfRuntime::run_verify_forward(
         uint32_t max_slot_m          = 0u;
         int32_t  max_seq_pos         = 0;
         bool     any_filtered_logits = false;
+        uint32_t shortlist           = 0;
         bool     any_gpu_gumbel      = false;
         bool     all_inplace_mode0   = true;
         bool     any_dflash_active   = false;
@@ -6028,9 +6074,13 @@ bool SfRuntime::run_verify_forward(
             ctx_.sync_slot_page_table(sl.slot_id, sl.page_table.data(), sl.page_table.size());
 
             act_slots[si] = sl.slot_id;
-            const bool slot_filtered = t.need_full_logits && needs_filtered_cpu_sampling(sl.sample_params);
+            const bool slot_filtered = needs_filtered_sampling(sl.sample_params);
             const bool slot_gumbel   = (sl.sample_params.temperature > 0.0f) && !slot_filtered;
-            if (slot_filtered)      any_filtered_logits = true;
+            if (slot_filtered) {
+                any_filtered_logits = true;
+                // One shared stride. Each sequence samples only its own K entries.
+                shortlist = std::max(shortlist, shortlist_size(sl.sample_params));
+            }
             if (slot_gumbel)        any_gpu_gumbel      = true;
             if (!t.in_place_single) all_inplace_mode0   = false;
             if (weights_.dflash.loaded &&
@@ -6279,7 +6329,7 @@ bool SfRuntime::run_verify_forward(
             enc, pc, sc, sc.x_mixed, weights_.lm_head, total_M,
             /*need_full_logits=*/!fast_zero_logits,
             /*need_top16=*/false,
-            /*use_gpu_gumbel=*/(fast_zero_logits && any_gpu_gumbel)
+            /*use_gpu_gumbel=*/(fast_zero_logits && any_gpu_gumbel), shortlist
         );
 
         [enc endEncoding];
@@ -6307,6 +6357,11 @@ bool SfRuntime::run_verify_forward(
                 const int32_t* g_ids = sc.greedy_out_ids.as<int32_t>() + r_cur;
                 for (uint32_t ni = 0; ni < m_slot; ++ni) {
                     win_vec[ni] = g_ids[ni];
+                }
+            } else if (shortlist && (sl.sample_params.temperature <= 0.f || shortlist_size(sl.sample_params))) {
+                for (uint32_t ni = 0; ni < m_slot; ++ni) {
+                    const uint64_t pos = t.plan.base_pos + t.plan.nodes[ni].depth;
+                    win_vec[ni] = shortlist_winner(sc, r_cur + ni, shortlist, pos, sl.sample_params);
                 }
             } else {
                 const float* base_logits = sc.logits_f32.as<float>() + static_cast<size_t>(r_cur) * static_cast<size_t>(kVocabSize);

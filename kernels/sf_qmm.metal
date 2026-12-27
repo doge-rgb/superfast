@@ -2256,3 +2256,56 @@ SF_LM_BF16(8, "sf_lm_ll12_8", true)
 SF_LM_BF16(12, "sf_lm_bf16_12", false)
 SF_LM_BF16(12, "sf_lm_ll12_12", true)
 #undef SF_LM_BF16
+
+// Each SIMD group keeps the best K of 512 inputs. A discarded token already
+// has K tokens ahead of it in its own block. Repeat until one list remains.
+kernel void sf_lm_topk_reduce(
+    device const uint* logits [[buffer(0)]],
+    device const uint2* lists [[buffer(1)]],
+    device uint2* out [[buffer(2)]],
+    constant uint4& cfg [[buffer(3)]], // input width, K, first pass, reserved
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint keys[16], ids[16];
+    uint best = 0, id = UINT_MAX;
+    #pragma unroll
+    for (uint i = 0; i < 16; ++i) {
+        const uint col = group.x * 512 + lane + 32 * i;
+        const uint index = group.y * cfg.x + col;
+        uint key = 0, token = UINT_MAX;
+        if (col < cfg.x) {
+            const uint2 pair = cfg.z ? uint2(logits[index], col) : lists[index];
+            // Match sample_token_exact even under Metal fast math. All
+            // nonfinite inputs rank as -inf and +0 ties with -0.
+            const uint mag = pair.x & 0x7fffffffu;
+            const uint bits = mag >= 0x7f800000u ? 0xff800000u : (mag ? pair.x : 0u);
+            key = (bits >> 31) ? ~bits : bits ^ 0x80000000u;
+            token = pair.y;
+        }
+        keys[i] = key;
+        ids[i] = token;
+        if (key > best || (key == best && token < id)) { best = key; id = token; }
+    }
+    const uint offset = (group.y * ((cfg.x + 511u) / 512u) + group.x) * cfg.y;
+    for (uint j = 0; j < cfg.y; ++j) {
+        const uint high = simd_max(best);
+        const uint winner = simd_min(best == high ? id : UINT_MAX);
+        if (lane == 0) {
+            const uint bits = (high >> 31) ? high ^ 0x80000000u : ~high;
+            out[offset + j] = uint2(bits, winner);
+        }
+        if (id == winner) {
+            best = 0;
+            id = UINT_MAX;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                if (ids[i] == winner) { keys[i] = 0; ids[i] = UINT_MAX; }
+                if (keys[i] > best || (keys[i] == best && ids[i] < id)) {
+                    best = keys[i];
+                    id = ids[i];
+                }
+            }
+        }
+    }
+}

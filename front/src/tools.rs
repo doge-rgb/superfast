@@ -1,4 +1,5 @@
 //! Qwen4 requests and generated calls, shared by all three wire protocols.
+use crate::api::ReasoningEffort;
 use crate::ffi::{
     LoadedEngine, QWEN4_TOK_IM_END, QWEN4_TOK_IM_START, QWEN4_TOK_THINK_END, QWEN4_TOK_THINK_START,
     QWEN4_TOK_TOOL_END, QWEN4_TOK_TOOL_START,
@@ -21,12 +22,35 @@ pub struct ChatTurn {
 
 impl ChatTurn {
     pub fn new(role: &'static str, content: String) -> Self {
+        let content = match role {
+            "system" | "developer" => strip_budget_markers(content),
+            _ => content,
+        };
         Self {
             role,
             content,
             ..Self::default()
         }
     }
+}
+
+// Claude Code updates these counters on every turn, invalidating the cached
+// prefix. Leave everything outside complete markers byte-for-byte intact.
+fn strip_budget_markers(content: String) -> String {
+    let mut rest = content.as_str();
+    let mut out = String::new();
+    while let Some((before, tail)) = rest.split_once("<total_tokens>") {
+        let Some((_, after)) = tail.split_once("</total_tokens>") else {
+            break;
+        };
+        out.push_str(before);
+        rest = after;
+    }
+    if rest.len() == content.len() {
+        return content;
+    }
+    out.push_str(rest);
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,26 +141,101 @@ impl Call {
     }
 }
 
+fn decode_document(data: &str) -> Result<String, String> {
+    const BAD: &str = "invalid base64 in text/plain document";
+    let mut bytes = Vec::with_capacity(data.len() / 4 * 3);
+    let (mut bits, mut count, mut padding) = (0u16, 0, 0);
+    for byte in data.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' if padding < 2 => {
+                padding += 1;
+                continue;
+            }
+            _ => return Err(BAD.into()),
+        };
+        if padding != 0 {
+            return Err(BAD.into());
+        }
+        bits = (bits << 6) | u16::from(digit);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    // Accept padded and unpadded data, rejecting partial or noncanonical bytes.
+    if count == 6 || bits != 0 || (padding != 0 && padding * 2 != count) {
+        return Err(BAD.into());
+    }
+    String::from_utf8(bytes).map_err(|_| "text/plain document must be UTF-8".into())
+}
+
+fn text_parts(parts: &[JsonVal]) -> Result<String, String> {
+    let mut out = String::new();
+    let mut after_document = false;
+    for part in parts {
+        match field(part, "type") {
+            Some("document") => {
+                let Some(src) = part.get("source") else {
+                    continue;
+                };
+                let media = field(src, "media_type").unwrap_or_default();
+                let media = media.split_once(';').map_or(media, |(mime, _)| mime);
+                let kind = field(src, "type");
+                if !media.trim().eq_ignore_ascii_case("text/plain")
+                    || !matches!(kind, Some("text" | "base64"))
+                {
+                    continue;
+                }
+                let data = field(src, "data").ok_or("text/plain document missing data")?;
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                if let Some(title) = field(part, "title").filter(|t| !t.is_empty()) {
+                    let _ = writeln!(out, "{title}");
+                }
+                if kind == Some("base64") {
+                    out.push_str(&decode_document(data)?);
+                } else {
+                    out.push_str(data);
+                }
+                after_document = true;
+            }
+            None | Some("text" | "input_text" | "output_text" | "summary_text") => {
+                if let Some(s) = part
+                    .as_str()
+                    .or_else(|| field(part, "text"))
+                    .or_else(|| field(part, "content"))
+                    .filter(|s| !s.is_empty())
+                {
+                    if after_document
+                        && !out.is_empty()
+                        && !out.ends_with('\n')
+                        && !s.starts_with('\n')
+                    {
+                        out.push('\n');
+                    }
+                    out.push_str(s);
+                    after_document = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 pub fn text(val: &JsonVal) -> Result<String, String> {
     match val {
         JsonVal::Null => Ok(String::new()),
         JsonVal::Str(s) => Ok(s.clone()),
-        JsonVal::Arr(parts) => {
-            let mut out = String::new();
-            for p in parts {
-                if let Some(s) = p.as_str() {
-                    out.push_str(s);
-                } else if matches!(
-                    field(p, "type"),
-                    None | Some("text" | "input_text" | "output_text" | "summary_text")
-                ) {
-                    if let Some(s) = field(p, "text").or_else(|| field(p, "content")) {
-                        out.push_str(s);
-                    }
-                }
-            }
-            Ok(out)
-        }
+        JsonVal::Arr(parts) => text_parts(parts),
         _ => Err("message content must be a string, array of content blocks, or null".into()),
     }
 }
@@ -194,8 +293,28 @@ pub fn append_messages(turns: &mut Vec<ChatTurn>, items: &[JsonVal]) -> Result<(
             _ => "user",
         };
         let content = m.get("content").unwrap_or(&JsonVal::Null);
-        let mut turn = ChatTurn::new(role, text(content)?);
         let parts = content.as_arr().unwrap_or_default();
+        if role == "user" && !parts.is_empty() {
+            // Only adjacent results can be reordered by call ID. A reminder
+            // or document between results must stay in that position.
+            let mut start = 0;
+            for (i, part) in parts.iter().enumerate() {
+                if field(part, "type") == Some("tool_result") {
+                    let before = text_parts(&parts[start..i])?;
+                    if !before.is_empty() {
+                        turns.push(ChatTurn::new("user", before));
+                    }
+                    turns.push(result(part)?);
+                    start = i + 1;
+                }
+            }
+            let tail = text_parts(&parts[start..])?;
+            if start == 0 || !tail.is_empty() {
+                turns.push(ChatTurn::new("user", tail));
+            }
+            continue;
+        }
+        let mut turn = ChatTurn::new(role, text(content)?);
         if role == "assistant" {
             if let Some(r) = m.get("reasoning_content").or_else(|| m.get("reasoning")) {
                 turn.reasoning = text(r)?;
@@ -225,17 +344,6 @@ pub fn append_messages(turns: &mut Vec<ChatTurn>, items: &[JsonVal]) -> Result<(
                     turn.reasoning = std::mem::take(&mut prev.reasoning);
                     turns.pop();
                 }
-            }
-        } else if role == "user" {
-            let start = turns.len();
-            for part in parts
-                .iter()
-                .filter(|p| field(p, "type") == Some("tool_result"))
-            {
-                turns.push(result(part)?);
-            }
-            if turns.len() > start && turn.content.is_empty() {
-                continue;
             }
         }
         turns.push(turn);
@@ -293,27 +401,33 @@ impl Tools {
             .and_then(JsonVal::as_arr)
             .unwrap_or_default()
         {
-            if !matches!(field(spec, "type"), None | Some("function" | "custom")) {
+            let kind = field(spec, "type");
+            if kind.is_some_and(|ty| ty.starts_with("web_search")) {
                 continue;
             }
             let f = spec.get("function").unwrap_or(spec);
-            let Some(name) = field(f, "name").filter(|s| !s.is_empty()) else {
+            let Some(name) = field(f, "name").filter(|s| !s.trim().is_empty()) else {
                 continue;
             };
             if forced.is_some_and(|chosen| chosen != name) {
+                continue;
+            }
+            // Versioned client tools can still carry ordinary function schemas.
+            // Ignore unrelated built-in descriptors without a callable schema.
+            let schema = f.get("parameters").or_else(|| f.get("input_schema"));
+            if !matches!(kind, None | Some("function" | "custom"))
+                && !matches!(schema, Some(JsonVal::Obj(_)))
+                && !matches!(spec.get("function"), Some(JsonVal::Obj(_)))
+            {
                 continue;
             }
             let mut properties = vec![("name".into(), JsonVal::Str(name.into()))];
             if let Some(d) = field(f, "description") {
                 properties.push(("description".into(), JsonVal::Str(d.into())));
             }
-            let schema = f
-                .get("parameters")
-                .or_else(|| f.get("input_schema"))
-                .cloned()
-                .unwrap_or_else(|| {
-                    JsonVal::Obj(vec![("type".into(), JsonVal::Str("object".into()))])
-                });
+            let schema = schema.cloned().unwrap_or_else(|| {
+                JsonVal::Obj(vec![("type".into(), JsonVal::Str("object".into()))])
+            });
             properties.push(("parameters".into(), schema));
             if let Some(strict) = f.get("strict") {
                 properties.push(("strict".into(), strict.clone()));
@@ -332,11 +446,12 @@ impl Tools {
     fn render(
         &self,
         turns: &[ChatTurn],
-        thinking: bool,
+        effort: ReasoningEffort,
         mut ordinary: impl FnMut(&str) -> Result<Vec<i32>, String>,
     ) -> Result<Vec<i32>, String> {
         let mut ids = Vec::new();
-        let effort = if thinking { "high" } else { "off" };
+        let thinking = effort.enabled();
+        let effort = effort.as_str();
         ids.push(QWEN4_TOK_IM_START);
         ids.extend(ordinary("system\n")?);
         ids.extend(ordinary(&format!("Reasoning effort is set to {effort}."))?);
@@ -400,16 +515,17 @@ impl Tools {
         &self,
         engine: &LoadedEngine,
         turns: &[ChatTurn],
-        thinking: bool,
+        effort: ReasoningEffort,
     ) -> Result<Vec<i32>, String> {
         if !self.enabled()
+            && matches!(effort, ReasoningEffort::Off | ReasoningEffort::High)
             && turns
                 .iter()
                 .all(|t| t.calls.is_empty() && t.reasoning.is_empty())
         {
-            return engine.encode_chat(turns, thinking);
+            return engine.encode_chat(turns, effort.enabled());
         }
-        self.render(turns, thinking, |s| engine.ordinary(s))
+        self.render(turns, effort, |s| engine.ordinary(s))
     }
 
     // Never execute or forward unknown tools. Only a complete, well-formed
@@ -472,28 +588,57 @@ impl Tools {
 }
 
 fn coerce(value: &str, schema: Option<&JsonVal>) -> JsonVal {
+    fn collect_types<'a>(schema: &'a JsonVal, types: &mut Vec<&'a str>) {
+        match schema.get("type") {
+            Some(JsonVal::Str(ty)) => types.push(ty),
+            Some(JsonVal::Arr(ts)) => types.extend(ts.iter().filter_map(JsonVal::as_str)),
+            _ => {}
+        }
+        for key in ["anyOf", "oneOf"] {
+            for member in schema
+                .get(key)
+                .and_then(JsonVal::as_arr)
+                .unwrap_or_default()
+            {
+                collect_types(member, types);
+            }
+        }
+    }
+
     let as_string = || JsonVal::Str(value.to_string());
-    let kind = schema.and_then(|s| s.get("type"));
-    if kind.and_then(JsonVal::as_str) == Some("string") {
+    let mut types = Vec::new();
+    if let Some(schema) = schema {
+        collect_types(schema, &mut types);
+    }
+    if !types.contains(&"string") {
+        if types.contains(&"null") && value == "null" {
+            return JsonVal::Null;
+        }
+        if types.contains(&"boolean") {
+            if value.trim().eq_ignore_ascii_case("true") {
+                return JsonVal::Bool(true);
+            }
+            if value.trim().eq_ignore_ascii_case("false") {
+                return JsonVal::Bool(false);
+            }
+        }
+    }
+    // Unknown schemas and optional strings must preserve literal JSON file
+    // contents, numbers, and the spelling "null" without parsing them.
+    if types.iter().all(|&ty| matches!(ty, "string" | "null")) {
         return as_string();
     }
     let Ok(parsed) = JsonVal::parse(value) else {
         return as_string();
     };
-    let matches_type = |ty: &str| match ty {
+    let valid = types.iter().any(|&ty| match ty {
         "integer" => parsed.as_i64().is_some(),
         "number" => parsed.as_f64().is_some(),
         "boolean" => parsed.as_bool().is_some(),
         "array" => parsed.as_arr().is_some(),
         "object" => matches!(parsed, JsonVal::Obj(_)),
-        "null" => parsed.is_null(),
         _ => false,
-    };
-    let valid = match kind {
-        Some(JsonVal::Str(ty)) => matches_type(ty),
-        Some(JsonVal::Arr(types)) => types.iter().filter_map(JsonVal::as_str).any(matches_type),
-        _ => true,
-    };
+    });
     if valid {
         parsed
     } else {
@@ -602,12 +747,130 @@ mod tests {
     }
 
     #[test]
+    fn coerce_only_explicit_schema_types() {
+        for schema in [
+            None,
+            Some(r#"{}"#),
+            Some(r#"{"type":["null","string"]}"#),
+            Some(r#"{"anyOf":[{"type":"string"},{"type":"null"}]}"#),
+            Some(r#"{"oneOf":[{"type":"string"},{"type":"null"}]}"#),
+        ] {
+            let schema = schema.map(|s| JsonVal::parse(s).unwrap());
+            for raw in [r#"{"a":1}"#, "123", "true", "False", "null", "  [1]\n"] {
+                assert_eq!(coerce(raw, schema.as_ref()), JsonVal::Str(raw.into()));
+            }
+        }
+        let nullable = JsonVal::parse(r#"{"oneOf":[{"type":"boolean"},{"type":"null"}]}"#).unwrap();
+        for (raw, expected) in [("True", true), ("true", true), ("False", false)] {
+            assert_eq!(coerce(raw, Some(&nullable)), JsonVal::Bool(expected));
+        }
+        assert_eq!(coerce("null", Some(&nullable)), JsonVal::Null);
+        let union = JsonVal::parse(
+            r#"{"type":["string","integer"],"anyOf":[{"type":"boolean"},
+               {"oneOf":[{"type":"array"},{"type":"object"},{"type":"null"}]}]}"#,
+        )
+        .unwrap();
+        for raw in ["123", "true", "[1]", r#"{"a":1}"#] {
+            assert_eq!(coerce(raw, Some(&union)), JsonVal::parse(raw).unwrap());
+        }
+        for raw in ["False", "null", "2.25", "oops"] {
+            assert_eq!(coerce(raw, Some(&union)), JsonVal::Str(raw.into()));
+        }
+    }
+
+    #[test]
+    fn versioned_client_tools_preserve_optional_strings() {
+        let root = JsonVal::parse(
+            r#"{"tools":[
+              {"type":"text_editor_20250728","name":"Edit","input_schema":{"properties":{
+                  "old_string":{"anyOf":[{"type":"string"},{"type":"null"}]}}}},
+              {"type":"bash_20250124","name":"Bash","parameters":{"type":"object"}},
+              {"type":"mcp_v1","function":{"name":"Write","parameters":{}}},
+              {"type":"web_search_20250305","name":"Search","input_schema":{}},
+              {"type":"builtin","name":"Unsupported"}
+            ]}"#,
+        )
+        .unwrap();
+        let tools = Tools::new(&root);
+        assert_eq!(
+            tools
+                .functions
+                .iter()
+                .filter_map(|f| field(f, "name"))
+                .collect::<Vec<_>>(),
+            ["Edit", "Bash", "Write"]
+        );
+        let body = "<function=Edit>\n<parameter=old_string>\n{\"a\":1}\n</parameter>\n\
+                    <parameter=new_string>\n123\n</parameter>\n</function>";
+        let (_, args) = tools.parse_body(body).unwrap();
+        assert_eq!(field(&args, "old_string"), Some(r#"{"a":1}"#));
+        assert_eq!(field(&args, "new_string"), Some("123"));
+    }
+
+    #[test]
+    fn system_budget_markers_do_not_change_the_prompt() {
+        let messages = JsonVal::parse(
+            r#"[
+              {"role":"system","content":"a<total_tokens>50</total_tokens>b<total_tokens>7</total_tokens>c"},
+              {"role":"developer","content":[{"type":"text","text":"abc<total_tokens>12345</total_tokens>"}]},
+              {"role":"user","content":"<total_tokens>123</total_tokens>"}
+            ]"#,
+        )
+        .unwrap();
+        let mut turns = vec![];
+        append_messages(&mut turns, messages.as_arr().unwrap()).unwrap();
+        assert_eq!(turns[0], ChatTurn::new("system", "abc".into()));
+        assert_eq!(turns[1], turns[0]);
+        assert_eq!(turns[2].content, "<total_tokens>123</total_tokens>");
+        assert_eq!(
+            strip_budget_markers("a<total_tokens>b".into()),
+            "a<total_tokens>b"
+        );
+    }
+
+    #[test]
+    fn document_text_and_results_stay_in_order() {
+        let messages = JsonVal::parse(
+            r#"[{"role":"user","content":[
+              {"type":"text","text":"Read:"},
+              {"type":"document","title":"cat.txt","source":{"type":"text","media_type":"text/plain","data":"喵喵"}},
+              {"type":"tool_result","tool_use_id":"a","content":"done"},
+              {"type":"document","source":{"type":"base64","media_type":"text/plain","data":"SGVs\nbG8="}},
+              {"type":"text","text":"<system-reminder>next</system-reminder>"},
+              {"type":"tool_result","tool_use_id":"b","content":"last"},
+              {"type":"text","text":"after"}
+            ]}]"#,
+        )
+        .unwrap();
+        let mut turns = vec![];
+        append_messages(&mut turns, messages.as_arr().unwrap()).unwrap();
+        assert_eq!(
+            turns
+                .iter()
+                .map(|t| (t.role, t.content.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "Read:\ncat.txt\n喵喵"),
+                ("tool", "done"),
+                ("user", "Hello\n<system-reminder>next</system-reminder>"),
+                ("tool", "last"),
+                ("user", "after"),
+            ]
+        );
+        assert_eq!(decode_document("5Za1").unwrap(), "喵");
+        for invalid in ["SGVsbG8==", "QQ=Z", "AA?=", "Q", "/w=="] {
+            assert!(decode_document(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn tool_result_order_and_mixed_user_content() {
         let messages=JsonVal::parse(r#"[
           {"role":"assistant","content":[{"type":"thinking","thinking":"think"},{"type":"text","text":"run"},
               {"type":"tool_use","id":"a","name":"Ping","input":{}},{"type":"tool_use","id":"b","name":"Ping","input":{}}]},
           {"role":"user","content":[{"type":"text","text":"next"},{"type":"tool_result","tool_use_id":"b","content":"bad","is_error":true},
-              {"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"first"}]}]},
+              {"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"first"}]},
+              {"type":"text","text":"after"}]},
           {"role":"tool","tool_call_id":"unknown","content":"X"},{"role":"tool","tool_call_id":"a","content":"Y"}
         ]"#).unwrap();
         let mut turns = vec![];
@@ -621,9 +884,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 ("assistant", "run"),
+                ("user", "next"),
                 ("tool", "first"),
                 ("tool", "Error: bad"),
-                ("user", "next"),
+                ("user", "after"),
                 ("tool", "X"),
                 ("tool", "Y")
             ]
@@ -640,7 +904,9 @@ mod tests {
         let mut turns = Vec::new();
         append_messages(&mut turns, root.get("messages").unwrap().as_arr().unwrap()).unwrap();
         let ids = Tools::new(&root)
-            .render(&turns, false, |s| Ok(s.bytes().map(i32::from).collect()))
+            .render(&turns, ReasoningEffort::Off, |s| {
+                Ok(s.bytes().map(i32::from).collect())
+            })
             .unwrap();
         assert_eq!(
             ids.iter().filter(|&&id| id == QWEN4_TOK_TOOL_START).count(),
