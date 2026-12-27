@@ -1,0 +1,156 @@
+{
+  "version": 1,
+  "sampling": {
+    "temperature": 0,
+    "top_p": 1,
+    "top_k": 0,
+    "seed": 42,
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    }
+  },
+  "single_streams": {
+    "story": "#/story/prompt",
+    "code": "#/code/prompt",
+    "llm/C1": "#/llm/prompts/0",
+    "sf/C1": "#/sf/prompts/0"
+  },
+  "c16": {
+    "llm/C16": "#/llm/prompts",
+    "sf/C16": "#/sf/prompts"
+  },
+  "warmup": {
+    "prompt": "Say hi.",
+    "max_tokens": 8,
+    "ignore_eos": false,
+    "repeats": 1
+  },
+  "story": {
+    "prompt": "Write a 300-word story about an engineer who builds a lighthouse on Mars.",
+    "max_tokens": 256,
+    "ignore_eos": true,
+    "repeats": 3
+  },
+  "code": {
+    "prompt": "Rename the method `parse_line` to `parse_record` everywhere in this file (definition and all calls).\nOutput the complete updated file in one ```python code block and nothing else.\n\n```python\nimport csv\nimport json\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Record:\n    name: str\n    city: str\n    score: float\n    tags: list = field(default_factory=list)\n\n\nclass Loader:\n    \"\"\"Reads records from CSV or JSON lines and keeps simple statistics.\"\"\"\n\n    def __init__(self, path, delimiter=\",\"):\n        self.path = path\n        self.delimiter = delimiter\n        self.records = []\n        self.errors = 0\n\n    def parse_line(self, row):\n        if len(row) < 3:\n            self.errors += 1\n            return None\n        name, city, score = row[0].strip(), row[1].strip(), row[2].strip()\n        try:\n            value = float(score)\n        except ValueError:\n            self.errors += 1\n            return None\n        tags = [t.strip() for t in row[3:] if t.strip()]\n        return Record(name=name, city=city, score=value, tags=tags)\n\n    def load_csv(self):\n        with open(self.path, newline=\"\") as f:\n            for row in csv.reader(f, delimiter=self.delimiter):\n                rec = self.parse_line(row)\n                if rec is not None:\n                    self.records.append(rec)\n        return self.records\n\n    def load_jsonl(self):\n        with open(self.path) as f:\n            for line in f:\n                obj = json.loads(line)\n                row = [obj.get(\"name\", \"\"), obj.get(\"city\", \"\"), str(obj.get(\"score\", \"\"))]\n                row += obj.get(\"tags\", [])\n                rec = self.parse_line(row)\n                if rec is not None:\n                    self.records.append(rec)\n        return self.records\n\n    def by_city(self):\n        groups = {}\n        for rec in self.records:\n            groups.setdefault(rec.city, []).append(rec)\n        return groups\n\n    def average(self, city=None):\n        values = [r.score for r in self.records if city is None or r.city == city]\n        return sum(values) / len(values) if values else 0.0\n\n    def top(self, n=3):\n        return sorted(self.records, key=lambda r: r.score, reverse=True)[:n]\n\n\nif __name__ == \"__main__\":\n    loader = Loader(\"people.csv\")\n    loader.load_csv()\n    print(len(loader.records), \"records,\", loader.errors, \"errors\")\n    for city, recs in loader.by_city().items():\n        print(city, round(loader.average(city), 2), [r.name for r in recs])\n    print(\"top:\", [r.name for r in loader.top()])\n```",
+    "max_tokens": 900,
+    "ignore_eos": false,
+    "repeats": 2
+  },
+  "concurrency": [
+    1,
+    2,
+    4,
+    8
+  ],
+  "llm": {
+    "prompts": [
+      "用中文详细讲解 TCP 三次握手和四次挥手的全过程。",
+      "写一篇介绍 Python 异步编程 (asyncio) 的长文, 带代码示例。",
+      "详细解释 B+ 树索引的结构, 以及数据库为什么选用它。",
+      "写一个带详细注释的 Python LRU 缓存实现, 并逐段说明。",
+      "用中文讲解 Git 的 rebase 与 merge 的区别, 并举例说明。",
+      "详细介绍 HTTP/2 相比 HTTP/1.1 的改进, 逐条展开。",
+      "写一篇讲解快速排序及其各种优化的长文。",
+      "详细说明操作系统中进程与线程的区别以及调度方式。",
+      "用中文详细解释操作系统中的虚拟内存、缺页中断与页面置换算法。",
+      "逐步说明编译器如何将一段 C 代码转换为机器指令，并举例演示。",
+      "介绍数据库事务的隔离级别，逐一举例说明各自解决的并发问题。",
+      "用带注释的 Python 代码实现生产者消费者队列，详细解释线程同步。",
+      "讲解 DNS 递归解析、权威应答与缓存过期的全过程。",
+      "用具体案例说明分布式存储如何实现复制、分片和故障恢复。",
+      "用代码展示如何遍历一棵二叉树，并对比各种遍历算法的复杂度。",
+      "写一篇关于图像压缩原理的技术文章，详细介绍 JPEG 的各个阶段。"
+    ],
+    "max_tokens": 400,
+    "ignore_eos": true
+  },
+  "sf": {
+    "prompts": [
+      "Write a detailed technical essay of at least 1500 words explaining how transformer language models generate text: tokenization, attention, the KV cache, sampling and speculative decoding.",
+      "请写一篇不少于两千字的文章，分章节详细论述中国古代四大发明的起源、传播以及对世界文明的影响。",
+      "Write a complete, production-quality Python module implementing an LRU cache with TTL expiry, thread safety and statistics, with full docstrings, type hints and a pytest test suite.",
+      "Explain the history of the Roman Empire from the founding of the city to the fall of Constantinople in great detail, period by period.",
+      "用中文详细讲解快速排序、归并排序和堆排序的原理、时间与空间复杂度、稳定性和适用场景，并为每种算法给出带注释的 C++ 实现。",
+      "Write a long short story of about 2000 words about an engineer who builds a lighthouse on Mars.",
+      "Write a comprehensive step-by-step guide to running a production Kubernetes cluster: networking, storage, security, observability and upgrades, explaining the reasoning behind every step.",
+      "请详细规划一次从成都到拉萨的十天自驾旅行，包括每天的路线、里程、景点、住宿建议、高原反应的预防和车辆准备。",
+      "Describe the design of an incremental compiler, including dependency tracking and invalidation.",
+      "Write a complete Python CSV parser with quoted fields, multiline values and a suite of unit tests.",
+      "Explain how a database handles a transaction from submission to durable storage and crash recovery.",
+      "Give a detailed history of the development of mechanical clocks and their use in navigation.",
+      "Explain how a radio telescope array reconstructs an image, with examples for each processing stage.",
+      "Write an extended scene about two scientists mapping an underground river for the first time.",
+      "Design an in-memory search index in Rust and explain indexing, ranking and incremental updates.",
+      "Compare the algorithms used by modern video encoders, illustrating each with a detailed example."
+    ],
+    "max_tokens": 256,
+    "ignore_eos": true
+  },
+  "documents": {
+    "file": "qwen4_bench_docs.json",
+    "keys": [
+      "7500@0",
+      "29300@30000"
+    ],
+    "cache_key": "29300@400000",
+    "user_template": "[document {tag} {key}]\n{text}\n\n{question}",
+    "questions": [
+      "Summarize the document above in detail, section by section.",
+      "List every command-line option mentioned in the document above and explain what each one does.",
+      "What are the main design trade-offs discussed in the document above? Answer at length.",
+      "Write a FAQ with twenty questions and answers based on the document above.",
+      "Explain the document above to a new engineer joining the team, with examples."
+    ],
+    "question_indices": {
+      "cold": 0,
+      "reask": 1
+    },
+    "cache_question_indices": {
+      "cold": 2,
+      "repeat": 2,
+      "change_1": 3,
+      "change_2": 4,
+      "follow_up": 2
+    },
+    "follow_up": [
+      {
+        "role": "assistant",
+        "content": "The trade-offs involve speed, memory and portability."
+      },
+      {
+        "role": "user",
+        "content": "Thanks. Now give three concrete examples."
+      }
+    ],
+    "cold_max_tokens": 256,
+    "warm_max_tokens": 32,
+    "ignore_eos": true
+  },
+  "long128": {
+    "keys": [
+      "7500@0",
+      "29300@30000",
+      "61300@147200",
+      "29300@400000"
+    ],
+    "user_template": "[session {nonce}]\n{text}\n\n{question}",
+    "nonce": "first 16 lowercase hex digits of SHA-256 of compact UTF-8 JSON [tag,\"long128\"] with ensure_ascii=false",
+    "separator": "\n\n",
+    "questions": [
+      "Explain the build and deployment options in these documents in at least 200 words.",
+      "Describe how the documents address performance tuning and portability in at least 200 words."
+    ],
+    "question_indices": {
+      "cold": 0,
+      "repeat": 0,
+      "reask": 1
+    },
+    "max_tokens": 32,
+    "ignore_eos": true
+  }
+}

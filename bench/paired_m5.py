@@ -9,13 +9,14 @@
   python3 bench/paired_m5.py compare build/a.json build/b.json
 
 Use one fresh tag per pair, identical source weights and tokenizer, an idle
-machine, the same Python installation and fresh server processes. Start and
+machine and fresh server processes. Only core needs the same Python stdlib. Start and
 stop them separately. Measure process startup, first model load and system
 memory separately. This client never starts, stops or resets a server. The
 strategy records the operator's launch flags. For this branch of superfast,
 pass --metrics to verify the live mode, emitted token count and routed LL12
 dispatches. Leave it off for oMLX. Use --cross-mode for a separate DFlash2
 comparison. For a single 16-token probe pass --smoke to run or plan.
+--suite portable uses only frozen fixtures, skipping core's Python source corpus.
 --suite c16 adds two standalone 16-request batches. --suite long128 runs
 three single-request passes over the concatenated Qwen4 document fixtures.
 Each run checkpoints completed batches to the sibling .partial.json file.
@@ -40,44 +41,18 @@ import json
 import math
 from pathlib import Path
 import statistics
-import sysconfig
 import threading
 import time
 from urllib.parse import urlsplit
 
 
 GOLDEN = Path(__file__).resolve().parents[1] / "tests/golden"
-# Frozen bench.py inputs. The other checkout is never imported or modified.
-PROMPTS = [
-    "用中文详细讲解 TCP 三次握手和四次挥手的全过程。",
-    "写一篇介绍 Python 异步编程 (asyncio) 的长文, 带代码示例。",
-    "详细解释 B+ 树索引的结构, 以及数据库为什么选用它。",
-    "写一个带详细注释的 Python LRU 缓存实现, 并逐段说明。",
-    "用中文讲解 Git 的 rebase 与 merge 的区别, 并举例说明。",
-    "详细介绍 HTTP/2 相比 HTTP/1.1 的改进, 逐条展开。",
-    "写一篇讲解快速排序及其各种优化的长文。",
-    "详细说明操作系统中进程与线程的区别以及调度方式。",
-]
-EXTRA_LLM = [
-    "用中文详细解释操作系统中的虚拟内存、缺页中断与页面置换算法。",
-    "逐步说明编译器如何将一段 C 代码转换为机器指令，并举例演示。",
-    "介绍数据库事务的隔离级别，逐一举例说明各自解决的并发问题。",
-    "用带注释的 Python 代码实现生产者消费者队列，详细解释线程同步。",
-    "讲解 DNS 递归解析、权威应答与缓存过期的全过程。",
-    "用具体案例说明分布式存储如何实现复制、分片和故障恢复。",
-    "用代码展示如何遍历一棵二叉树，并对比各种遍历算法的复杂度。",
-    "写一篇关于图像压缩原理的技术文章，详细介绍 JPEG 的各个阶段。",
-]
-EXTRA_SF = [
-    "Describe the design of an incremental compiler, including dependency tracking and invalidation.",
-    "Write a complete Python CSV parser with quoted fields, multiline values and a suite of unit tests.",
-    "Explain how a database handles a transaction from submission to durable storage and crash recovery.",
-    "Give a detailed history of the development of mechanical clocks and their use in navigation.",
-    "Explain how a radio telescope array reconstructs an image, with examples for each processing stage.",
-    "Write an extended scene about two scientists mapping an underground river for the first time.",
-    "Design an in-memory search index in Rust and explain indexing, ranking and incremental updates.",
-    "Compare the algorithms used by modern video encoders, illustrating each with a detailed example.",
-]
+# Canonical UTF-8 input for all fixed workloads, including the original bench.py
+# prompts. Keep the historical names available to clients importing this module.
+FIXTURE = json.loads((GOLDEN / "m5_horizontal_prompts.json").read_bytes())
+PROMPTS = FIXTURE["llm"]["prompts"][:8]
+EXTRA_LLM = FIXTURE["llm"]["prompts"][8:]
+EXTRA_SF = FIXTURE["sf"]["prompts"][8:]
 
 
 def encode(value):
@@ -89,6 +64,8 @@ def digest(value):
 
 
 def filler(chars):
+    import sysconfig
+
     root = Path(sysconfig.get_paths()["stdlib"])
     parts, size = [], 0
     for path in sorted(root.glob("*.py"), key=lambda p: (-p.stat().st_size, p.name)):
@@ -105,51 +82,60 @@ def user(text):
 
 
 def body(messages, limit, force=True):
-    return dict(messages=messages, temperature=0, top_p=1, top_k=0, seed=42,
-                ignore_eos=force, max_tokens=limit, stream=True,
-                stream_options={"include_usage": True},
-                chat_template_kwargs={"enable_thinking": False})
+    return dict(FIXTURE["sampling"], messages=messages, ignore_eos=force, max_tokens=limit)
 
 
 def workloads(tag, context, smoke, suite="core"):
     if smoke:
         return {"smoke": [body([user(PROMPTS[0])], 16)]}
-    prompts = json.loads((GOLDEN / "http_prompts.json").read_text())
+
+    def single(spec, text):
+        return body([user(text)], spec["max_tokens"], spec["ignore_eos"])
+
+    def concurrent(n, name):
+        spec = FIXTURE[name]
+        return [single(spec, t) for t in spec["prompts"][:n]]
+
     if suite == "c16":
-        return {"llm/C16": [body([user(t)], 400) for t in PROMPTS + EXTRA_LLM],
-                "sf/C16": [body([user(t)], 256) for t in prompts["batch"] + EXTRA_SF]}
-    docs = json.loads((GOLDEN / "qwen4_bench_docs.json").read_text())["docs"]
+        return {f"{name}/C16": concurrent(16, name) for name in ("llm", "sf")}
+
+    document = FIXTURE["documents"]
+    docs = json.loads((GOLDEN / document["file"]).read_bytes())["docs"]
     if suite == "long128":
-        # Fixed order, unique early nonce and identical bytes for both engines.
-        keys = ("7500@0", "29300@30000", "61300@147200", "29300@400000")
-        doc = f"[session {digest([tag, 'long128'])[:16]}]\n" + "\n\n".join(docs[k] for k in keys)
-        q1 = "\n\nExplain the build and deployment options in these documents in at least 200 words."
-        q2 = "\n\nDescribe how the documents address performance tuning and portability in at least 200 words."
-        return {f"sf/128k/{state}": [body([user(doc + q)], 32)]
-                for state, q in (("cold", q1), ("repeat", q1), ("reask", q2))}
-    groups = {"warmup": [body([user("Say hi.")], 8, False)]}
-    for name, count, limit in [("story", 3, 256), ("code", 2, 900)]:
-        for i in range(count):
-            groups[f"sf/{name}/{i + 1}"] = [body([user(prompts[name])], limit, name == "story")]
-    for suite, texts, limit in [("llm", PROMPTS, 400), ("sf", prompts["batch"], 256)]:
-        for n in (1, 2, 4, 8):
-            groups[f"{suite}/C{n}"] = [body([user(t)], limit) for t in texts[:n]]
+        spec = FIXTURE["long128"]
+        text = spec["separator"].join(docs[key] for key in spec["keys"])
+        nonce = digest([tag, "long128"])[:16]
+        groups = {}
+        for state, index in spec["question_indices"].items():
+            prompt = spec["user_template"].format(nonce=nonce, text=text, question=spec["questions"][index])
+            groups[f"sf/128k/{state}"] = [single(spec, prompt)]
+        return groups
 
-    def document(key):
-        return f"[document {tag} {key}]\n{docs[key]}\n\n"
+    warmup = FIXTURE["warmup"]
+    groups = {"warmup": [single(warmup, warmup["prompt"])]}
+    for name in ("story", "code"):
+        spec = FIXTURE[name]
+        for i in range(1, spec["repeats"] + 1):
+            groups[f"sf/{name}/{i}"] = [single(spec, spec["prompt"])]
+    for name in ("llm", "sf"):
+        for n in FIXTURE["concurrency"]:
+            groups[f"{name}/C{n}"] = concurrent(n, name)
 
-    questions = prompts["questions"]
-    for key in ("7500@0", "29300@30000"):
-        doc = document(key)
-        groups[f"sf/{key}/cold"] = [body([user(doc + questions[0])], 256)]
-        groups[f"sf/{key}/reask"] = [body([user(doc + questions[1])], 32)]
-    doc = document("29300@400000")
-    first = [user(doc + questions[2])]
-    follow = first + [{"role": "assistant", "content": "The trade-offs involve speed, memory and portability."},
-                      user("Thanks. Now give three concrete examples.")]
-    for name, messages in (("cold", first), ("repeat", first), ("change_1", [user(doc + questions[3])]),
-                           ("change_2", [user(doc + questions[4])]), ("follow_up", follow)):
-        groups[f"sf/cache/{name}"] = [body(messages, 256 if name == "cold" else 32)]
+    def add_document(key, label, questions):
+        for state, index in questions.items():
+            text = document["user_template"].format(tag=tag, key=key, text=docs[key],
+                                                    question=document["questions"][index])
+            messages = [user(text)]
+            if state == "follow_up":
+                messages.extend(document["follow_up"])
+            limit = document["cold_max_tokens" if state == "cold" else "warm_max_tokens"]
+            groups[f"sf/{label}/{state}"] = [body(messages, limit, document["ignore_eos"])]
+
+    for key in document["keys"]:
+        add_document(key, key, document["question_indices"])
+    add_document(document["cache_key"], "cache", document["cache_question_indices"])
+    if suite == "portable":
+        return groups
 
     text = filler(int(max(context) * 3.6))
     for size in context:
@@ -323,7 +309,7 @@ def run(args, groups):
         if args.metrics and args.suite in ("long128", "c16"):
             b["metrics_after"] = sample()
         tmp = partial.with_suffix(".tmp")
-        with tmp.open("x") as f:
+        with tmp.open("x", encoding="utf-8") as f:
             json.dump(result, f, ensure_ascii=False, allow_nan=False)
         tmp.replace(partial)
         hits = [r["cached_tokens"] for r in b["requests"]]
@@ -332,7 +318,7 @@ def run(args, groups):
     if args.metrics:
         result["metrics_after"] = sample()
     result["median_decode_tps"] = decode_medians(result["batches"])
-    with args.out.open("x") as f:
+    with args.out.open("x", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False, allow_nan=False)
     if args.metrics:
         print("Verified superfast counter deltas", check_metrics(result))
@@ -358,7 +344,7 @@ def common_prefix_chars(x, y):
 
 
 def compare(args):
-    a, b = [json.loads(path.read_text()) for path in (args.baseline, args.candidate)]
+    a, b = [json.loads(path.read_text(encoding="utf-8")) for path in (args.baseline, args.candidate)]
     groups = validate(a)
     validate(b)
     deltas = [check_metrics(result) for result in (a, b)]
@@ -441,8 +427,9 @@ def main():
                        help="Require identical text, reasoning, completion counts and finish reasons")
     options = argparse.ArgumentParser(add_help=False)
     options.add_argument("--tag", required=True)
-    options.add_argument("--suite", choices=["core", "c16", "long128"], default="core")
-    options.add_argument("--context", type=int, nargs="+", default=[8000, 32000])
+    options.add_argument("--suite", choices=["core", "portable", "c16", "long128"], default="core")
+    options.add_argument("--context", type=int, nargs="+", default=[8000, 32000],
+                         help="Python stdlib context sizes for core only (default 8000 32000)")
     options.add_argument("--smoke", action="store_true")
     sub.add_parser("plan", parents=[options])
     p = sub.add_parser("run", parents=[options])
@@ -458,6 +445,8 @@ def main():
         cli.error("Supply a fresh tag and distinct positive --context sizes")
     if args.smoke and args.suite != "core":
         cli.error("--smoke only applies to the core suite")
+    if args.suite == "portable":
+        args.context = []  # No host-dependent context sizes in portable result metadata.
     groups = workloads(args.tag, args.context, args.smoke, args.suite)
     if args.action == "plan":
         plan = manifest(groups)

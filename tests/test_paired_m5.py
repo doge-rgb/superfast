@@ -13,6 +13,33 @@ import paired_m5 as bench
 
 
 class PairedM5Test(unittest.TestCase):
+    def test_portable_plan(self):
+        # A portable plan is exactly the fixed prefix of the archived core
+        # plan. Pin the digest to catch order, whitespace and sampling drift.
+        tag = "m5-1227-1448"
+        with patch.object(bench, "filler", side_effect=AssertionError("host Python corpus accessed")):
+            portable = bench.workloads(tag, [], False, "portable")
+            groups = bench.manifest(portable)
+            self.assertEqual(groups, bench.manifest(bench.workloads(tag, [42], False, "portable")))
+            self.assertEqual((len(groups), sum(map(len, portable.values()))), (23, 45))
+            self.assertEqual(bench.digest(groups), "f97eebd8a466fd06e7b3e5969dda5a238c4b963e83a9f83dc21017c1c73631ef")
+            for suite, expected in (
+                    ("c16", "7f0eee555f5b6a101375ec7e135e2f7c5ba5ed4f773c7a494c0793d65c6522ee"),
+                    ("long128", "089d797e06f64a6baac9df591419d7039f24e637c7309cfb638c6ea235b869ac")):
+                self.assertEqual(bench.digest(bench.manifest(bench.workloads(tag, [], False, suite))), expected)
+        with patch.object(bench, "filler", return_value="local corpus"):
+            core = bench.manifest(bench.workloads(tag, [8000, 32000], False))
+        self.assertEqual(core[:-4], groups)
+        self.assertEqual([name for name, _ in core[-4:]],
+                         ["llm/8000/cold", "llm/8000/warm", "llm/32000/cold", "llm/32000/warm"])
+
+    def test_portable_prompts_match_http_fixture(self):
+        original = json.loads((bench.GOLDEN / "http_prompts.json").read_bytes())
+        for name in ("story", "code"):
+            self.assertEqual(bench.FIXTURE[name]["prompt"], original[name])
+        self.assertEqual(bench.FIXTURE["sf"]["prompts"][:8], original["batch"])
+        self.assertEqual(bench.FIXTURE["documents"]["questions"], original["questions"])
+
     def compare(self, name="sf/code/1", force=False, prompt=8000, hits=(0, 0),
                 strict_output=False, strict_cache=False, **changed):
         request = bench.body([bench.user("fixture")], 10, force)
