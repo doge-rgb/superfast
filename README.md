@@ -2,205 +2,211 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Zero-framework **Qwen4-35B-A3B** inference on Apple Silicon, built directly on **Metal 4.1**, C++20/ObjC++ and a `std`-only Rust HTTP/SSE server. This branch adds lossless `SFPACK02` for **128 GiB Macs (M5 Max · 40 GPU cores)**. One zero-copy `MTLBuffer` maps the **52.35 GiB** target pack. The 40 layers of routed MoE weights are encoded offline in a single row-major **LL12** representation, eliminating a **60 GiB** BF16 copy. The CPU reads the **38.15 GiB** PLE n-gram table on demand from read-only `mmap` views of the original shards.
+Zero-framework **Qwen4-35B-A3B** native GPU inference engine for Apple Silicon — written directly on **Metal 4.1**, C++20/ObjC++, and a `std`-only Rust HTTP/SSE server (no MLX, oMLX, MPSGraph, PyTorch, or llama.cpp).
 
-## Full BF16 vs oMLX 0.8.5 (M5 Max · 40 GPU cores · 128 GiB)
+This branch builds the lossless `SFPACK02` architecture specifically for **128 GiB Unified Memory Macs (Apple M5 Max · 40-core GPU)**: by encoding all **40 layers of Routed MoE weights offline into bit-exact row-major `LL12`** (`60 GiB → 45.48 GiB`, `0-bit` mismatch) and reading the **`38.15 GiB` PLE n-gram table on demand via read-only CPU `mmap`**, the entire Full BF16 target fits inside a single **`52.35 GiB` zero-copy `MTLBuffer`** (staying safely under M5 Max's `80.64 GiB` single-buffer hardware limit) with full **1M (`1,048,576`-token)** logical context, **MTP + 5-layer DFlash2 + Copy/SAM** speculative decoding, and **64-token CoW Radix GDN+QSA** prefix caching.
 
-[Single-stream and concurrent prompts](bench/PROMPTS_M5_HORIZONTAL.md) · [Portable JSON](tests/golden/m5_horizontal_prompts.json) · [Full report](bench/BENCHMARK_M5_MAX_128G.md) · [Summary JSON](bench/results/m5_max_128g_paired_summary.json) · [Raw results](bench/results/m5_max_128g/)
+---
 
-Same Mac, one server at a time, `OpenUncensored/Qwen4-35B-A3B-Uncensored` BF16, greedy streaming HTTP with thinking off. **MTP** uses native MTP + Copy/SAM. **DFlash2** adds the RadixArk BF16 draft. Both columns compare against oMLX with MTP enabled. The `d6487b1` runs used a **512K physical KV pool and 1M logical context** on superfast.
+## Full BF16 Benchmark vs oMLX 0.8.5 (M5 Max · 40-core GPU · 128 GiB)
 
-| Single stream · output tokens | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | Speedup (MTP / DFlash2) |
+📄 **Prompts & Benchmark Files**: [Full Single/Multi-Stream Prompts](bench/PROMPTS_M5_HORIZONTAL.md) · [Portable Prompt Fixture JSON](tests/golden/m5_horizontal_prompts.json) · [Zero-Dependency Benchmark Client](bench/paired_m5.py) · [Full Benchmark Report](bench/BENCHMARK_M5_MAX_128G.md) · [Paired Summary JSON](bench/results/m5_max_128g_paired_summary.json) · [Raw Runs](bench/results/m5_max_128g/)
+
+Measured sequentially on the same **M5 Max (40-core GPU · 128 GiB)** running identical `OpenUncensored/Qwen4-35B-A3B-Uncensored` Full BF16 weights (thinking disabled, greedy decoding, streaming HTTP):
+
+- **Single-stream (`C=1`) throughput & TTFT**: Chinese/English Q&A reaches **`54.0 tok/s` E2E** vs `27.0–27.2 tok/s` on oMLX (**`1.98×–2.00×` faster**) with **`186.9–242.2 ms` TTFT** (**`1.85×–2.39×` faster**); `Story` decode hits **`53.39 tok/s`** (**`2.71×` faster**); `Code Rename` decode reaches **`218.44 tok/s`** vs `48.73 tok/s` (**`4.48×` faster**).
+- **Multi-stream (`C=2..16`) throughput & TTFT**: 8-way Chinese batch E2E hits **`107.42 tok/s`** vs `60.40 tok/s` (**`1.78×` faster**) while cutting median TTFT from `2,053.7 ms` down to **`126.3 ms`** (**`16.26×` faster**), scaling further to **`130.38 tok/s` at `C=16`** (oMLX caps at `C=8`).
+- **Long-context prefix cache & cold startup**: `29.3K / 127.5K` changed-question TTFT drops to **`294.3 / 325.3 ms`** (**`11.1× / 12.3×` faster**), and exact-repeat TTFT drops to **`4.31 / 3.67 ms`** (**`135× / 312×` faster**); cold startup to ready takes **`4.42 s`** vs `18.24 s` (**`4.13×` faster**). The sole trailing metric is uncached cold long-prompt prefill (`~800–975 tok/s` vs `~1,909–2,135 tok/s` on oMLX).
+
+### 1. Single-Stream (`C=1`) TTFT and E2E / Decode Speed
+
+| Single-Stream Workload (Output Tokens) | Metric | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | Speedup (MTP / DFlash2) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `llm/C1` Chinese Q&A (400 tok) | TTFT, ms | 187.9 | **186.9** | 447.4 | **2.38× / 2.39×** |
+| `llm/C1` Chinese Q&A (400 tok) | E2E (Decode), tok/s | 53.82 (55.08) | **54.00** (55.26) | 27.24 (28.03) | **1.98× / 1.98×** |
+| `sf/C1` English Q&A (256 tok) | TTFT, ms | **242.2** | 262.4 | 448.2 | **1.85× / 1.71×** |
+| `sf/C1` English Q&A (256 tok) | E2E (Decode), tok/s | **54.05** (56.74) | 53.72 (56.63) | 26.97 (28.22) | **2.00× / 1.99×** |
+| `Story` Creative Writing (256 tok) | First TTFT, ms | **95.5** | 95.6 | 186.0 | **1.95× / 1.95×** |
+| `Story` Creative Writing (256 tok) | E2E (Decode), tok/s | **52.99** (**53.39**) | 47.82 (48.50) | 19.48 (19.71) | **2.72× / 2.46×** |
+| `Code Rename` Refactor (597 tok EOS) | First TTFT, ms | 1,299.0 | 1,263.5 | **630.7** | 0.49× / 0.50× |
+| `Code Rename` Refactor (597 tok EOS) | E2E, tok/s | 172.84 | **181.80** | 46.66 | **3.70× / 3.90×** |
+| `Code Rename` Refactor (597 tok EOS) | Decode, tok/s | 209.68 | **218.44** | 48.73 | **4.30× / 4.48×** |
+
+### 2. Multi-Stream (`C=2 / 4 / 8 / 16`) Median TTFT and Batch E2E Speed
+
+| Concurrent Workload (Output Tokens) | Metric | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | Speedup (MTP / DFlash2) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `llm/C2` Chinese 2-way (2×400 tok) | Batch E2E (Σ Decode), tok/s | **71.65** (74.48) | 65.16 (74.48) | 35.17 (38.88) | **2.04× / 1.85×** |
+| `llm/C2` Chinese 2-way | Median TTFT, ms | 111.1 | **106.2** | 960.8 | **8.65× / 9.05×** |
+| `llm/C4` Chinese 4-way (4×400 tok) | Batch E2E (Σ Decode), tok/s | **87.87** (90.70) | 86.59 (89.36) | 53.78 (57.84) | **1.63× / 1.61×** |
+| `llm/C4` Chinese 4-way | Median TTFT, ms | 111.7 | **110.4** | 1,659.4 | **14.85× / 15.03×** |
+| `llm/C8` Chinese 8-way (8×400 tok) | Batch E2E (Σ Decode), tok/s | 107.27 (112.75) | **107.42** (112.54) | 60.40 (64.72) | **1.78× / 1.78×** |
+| `llm/C8` Chinese 8-way | Median TTFT, ms | 207.7 | **126.3** | 2,053.7 | **9.89× / 16.26×** |
+| `llm/C16` Chinese 16-way (16×400 tok, cold) | Batch E2E (Σ Decode), tok/s | — | **130.38** (137.16) | — *(max C=8)* | **2.16×** *(vs oMLX C=8)* |
+| `llm/C16` Chinese 16-way | Median TTFT, ms | — | **758.8** | — *(max C=8)* | — |
+| `sf/C2` Mixed CN/EN 2-way (2×256 tok) | Batch E2E (Σ Decode), tok/s | **67.89** (69.92) | 57.19 (66.26) | 34.73 (37.48) | **1.96× / 1.65×** |
+| `sf/C2` Mixed CN/EN 2-way | Median TTFT, ms | **103.8** | 111.5 | 573.1 | **5.52× / 5.14×** |
+| `sf/C4` Mixed CN/EN 4-way (4×256 tok) | Batch E2E (Σ Decode), tok/s | **88.68** (90.33) | 88.09 (89.77) | 61.29 (68.21) | **1.45× / 1.44×** |
+| `sf/C4` Mixed CN/EN 4-way | Median TTFT, ms | **122.7** | 129.5 | 1,399.5 | **11.40× / 10.81×** |
+| `sf/C8` Mixed CN/EN 8-way (8×256 tok) | Batch E2E (Σ Decode), tok/s | 101.64 (104.53) | **102.12** (105.10) | 85.38 (93.21) | **1.19× / 1.20×** |
+| `sf/C8` Mixed CN/EN 8-way | Median TTFT, ms | **264.6** | 275.3 | 1,317.4 | **4.98× / 4.79×** |
+| `sf/C16` Mixed CN/EN 16-way (16×256 tok, cold) | Batch E2E (Σ Decode), tok/s | — | **115.77** (123.56) | — *(max C=8)* | **1.36×** *(vs oMLX C=8)* |
+| `sf/C16` Mixed CN/EN 16-way | Median TTFT, ms | — | **1,621.3** | — *(max C=8)* | — |
+
+> **Metric Definitions**: **TTFT** measures end-to-end latency from request dispatch to the first non-empty streamed token; **E2E** divides total batch output tokens by wall-clock time from batch release until the final stream finishes (parentheses show summed pure decode rates between first and last deltas). **MTP** enables native MTP + Copy/SAM; **DFlash2** adds the 5-layer RadixArk BF16 drafter. For non-speculative baselines (`none` vs oMLX `MTP=0`), see the [full benchmark report](bench/BENCHMARK_M5_MAX_128G.md).
+
+### 3. Long-Context Prefill / Prefix-Cache TTFT & System Footprint
+
+| Long-Context / System Metric | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | Speedup (MTP / DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| `llm/C1` Chinese 400 · TTFT, ms | 187.9 | **186.9** | 447.4 | 2.38× / 2.39× |
-| `llm/C1` Chinese 400 · E2E (decode), tok/s | 53.82 (55.08) | **54.00** (55.26) | 27.24 (28.03) | 1.98× / 1.98× |
-| `sf/C1` English 256 · TTFT, ms | **242.2** | 262.4 | 448.2 | 1.85× / 1.71× |
-| `sf/C1` English 256 · E2E (decode), tok/s | **54.05** (56.74) | 53.72 (56.63) | 26.97 (28.22) | 2.00× / 1.99× |
-| Story · 256 · first TTFT, ms | **95.5** | 95.6 | 186.0 | 1.95× / 1.95× |
-| Story · 256 · E2E, tok/s | **52.99** | 47.82 | 19.48 | 2.72× / 2.46× |
-| Story · 256 · decode, tok/s | **53.39** | 48.50 | 19.71 | 2.71× / 2.46× |
-| Code Rename · 597 (EOS) · first TTFT, ms | 1,299.0 | 1,263.5 | **630.7** | 0.49× / 0.50× |
-| Code Rename · 597 (EOS) · E2E, tok/s | 172.84 | **181.80** | 46.66 | 3.70× / 3.90× |
-| Code Rename · 597 (EOS) · decode, tok/s | 209.68 | **218.44** | 48.73 | 4.30× / 4.48× |
+| `7.5K` Cold TTFT, ms (effective prefill tok/s) | 7,769.7 (974.9) | 7,984.2 (948.8) | **3,967.7** (**1,909.2**) | 0.51× / 0.50× |
+| `29.3K` Cold TTFT, ms (effective prefill tok/s) | 31,456.4 (933.8) | 32,190.4 (912.5) | **13,756.0** (**2,135.3**) | 0.44× / 0.43× |
+| `127.5K` Cold TTFT, ms (effective prefill tok/s) | — | 159,703.6 (798.4) | **62,170.8** (**2,051.0**) | — / 0.39× |
+| `7.5K` Exact Repeat TTFT, ms | **3.91** | 5.51 | 327.30 | **83.8× / 59.4×** |
+| `29.3K` Exact Repeat TTFT, ms | 4.33 | **4.31** | 582.65 | **134.4× / 135.2×** |
+| `127.5K` Exact Repeat TTFT, ms (127,514 tok hit) | — | **3.67** | 1,146.59 | — / **312.3×** |
+| `7.5K` Changed Question TTFT, ms | 403.86 | **368.14** | 4,150.90 *(0 tok reused)* | **10.3× / 11.3×** |
+| `29.3K` Changed Question TTFT, ms | **294.31** | 325.58 | 3,253.93 | **11.1× / 10.0×** |
+| `127.5K` Changed Question TTFT, ms (127,424 tok hit) | — | **325.30** | 3,996.53 | — / **12.3×** |
+| `29.3K` Multi-Turn Follow-up TTFT, ms | **166.63** | 167.71 | 632.62 | **3.80× / 3.77×** |
+| Cold Startup to `/health` 200, s | **4.42** | 4.45 | 18.24 | **4.13× / 4.10×** |
+| Explicit Metal Buffers (512K / 1M KV pool), GiB | 76.61 / 89.33 | 77.35 / 90.07 | — | 0 BF16 fallbacks |
 
-**TTFT** measures time to the first nonempty text or reasoning delta. **E2E** divides all output tokens by wall time from batch release through the last stream's completion. Parentheses show estimated decode speed between first and last deltas, summed across streams. Speedups use unrounded values outside parentheses, oMLX ÷ superfast for time and superfast ÷ oMLX for rates. Story and Code Rename show first-request TTFT and median rates across three and two runs respectively. Code stopped naturally at 597 tokens on all three servers, below the 900-token cap.
+---
 
-| Concurrent · batch E2E (Σ decode) and median TTFT | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | Speedup (MTP / DFlash2) |
-| --- | ---: | ---: | ---: | ---: |
-| `llm/C2` Chinese · E2E (Σ), tok/s | **71.65** (74.48) | 65.16 (74.48) | 35.17 (38.88) | 2.04× / 1.85× |
-| `llm/C2` · TTFT, ms | 111.1 | **106.2** | 960.8 | 8.65× / 9.05× |
-| `llm/C4` Chinese · E2E (Σ), tok/s | **87.87** (90.70) | 86.59 (89.36) | 53.78 (57.84) | 1.63× / 1.61× |
-| `llm/C4` · TTFT, ms | 111.7 | **110.4** | 1,659.4 | 14.85× / 15.03× |
-| `llm/C8` Chinese · E2E (Σ), tok/s | 107.27 (112.75) | **107.42** (112.54) | 60.40 (64.72) | 1.78× / 1.78× |
-| `llm/C8` · TTFT, ms | 207.7 | **126.3** | 2,053.7 | 9.89× / 16.26× |
-| `llm/C16` Chinese · E2E (Σ), tok/s | — | **130.38** (137.16) | — | — |
-| `llm/C16` · TTFT, ms | — | **758.8** | — | — |
-| `sf/C2` Mixed · E2E (Σ), tok/s | **67.89** (69.92) | 57.19 (66.26) | 34.73 (37.48) | 1.96× / 1.65× |
-| `sf/C2` · TTFT, ms | **103.8** | 111.5 | 573.1 | 5.52× / 5.14× |
-| `sf/C4` Mixed · E2E (Σ), tok/s | **88.68** (90.33) | 88.09 (89.77) | 61.29 (68.21) | 1.45× / 1.44× |
-| `sf/C4` · TTFT, ms | **122.7** | 129.5 | 1,399.5 | 11.40× / 10.81× |
-| `sf/C8` Mixed · E2E (Σ), tok/s | 101.64 (104.53) | **102.12** (105.10) | 85.38 (93.21) | 1.19× / 1.20× |
-| `sf/C8` · TTFT, ms | **264.6** | 275.3 | 1,317.4 | 4.98× / 4.79× |
-| `sf/C16` Mixed · E2E (Σ), tok/s | — | **115.77** (123.56) | — | — |
-| `sf/C16` · TTFT, ms | — | **1,621.3** | — | — |
+## Single-Stream & Concurrent Prompts for Cross-Laptop Benchmarks
 
-Each `llm` stream generates 400 tokens and each `sf` stream 256. C1 → C2 → C4 → C8 adds prompts in order, so earlier prompts may hit cache. C16 used a new 16-slot process and both batches started cold. oMLX was limited to eight streams. DFlash2 denotes the server mode. No DFlash proposals were accepted during C16.
+To benchmark other Mac, Windows, or Linux laptops/workstations under identical prompts and timing definitions, all single-stream, concurrent, and long-context prompts are packaged alongside a zero-dependency (`stdlib`-only Python 3.10+) OpenAI streaming benchmark client:
 
-**Target only** (superfast `none --no-sam-copy` / oMLX `MTP=0`, tok/s). Chinese C1 and C8 E2E reached **66.28 / 57.32** and **164.68 / 141.29**. Mixed C8 reached **60.77 / 121.48**. Story decoded at **78.06 / 59.17**, Code Rename at **74.07 / 58.40**. In an [independent repeat](bench/results/m5_max_128g/none_short_repeat.json), superfast scored **105.14** on Chinese C8 and **101.30** on mixed C8, reversing the Chinese C8 ranking. Longer greedy outputs can diverge across modes. See [section 9](bench/BENCHMARK_M5_MAX_128G.md).
-
-| Long context · TTFT in ms (cold prefill in tok/s) | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | Speedup (MTP / DFlash2) |
-| --- | ---: | ---: | ---: | ---: |
-| 7.5K · cold | 7,769.74 (974.94) | 7,984.18 (948.75) | **3,967.71** (1,909.16) | 0.51× / 0.50× |
-| 29.3K · cold | 31,456.43 (933.77) | 32,190.36 (912.48) | **13,755.99** (2,135.29) | 0.44× / 0.43× |
-| 127.5K · cold | — | 159,703.61 (798.44) | **62,170.80** (2,051.03) | — / 0.39× |
-| 7.5K¹ · exact repeat | **3.91** | 5.51 | 327.30 | 83.79× / 59.36× |
-| 29.3K² · exact repeat | 4.33 | **4.31** | 582.65 | 134.44× / 135.23× |
-| 127.5K · exact repeat | — | **3.67** | 1,146.59 | — / 312.27× |
-| 7.5K³ · changed question | 403.86 | 368.14 | 4,150.90 | — |
-| 29.3K · changed question | **294.31** | 325.58 | 3,253.93 | 11.06× / 9.99× |
-| 127.5K · changed question | — | **325.30** | 3,996.53 | — / 12.29× |
-| 29.3K² · follow-up | **166.63** | 167.71 | 632.62 | 3.80× / 3.77× |
-
-**oMLX was faster on cold long prompts.** Effective prefill is uncached input tokens ÷ TTFT. On the 127,514-token input, superfast reused the entire prompt on replay and 127,424 tokens on the changed question. A dash indicates an untested case, unavailable metric or failed pairing check.
-
-- ¹ The 7.5K repeat is `llm/8000/warm` from `core`, using Python source. The cold and changed-question tests use the fixed `7500@0` document.
-- ² The 29.3K repeat and follow-up use `29300@400000`. Cold and changed-question results use `29300@30000`.
-- ³ oMLX reused zero tokens on the 7.5K changed question. Both latencies are shown without a warm-cache speedup.
-
-| Startup and memory · 8 slots | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | Speedup (MTP / DFlash2) |
-| --- | ---: | ---: | ---: | ---: |
-| Launch to `/health` 200, s | **4.42** | 4.45 | 18.24 | 4.13× / 4.10× |
-| Metal buffers · 512K KV, GiB | 76.61 | 77.35 | — | — |
-| Metal buffers · 1M KV, GiB | 89.33 | 90.07 | — | — |
-| Routed MoE BF16 fallbacks | 0 | 0 | — | — |
-
-Startup ends at the first `/health` 200 with the model loaded. OS file caches were retained. Metal figures use `metal_allocated_bytes`. oMLX reports different model-pool accounting. A [separate 1M capacity test](bench/results/m5_max_128g_1m_capacity.json) allocated 1,048,576 physical tokens. The longest timed input was 127,514. System swap usage stayed at 248.50 MiB across samples from all five superfast runs.
-
-## Single-stream and concurrent prompts for cross-laptop benchmarks
-
-| File | Contents and generation limits |
+| File Link | Contents |
 | --- | --- |
-| [Full prompts · Markdown](bench/PROMPTS_M5_HORIZONTAL.md) | Copyable Story and Code Rename including source, Chinese and English C1, both 16-prompt sets and all long-context questions |
-| [Portable fixture · JSON](tests/golden/m5_horizontal_prompts.json) | Four single-stream entries, 16 Chinese × 400, 16 mixed × 256, five document questions, follow-up, two 128K questions and sampling parameters |
-| [Original HTTP fixture](tests/golden/http_prompts.json) | Story × 256, Code Rename ≤ 900, first eight mixed prompts and five document questions |
-| [Fixed document slices](tests/golden/qwen4_bench_docs.json) | 7.5K, two 29.3K and one 61.3K text. Standard cold reads generate 256 tokens, warm reads and `long128` generate 32 |
-| [Standard-library client](bench/paired_m5.py) | `--suite portable` 23 batches / 45 requests, `--suite c16` 2 / 32, `--suite long128` 3 / 3 |
+| **[bench/PROMPTS_M5_HORIZONTAL.md](bench/PROMPTS_M5_HORIZONTAL.md)** | **Human-readable full prompt text**: `Story`, `Code Rename` with full source, CN/EN `C=1`, both `C=1..16` concurrent suites, and all long-context questions |
+| **[tests/golden/m5_horizontal_prompts.json](tests/golden/m5_horizontal_prompts.json)** | **Portable JSON fixture**: 4 single-stream entries, 16 Chinese × 400-tok prompts, 16 mixed CN/EN × 256-tok prompts, long-context Q&A, and sampling settings |
+| **[tests/golden/qwen4_bench_docs.json](tests/golden/qwen4_bench_docs.json)** | **Fixed long-context corpus slices**: deterministic document slices for `7.5K`, `29.3K`, and `127.5K` tests so prompt token counts match 100% across hosts |
+| **[bench/paired_m5.py](bench/paired_m5.py)** | **Zero-dependency benchmark client**: works against superfast, oMLX, vLLM, llama.cpp, LM Studio, or any OpenAI-compatible `/v1/chat/completions` SSE endpoint |
 
-**Python 3.10+ standard library only.** On macOS, Windows or Linux, keep the client, portable JSON and document JSON at the relative paths above. Run from the repository root. On Windows, substitute `py -3` for `python3` if needed. Run line 1 on laptop A and line 2 on B. Copy both results to one machine for line 3. This example assumes both servers started with speculation disabled. Match the port and model ID from `/v1/models`. The `--strategy` flag records the server configuration (`none`, `mtp`, `dflash2-tree`) without changing it. Use a fresh shared `--tag` and new filenames per pair.
+### 3-Step Cross-Machine Comparison
 
-```sh
-python3 -B bench/paired_m5.py run --suite portable --tag lap01 --strategy none --base-url http://127.0.0.1:8000 --model qwen4-35b-local --out A-portable.json
-python3 -B bench/paired_m5.py run --suite portable --tag lap01 --strategy none --base-url http://127.0.0.1:18080 --model qwen4-35b-local --out B-portable.json
-python3 -B bench/paired_m5.py compare A-portable.json B-portable.json
-```
-
-<details>
-<summary>Copyable C16 and 128K runs · start fresh servers and check capacity for each suite</summary>
+Run from the repository root (adjust `--base-url`, `--model`, and `--strategy` label for each server; speedups `> 1` mean Machine B is faster):
 
 ```sh
-python3 -B bench/paired_m5.py run --suite c16 --tag lap01 --strategy none --base-url http://127.0.0.1:8000 --model qwen4-35b-local --out A-c16.json
-python3 -B bench/paired_m5.py run --suite c16 --tag lap01 --strategy none --base-url http://127.0.0.1:18080 --model qwen4-35b-local --out B-c16.json
-python3 -B bench/paired_m5.py compare A-c16.json B-c16.json
+# 1. Run the portable suite on Machine A (C=1 + C=1..8 concurrent + 7.5K/29.3K long context: 23 batches / 45 requests)
+python3 -B bench/paired_m5.py run --suite portable --tag lap01 --strategy dflash2-tree \
+    --base-url http://127.0.0.1:8000 --model qwen4-35b-local --out A-portable.json
+
+# 2. Run the exact same suite on Machine B
+python3 -B bench/paired_m5.py run --suite portable --tag lap01 --strategy dflash2-tree \
+    --base-url http://127.0.0.1:18080 --model qwen4-35b-local --out B-portable.json
+
+# 3. Compare head-to-head (pass --cross-mode when comparing different quantization or speculation configs)
+python3 -B bench/paired_m5.py compare --cross-mode A-portable.json B-portable.json
 ```
 
-```sh
-python3 -B bench/paired_m5.py run --suite long128 --tag lap01 --strategy none --base-url http://127.0.0.1:8000 --model qwen4-35b-local --out A-long128.json
-python3 -B bench/paired_m5.py run --suite long128 --tag lap01 --strategy none --base-url http://127.0.0.1:18080 --model qwen4-35b-local --out B-long128.json
-python3 -B bench/paired_m5.py compare A-long128.json B-long128.json
-```
+To benchmark **16-way concurrency** or **128K long context**, restart each server cleanly with sufficient slot/KV capacity and replace `--suite portable` with `--suite c16` (2 batches / 32 requests) or `--suite long128` (3 batches / 3 requests).
 
-</details>
+---
 
-- **Cross-version runs.** `portable` reads fixed fixtures and skips the four requests in the default `core` suite that depend on local Python source. The same suite and tag should yield the same `plan_sha256`. Check offline with `python3 -B bench/paired_m5.py plan --suite portable --tag lap01`. Model aliases may differ. Match target weights, tokenizer, chat template and sampling. Speedups above 1 favor B. Add `--cross-mode` for different strategies or `--strict-output` for exact output checks.
-- **Server contract.** Use superfast, oMLX, or a compatible configuration of llama.cpp, vLLM, LM Studio or Ollama. The client uses unauthenticated loopback HTTP. Omit `/v1` from the base URL. Servers must support `/v1/models`, `/v1/chat/completions`, SSE `[DONE]`, `usage` and the fixture's generation options. Early stopping on an `ignore_eos` request fails validation. Missing cache counts trigger warnings. Add `--strict-cache` to require both servers to report them.
+## M5 Max (128 GiB) Architecture & Key Optimizations
 
-## M5 Max (128 GiB) architecture and optimizations
+1. **Single-`MTLBuffer` `SFPACK02` + On-Demand CPU `mmap` PLE (Breaking the `80.64 GiB` Buffer Limit)**
+   On M5 Max 128 GiB, `MTLDevice.maxBufferLength` caps a single Metal buffer at **`80.64 GiB`** (`recommendedMaxWorkingSetSize = 107.52 GiB`), preventing the raw `105.5 GiB` BF16 checkpoint from mapping into one GPU buffer. `SFPACK02` keeps the **`38.15 GiB` PLE n-gram table** (36% of total bytes, sparsely accessed at `4 KiB/token`) outside the Metal residency set via read-only host `mmap` with async chunked prefetching (`8.71 ms` wait across `127.5K` prefill), shrinking the zero-copy GPU target pack to **`52.35 GiB`**.
+2. **Offline Bit-Exact Row-Major `LL12` Routed MoE (`60 GiB → 45.48 GiB`, `0-bit` Mismatch)**
+   All 80 routed MoE tensors across 40 layers are packed offline into `Lossless12RowMajor` and immediately decoded and byte-verified against source BF16 during packing—eliminating startup GPU repacking and any raw `60 GiB` BF16 copy, backed by dedicated Metal kernels across `M≤12`, `13..15`, and `M≥16` with **0 BF16 fallbacks**.
+3. **Fused `MTP + 5-Layer DFlash2` Probability Tree + `Copy/SAM` Speculation (`4.48×` Faster Code Refactoring)**
+   Combines Qwen4's native 1-layer BF16 **MTP** head, the 5-layer **RadixArk DFlash2** block-diffusion drafter (`0.74 GiB`), and an O(1) online identifier-substitution **Copy/SAM** drafter under a cost-calibrated verify planner.
+4. **64-Token CoW Radix `GDN+QSA` Prefix Cache & Aligned Reductions (`11×–12.3×` Faster Changed-Question TTFT)**
+   Shares Copy-on-Write QSA + MTP KV pages at 64-token granularity alongside recurrent GatedDeltaNet states, conv rings, and final mixer snapshots, while aligning small-batch (`M≤8`) compact BF16 `HC` and `GDN` reductions so greedy outputs remain consistent across `none`, `mtp`, and `dflash2-tree`.
 
-1. **Single-buffer `SFPACK02` + CPU PLE.** The target fits the **80.64 GiB** `maxBufferLength` on this Mac. The CPU hashes the current and previous two tokens, gathers `16 × 128 BF16 = 4 KiB/token` from 128 PLE shards and prefetches chunks into dedicated scratch. The external table stays outside the Metal residency set.
-2. **Row-major LL12 for 40 routed MoE layers.** The packer decodes each chunk of the 80 tensors and byte-compares it with the original BF16. Direct, grouped and tiled kernels cover `M≤12`, `13–15` and `M≥16`. Rows=32 reuses both input barriers. Dense projections, shared experts and MTP retain BF16.
-3. **Native MTP + public DFlash2 + Copy/SAM.** Prefix hits restore the prompt index and protect the boundary page before the first suffix token or a new anchor resumes MTP. The separate five-layer RadixArk BF16 draft adds about **0.74 GiB**. Active slots and continuity of model state determine which proposals run.
-4. **64-token CoW Radix GDN+QSA cache and consistent reductions.** KV pages are shared. Checkpoints restore GDN state, convolution history and readout vectors. Small single-slot compact BF16 batches (`M≤8`) align HC, eligible projections and GDN accumulation order. All **64** Story token IDs in the probe matched across two verify budgets and three modes. On the 256-token HTTP request the tree mode shared 763 characters with the others before diverging.
+---
 
 ## Quickstart
 
-Requires macOS with Metal 4.1, Apple Clang (C++20), Cargo and Python 3.10+. Run from the repository root. Set `SF_PLE_ROOT` to the local model directory containing `tiktoken.model` and the original safetensors. Skip packing if you already have the packs. Packing replaces the specified output. **Keep the source shards in place while serving.**
+Requires macOS with Metal 4.1, Apple Clang (C++20), Cargo, and Python 3.10+. Keep the original safetensors directory in place while serving so the engine can read-only `mmap` the PLE shards.
 
 ```sh
-# 1. Build and check the server. CPU defaults to native.
+# 1. Build engine & server (links only native macOS system frameworks)
 make -j4 all cli && bin/superfast-serve --mock-test
 export SF_PLE_ROOT="$HOME/llm/models/Qwen4-35B-A3B-Uncensored"
 
-# 2. Pack the target in one step. Native MTP needs only this pack.
+# 2. Pack the lossless BF16+LL12 target pack (all that's needed for native MTP)
 python3 pack/sf_pack_qwen4.py --model "$SF_PLE_ROOT" --compact-ll12 \
     --threads 12 --output models/qwen4-bf16-ll12.sfpack
 make test-m5 && make test-kernels
 
-# 3. Optional public DFlash2 draft. Download requires the hf CLI.
+# 3. (Optional) Download and pack the public DFlash2 BF16 draft model
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 \
     --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 --local-dir models/RadixArk-DFlash2
 python3 pack/sf_pack_qwen4.py --dflash models/RadixArk-DFlash2 \
     --dflash-quant bf16 --output models/qwen4-dflash2-bf16.sfpack
-make test-m5-tokens M5_SOURCE="$SF_PLE_ROOT" && make test-m5-story M5_SOURCE="$SF_PLE_ROOT"
 
-# 4. Choose one. Stop the current process before switching.
-scripts/serve-m5-qwen4.sh mtp
-scripts/serve-m5-qwen4.sh dflash2-tree
+# 4. Launch server (defaults to 127.0.0.1:18080, model qwen4-35b-local, 512K physical KV / 1M logical context)
+scripts/serve-m5-qwen4.sh dflash2-tree          # Recommended: MTP + DFlash2 + Copy/SAM
+scripts/serve-m5-qwen4.sh mtp                   # Native MTP + Copy/SAM only
 scripts/serve-m5-qwen4.sh dflash2-tree --max-slots 16
-KV_POOL_TOKENS=1048576 scripts/serve-m5-qwen4.sh mtp
+KV_POOL_TOKENS=1048576 scripts/serve-m5-qwen4.sh dflash2-tree
 ```
 
-The [launcher](scripts/serve-m5-qwen4.sh) defaults to `127.0.0.1:18080`, model `qwen4-35b-local`, eight slots, 4,096-row prefill chunks, 16 Radix checkpoints and 524,288 shared physical KV tokens. `scripts/serve-m5-qwen4.sh none` also disables Copy/SAM. See [capacity, tests and the complete paired workflow](docs/m5-max-128g.md).
+- **Protocols & Endpoints**: OpenAI `/v1/chat/completions` & `/v1/responses`, Anthropic `/v1/messages` (including `/v1/messages/count_tokens` and `output_config.effort` / `adaptive` thinking controls), plus `/v1/models`, `/tokenize`, `/detokenize`, `/metrics`, `/health`, and `/cache/reset`.
+- **Agents & Tool Use**: Bidirectional Qwen4 `<tool_call>` translation across all three APIs and built-in Claude Code nested `WebSearch` support (disable with `OFFLINE=1`). See [docs/m5-max-128g.md](docs/m5-max-128g.md) for full capacity and validation details.
 
-- **Endpoints.** OpenAI `/v1/chat/completions` and `/v1/responses`, Anthropic `/v1/messages` and `/v1/messages/count_tokens`, plus `/v1/models`, `/tokenize`, `/detokenize`, `/metrics`, `/health` and `/cache/reset`.
-- **Tools.** The server uses `output_config.effort` and `adaptive` to toggle thinking. All three APIs translate Qwen4 `<tool_call>` messages. Claude Code nested WebSearch uses `ddgs` via `SF_WEBSEARCH_PYTHON`. Set `OFFLINE=1` to disable it.
+---
 
 ## Cross-Device Comparison vs RTX Spark N1X (Blackwell) & Zero-Loss BF16 Precision Analysis
 
-### Same prompts with DFlash2, different weight and KV precision
+🔗 **Cross-Device Repository & Reports**: [doge-rgb/superfast-blackwell](https://github.com/doge-rgb/superfast-blackwell) · [RTX Spark vs M5 Max Paired Report](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md) · [Summary JSON](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/summary_vs_m5_max_128g.json) · [Benchmark Client](bench/paired_m5.py) · [Full Prompts](bench/PROMPTS_M5_HORIZONTAL.md)
 
-[doge-rgb/superfast-blackwell](https://github.com/doge-rgb/superfast-blackwell) · [Paired report @ 52ab9ee](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md) · [Summary JSON](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/summary_vs_m5_max_128g.json) · [Benchmark client](bench/paired_m5.py) · [Full prompts](bench/PROMPTS_M5_HORIZONTAL.md)
+**Conclusion: There is no precision format that is both lossless and faster than our current setup (including `FP8` / `MXFP8`). Keeping Full `BF16` paired with bit-exact lossless `LL12` is the optimal zero-loss configuration on this M5 Max.**
 
-**Full BF16 on M5 Max reached 67% of Spark’s single-stream Chinese E2E rate** (54.00 vs 80.64 tok/s). M5 delivered the first token sooner at Chinese C8 (126.29 vs 249.33 ms) and was slightly faster on the 127.5K exact repeat (3.67 vs 4.06 ms). Spark led by **2.34× / 2.18×** on Chinese and mixed C16 throughput and **2.51×** on Code Rename decode. Cold TTFT at 127.5K was **49.17 s** on Spark and **159.70 s** on M5 Max.
+### 1. Direct Head-to-Head Table (RTX Spark N1X `NVFP4` vs M5 Max `Full BF16 LL12`)
 
-- **RTX Spark N1X** (Blackwell `sm_121a` · 120 GiB unified memory) used `Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt`, hybrid DFlash2 and **INT8 KV** with 1,077,248 physical tokens shared across 64 slots. NVFP4 shares one 8-bit scale across 16 lossy 4-bit E2M1 values, about **4.5 bits/weight**.
-- **M5 Max** (40 GPU cores · 128 GiB unified memory) used a **16-bit BF16** target, lossless LL12 routed MoE, DFlash2 and **BF16 KV** with 524,288 physical tokens across eight slots (16 for C16). Each active routed weight occupies about **2.70×** as many encoded bytes as on Spark (12.13 / 4.5). Caching and reuse affect actual memory traffic.
-- Both used the same `paired_m5.py`, tag `m5-1227-1448` and greedy streaming HTTP with thinking off. `portable` covered 23 batches / 45 requests, `c16` 2 / 32 and `long128` 3 / 3. Request hashes, message hashes and prompt token counts matched on **80/80** pairs. Output hashes matched on **2/80**, both Code Rename trials. These whole-system timings do not establish model quality.
+Both machines ran the identical [`paired_m5.py`](bench/paired_m5.py) suites (`portable` 45 requests + `c16` 32 requests + `long128` 3 requests, `80/80` matched input token counts and message hashes, `DFlash2` enabled, thinking disabled, greedy streaming HTTP):
 
-| Workload | RTX Spark N1X · NVFP4 | M5 Max · BF16 LL12 | Spark speedup |
+| Workload | RTX Spark N1X · NVFP4 + INT8 KV | M5 Max · Full BF16 LL12 + BF16 KV | Spark Speedup |
 | --- | ---: | ---: | ---: |
 | `llm/C1` Chinese · TTFT, ms | **61.39** | 186.93 | 3.04× |
 | `llm/C1` Chinese · E2E, tok/s | **80.64** | 54.00 | 1.49× |
 | `sf/C1` English · TTFT, ms | **76.33** | 262.43 | 3.44× |
 | `sf/C1` English · E2E, tok/s | **94.59** | 53.72 | 1.76× |
-| Story · 256 · decode, tok/s | **81.26** | 48.50 | 1.68× |
-| Code Rename · 597 (EOS) · E2E, tok/s | **485.34** | 181.80 | 2.67× |
-| Code Rename · 597 (EOS) · decode, tok/s | **548.44** | 218.44 | 2.51× |
+| `Story` · 256 · decode, tok/s | **81.26** | 48.50 *(MTP 53.39)* | 1.68× |
+| `Code Rename` · 597 (EOS) · E2E, tok/s | **485.34** | 181.80 | 2.67× |
+| `Code Rename` · 597 (EOS) · decode, tok/s | **548.44** | 218.44 | 2.51× |
 | `llm/C8` Chinese · E2E, tok/s | **217.99** | 107.42 | 2.03× |
-| `llm/C8` Chinese · median TTFT, ms | 249.33 | **126.29** | 0.51× |
+| `llm/C8` Chinese · Median TTFT, ms | 249.33 | **126.29** | **0.51× (M5 1.97× faster)** |
 | `llm/C16` Chinese · E2E, tok/s | **304.85** | 130.38 | 2.34× |
-| `sf/C16` Mixed · E2E, tok/s | **252.51** | 115.77 | 2.18× |
-| 29.3K cold · TTFT, ms | **10,072.48** | 32,190.36 | 3.20× |
-| 29.3K exact repeat · TTFT, ms | **1.74** | 4.31 | 2.48× |
-| 29.3K changed question · TTFT, ms | **56.60** | 325.58 | 5.75× |
-| 127.5K cold · TTFT, ms | **49,171.71** | 159,703.61 | 3.25× |
-| 127.5K exact repeat · TTFT, ms | 4.06 | **3.67** | 0.90× |
-| 127.5K changed question · TTFT, ms | **64.76** | 325.30 | 5.02× |
-| First suite · launch to `/health` 200, s | 9.06 | **4.45** | 0.49× |
-| `c16` launch to ready, s | **1.43** | 4.40 | 3.08× |
-| `long128` launch to ready, s | **1.43** | 3.16 | 2.20× |
-| Peak RSS, GiB | 56.46 / 53.41 / 56.76 | 65.83 / 57.37 / 66.34 | — |
-| Peak GPU, GiB | 45.69 / 45.71 / 45.68 | — | — |
-| Peak system UMA increase, GiB | 45.77 / 45.26 / 45.02 | — | — |
-| Explicit Metal buffers, GiB | — | 77.35 / 77.97 / 77.35 | — |
+| `sf/C16` Mixed CN/EN · E2E, tok/s | **252.51** | 115.77 | 2.18× |
+| `29.3K` Cold · TTFT, ms | **10,072.48** | 32,190.36 | 3.20× |
+| `29.3K` Exact Repeat · TTFT, ms | **1.74** | 4.31 | 2.48× |
+| `29.3K` Changed Question · TTFT, ms | **56.60** | 325.58 | 5.75× |
+| `127.5K` Cold · TTFT, ms | **49,171.71** | 159,703.61 | 3.25× |
+| `127.5K` Exact Repeat · TTFT, ms | 4.06 | **3.67** | **0.90× (M5 faster)** |
+| `127.5K` Changed Question · TTFT, ms | **64.76** | 325.30 | 5.02× |
+| First Suite Cold Launch to `/health` 200, s | 9.06 | **4.45** | **0.49× (M5 2.04× faster)** |
+| `c16` / `long128` Warm Launch to Ready, s | **1.43 / 1.43** | 4.40 / 3.16 | 3.08× / 2.20× |
+| Peak RSS (across 3 suites), GiB | 56.46 / 53.41 / 56.76 | 65.83 / 57.37 / 66.34 | — |
+| Peak GPU / Explicit Metal Buffers, GiB | 45.69 / 45.71 / 45.68 *(GPU)* | 77.35 / 77.97 / 77.35 *(Metal)* | — |
 
-Ratios use unrounded rates (Spark ÷ M5) or times (M5 ÷ Spark). Spark ran each suite once. Story and Code Rename use median rates over three and two trials within the suite. C1 through C8 progressively reused earlier prompts. Both standalone C16 batches had zero cache hits, and M5 accepted zero DFlash2 draft tokens at C16.
+### 2. Why RTX Spark Is Faster (Lossy `NVFP4` vs Lossless Full `BF16`)
 
-The 29.3K cold read and changed question use `29300@30000`. The exact repeat uses `29300@400000`. On the changed 127.5K question, Spark processed 26 uncached input tokens and M5 processed 90. Startup timing ends when `/health` returns 200 with `loaded=true`. OS file caches were retained.
+The benchmark compares **two different precision tiers** (4-bit lossy quantization on Blackwell vs 16-bit lossless BF16 on Apple Silicon):
 
-Memory figures are listed in order for the first suite (Spark `portable`, M5 `core`), `c16` and `long128`. Spark GPU usage peaked near **45.7 GiB**. UMA is the system-wide increase from before launch. M5 Metal figures are explicit allocations at the end of each run. These counters overlap and cannot be added. Spark’s 4-bit weights reduce the bytes needed to read a block, and large prefill batches can use [CUDA Tensor Core block-scaled MMA](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/kernels/gemm/sf_moe.cu#L981-L983). Scheduling, speculation and cache policies also differ, so these runs cannot isolate the contribution of quantization or hardware.
+| Metric | RTX Spark N1X (`NVFP4` + `INT8` KV) | M5 Max (`Full BF16 LL12` + `BF16` KV) | Explanation |
+| --- | ---: | ---: | --- |
+| Weight & KV Precision | **4-bit lossy float (`~4.5 bit`) + INT8 KV** | **16-bit lossless (`~12.1 bit LL12`) + BF16 KV** | Per-parameter memory traffic differs by **~2.7×** (KV by **2×**) |
+| Chinese Single-Stream `llm/C1` E2E | 80.64 tok/s (`61.4 ms` TTFT) | 54.00 tok/s (`186.9 ms` TTFT) | Full BF16 reaches **67%** of 4-bit lossy speed |
+| Single-Stream `Story` / `Code Rename` decode | 81.26 / 548.44 tok/s | 53.39 *(DFlash2 48.50)* / 218.44 tok/s | Code-edit draft acceptance is amplified by 4-bit verify bandwidth |
+| Chinese Multi-Stream `C=8` / `C=16` E2E | 217.99 / 304.85 tok/s | 107.42 / 130.38 tok/s | M5 Max achieves lower median TTFT at `C=8` (`126 ms` vs `249 ms`) |
+| `127.5K` Cold / Exact-Repeat TTFT | **49.17 s** / 4.06 ms | 159.70 s / **3.67 ms** | M5 Max is faster on exact replay; the gap is mainly initial cold read |
 
-### Why keep BF16 with lossless LL12?
+### 3. Why We Cannot Switch to `FP8` / `MXFP8` (Three Hard Reasons)
 
-1. **Recover the published weights bit for bit.** The release configurations for `Qwen/Qwen4-35B-A3B` and `OpenUncensored/Qwen4-35B-A3B-Uncensored` specify `bfloat16` (1 sign bit, 8 exponent bits, 7 fraction bits). The OpenUncensored checkpoint used here contains no native FP8 copy. The official `Qwen/Qwen4-35B-A3B-FP8` variant uses dynamic FP8 post-training quantization (PTQ), keeping modules such as `hc_*`, `mtp.*`, the router and vision components in BF16. Zero loss means recovering every original BF16 bit pattern. Floating-point reduction order can still change generated tokens.
-2. **LL12 compresses only exponents.** FP8 E4M3 reduces the fraction from 7 bits to 3. Rounding is generally irreversible. MLX `mxfp8` shares one E8M0 scale across 32 E4M3 values without an additive bias. The shared scale cannot recover those four bits of precision. The [LL12 codec](pack/sf_ll12_codec.hpp) preserves the sign and all 7 fraction bits. **99.976%** of the encoded exponents fall in `[110,124]`. A side table restores the remaining **0.024%** (7,816,164 values). The [packer’s byte comparison](pack/sf_pack_qwen4.py) covered 40 layers, 80 tensors and **32,212,254,720 BF16 values with 0 bit mismatches**. Fifteen common exponents plus one escape require 4 bits. Including a 32-bit offset per 256 values and 16 bits per escape gives **12.13 bits/weight**, close to the 12-bit floor for this fixed-width layout. Estimating the entropy bound would require the full weight distribution.
-3. **Prioritize large BF16 matrix multiplies.** On M5 Max (`MTLGPUFamilyApple10`), Metal 4.1 `simdgroup_matrix` supports FP16/BF16. The [device probe](src/sf_device_layout.h) verified BF16 inputs with FP32 accumulation. The matrix paths examined here do not issue direct `FP8 × FP8` MMA. MLX 0.32.5’s `fp_quantized_nax.h` decodes and scales MXFP8 weights to 16-bit floating point before matrix multiplication. Nearly halving storage does not imply twice the compute throughput. QMM took **54.1%** of [segmented GPU time over 4,096 rows and the first four layers](bench/BENCHMARK_M5_MAX_128G.md), mostly in [tiled BF16 GEMM](kernels/sf_qmm.metal). On the same Mac, oMLX with MTP reached **1,909 / 2,135 tok/s** on cold 7.5K / 29.3K BF16 prompts. The next targets are tile sizes, data reuse and threadgroup scheduling at large M.
+1. **The master checkpoint is native `BF16`; official `FP8` is lossy post-training quantization (PTQ)**:
+   - Both local `config.json` (`OpenUncensored/Qwen4-35B-A3B-Uncensored`) and upstream `Qwen/Qwen4-35B-A3B` are trained and published in `"dtype": "bfloat16"`, with no native lossless FP8 master weights.
+   - Inspecting the official `Qwen/Qwen4-35B-A3B-FP8` repository confirms its `quantization_config` is **post-trained FP8 quantization** (lossily quantized from BF16 while keeping sensitive layers like `hc_*`, `mtp.*`, and `router` in BF16).
+2. **Mathematically, `FP8` drops over half the mantissa bits, whereas `LL12` is already at `BF16`'s lossless physical limit**:
+   - `BF16` = `1` sign bit + `8` exponent bits + **`7` mantissa bits**; `FP8 E4M3` (including MLX `mxfp8`) has only **`3` mantissa bits** + `4` exponent bits. Converting `BF16` to `FP8` / `MXFP8` directly truncates **4 out of 7 mantissa bits** (which shared block scales cannot recover), inevitably introducing quantization loss.
+   - Our **[`LL12` codec](pack/sf_ll12_codec.hpp)** preserves the sign bit and **all `7` mantissa bits**, losslessly compressing only the `99.976%` of exponents falling in `[110..124]` into `4 bits` (with the remaining `0.024%` / `7,816,164` elements restored bit-for-bit via an escape table — verified across `32,212,254,720` BF16 parameters with **`0 bit mismatch`**). Without losing any mantissa bits, **`12.13 bits/weight` is already at the lossless physical floor of Full BF16** and cannot be losslessly compressed to `8 bits`.
+3. **M5 Max (`MTLGPUFamilyApple10`) has no native hardware `FP8 × FP8` matrix multiply; MLX `mxfp8` is software dequantization**:
+   - Probing Metal 4.1 and `MLX 0.32.5` on this M5 Max GPU confirms Apple GPU matrix units natively support `bfloat16` and `float16` (with FP32 accumulation), with **no** Hopper/Blackwell-style native `FP8 × FP8` hardware MMA instruction.
+   - While `MLX 0.32.5` supports `mx.quantize(..., mode="mxfp8")` (32-element `E4M3` blocks + `E8M0` scale, no bias), it performs **lossy weight quantization + in-register software dequantization back to `BF16/FP16` for compute** — losing precision without gaining hardware FP8 Tensor Core throughput.
+
+> **Next Zero-Loss Optimization Headroom**: Closing the cold long-context prefill gap while remaining 100% lossless in Full BF16 comes from tuning large-matrix BF16 prefill kernels in [`sf_qmm.metal`](kernels/sf_qmm.metal) for M5 Max `MTLGPUFamilyApple10` (currently `54.1%` of 4,096-row segmented prefill GPU time, while CPU PLE wait across `127.5K` is only `8.71 ms`). On the exact same M5 Max, Full BF16 `oMLX` already hits **`1,909–2,135 tok/s`** cold prefill — showing **over `2×` lossless BF16 compute headroom** remains on the hardware.

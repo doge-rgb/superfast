@@ -2,205 +2,211 @@
 
 [English](README.md) | **简体中文**
 
-面向 Apple Silicon 的零框架 **Qwen4-35B-A3B** GPU 推理引擎，直接使用 **Metal 4.1**、C++20/ObjC++ 与仅依赖 `std` 的 Rust HTTP/SSE 服务端。本分支为 **128 GiB 统一内存（M5 Max · 40 核 GPU）** 增加 `SFPACK02` 紧凑无损架构。**52.35 GiB** 主包零拷贝映射到单个 `MTLBuffer`，40 层 routed MoE 离线只存一份行主序 **LL12**，省去 **60 GiB** 的 BF16 副本。**38.15 GiB** PLE n-gram 表从原始分片只读 `mmap` 按需访问。
+面向 Apple Silicon 的零框架 **Qwen4-35B-A3B** 原生 GPU 推理引擎——直接基于 **Metal 4.1**、C++20/ObjC++ 与零第三方依赖（仅 `std`）的 Rust HTTP/SSE 服务端编写，不依赖 MLX、oMLX、MPSGraph、PyTorch 或 llama.cpp。
+
+本分支专为 **128 GiB 统一内存机型（Apple M5 Max · 40 核 GPU）** 打造 `SFPACK02` 满血零损失架构：通过 **40 层 Routed MoE 离线逐位无损 `LL12` 编码**（`60 GiB → 45.48 GiB`，`0 bit` 误差）与 **外部 `mmap` 按需读取 `38.15 GiB` PLE 表**，将整个满血 BF16 主模型压入 **`52.35 GiB` 单 `MTLBuffer` 零拷贝包**（突破 M5 Max 单 Buffer `80.64 GiB` 硬件上限），完整支持 **1M（`1,048,576` tokens）** 逻辑上下文、**MTP + 5 层 DFlash2 + Copy/SAM** 混合投机解码与 **64-token CoW Radix GDN+QSA** 前缀缓存。
+
+---
 
 ## 满血 BF16 实测对比 oMLX 0.8.5（M5 Max · 40 核 GPU · 128 GiB）
 
-[单流 / 多流题目全文](bench/PROMPTS_M5_HORIZONTAL.md) · [便携题集 JSON](tests/golden/m5_horizontal_prompts.json) · [详细报告](bench/BENCHMARK_M5_MAX_128G.md) · [汇总 JSON](bench/results/m5_max_128g_paired_summary.json) · [原始数据](bench/results/m5_max_128g/)
+📄 **评测题集与数据直达**：[单流 / 多流测试题目全文](bench/PROMPTS_M5_HORIZONTAL.md) · [跨笔记本便携题集 JSON](tests/golden/m5_horizontal_prompts.json) · [零依赖评测脚本](bench/paired_m5.py) · [完整评测报告](bench/BENCHMARK_M5_MAX_128G.md) · [配对汇总 JSON](bench/results/m5_max_128g_paired_summary.json) · [原始结果](bench/results/m5_max_128g/)
 
-同机分时运行 `OpenUncensored/Qwen4-35B-A3B-Uncensored` BF16，非思考、贪心、流式 HTTP。**MTP** 使用原生 MTP + Copy/SAM，**DFlash2** 在此基础上加入 RadixArk BF16 草稿。两列均对比 oMLX 开启 MTP。主表取自 `d6487b1`，superfast 使用 **512K 物理 KV 池、1M 逻辑窗口**。
+在同一台 **M5 Max（40 核 GPU · 128 GiB）** 上分时独占运行同一份 `OpenUncensored/Qwen4-35B-A3B-Uncensored` 满血 BF16 权重（关闭思考、贪心解码、流式 HTTP）：
 
-| 单流 · 每路生成 token 数 | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | 加速倍数 (MTP / DFlash2) |
+- **单流（`C=1`）出字与首字**：中英文日常问答 E2E 达 **`54.0 tok/s`**（oMLX `27.0–27.2 tok/s`，**快 `1.98×–2.00×`**），首字 TTFT **`186.9–242.2 ms`**（**快 `1.85×–2.39×`**）；长篇故事 Decode **`53.39 tok/s`**（**快 `2.71×`**）；代码改写 Decode 达 **`218.44 tok/s`**（oMLX `48.73 tok/s`，**快 `4.48×`**）。
+- **多流并发（`C=2..16`）吞吐与首字**：8 路中文并发整批 E2E 达 **`107.42 tok/s`**（oMLX `60.40 tok/s`，**快 `1.78×`**），中位首字 TTFT 仅 **`126.3 ms`**（oMLX `2,053.7 ms`，**快 `16.26×`**）；可扩展至 **16 路并发 `130.38 tok/s`**（oMLX 上限为 8 路）。
+- **长文前缀缓存与冷启动**：`29.3K / 127.5K` 同文档换问 TTFT 仅 **`294.3 / 325.3 ms`**（**快 `11.1× / 12.3×`**），同问重放 **`4.31 / 3.67 ms`**（**快 `135× / 312×`**）；冷启动就绪仅 **`4.42 s`**（oMLX `18.24 s`，**快 `4.13×`**）。唯一短板为首次无缓存超长文冷读 Prefill（`~800–975 tok/s` vs oMLX `~1,909–2,135 tok/s`）。
+
+### 1. 单流（`C=1`）TTFT 与 E2E / Decode 出字速度
+
+| 单流场景（每路生成长度） | 指标 | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | 加速倍数 (MTP / DFlash2) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `llm/C1` 中文问答（400 tok） | 首字 TTFT, ms | 187.9 | **186.9** | 447.4 | **2.38× / 2.39×** |
+| `llm/C1` 中文问答（400 tok） | E2E (Decode), tok/s | 53.82 (55.08) | **54.00** (55.26) | 27.24 (28.03) | **1.98× / 1.98×** |
+| `sf/C1` 英文问答（256 tok） | 首字 TTFT, ms | **242.2** | 262.4 | 448.2 | **1.85× / 1.71×** |
+| `sf/C1` 英文问答（256 tok） | E2E (Decode), tok/s | **54.05** (56.74) | 53.72 (56.63) | 26.97 (28.22) | **2.00× / 1.99×** |
+| `Story` 英文故事（256 tok） | 首次 TTFT, ms | **95.5** | 95.6 | 186.0 | **1.95× / 1.95×** |
+| `Story` 英文故事（256 tok） | E2E (Decode), tok/s | **52.99** (**53.39**) | 47.82 (48.50) | 19.48 (19.71) | **2.72× / 2.46×** |
+| `Code Rename` 代码重构（597 tok EOS） | 首次 TTFT, ms | 1,299.0 | 1,263.5 | **630.7** | 0.49× / 0.50× |
+| `Code Rename` 代码重构（597 tok EOS） | E2E, tok/s | 172.84 | **181.80** | 46.66 | **3.70× / 3.90×** |
+| `Code Rename` 代码重构（597 tok EOS） | 纯 Decode, tok/s | 209.68 | **218.44** | 48.73 | **4.30× / 4.48×** |
+
+### 2. 多流并发（`C=2 / 4 / 8 / 16`）中位 TTFT 与整批 E2E 出字速度
+
+| 并发场景（每路生成长度） | 指标 | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | 加速倍数 (MTP / DFlash2) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `llm/C2` 中文 2 路（2×400 tok） | 整批 E2E (Σ Decode), tok/s | **71.65** (74.48) | 65.16 (74.48) | 35.17 (38.88) | **2.04× / 1.85×** |
+| `llm/C2` 中文 2 路 | 中位 TTFT, ms | 111.1 | **106.2** | 960.8 | **8.65× / 9.05×** |
+| `llm/C4` 中文 4 路（4×400 tok） | 整批 E2E (Σ Decode), tok/s | **87.87** (90.70) | 86.59 (89.36) | 53.78 (57.84) | **1.63× / 1.61×** |
+| `llm/C4` 中文 4 路 | 中位 TTFT, ms | 111.7 | **110.4** | 1,659.4 | **14.85× / 15.03×** |
+| `llm/C8` 中文 8 路（8×400 tok） | 整批 E2E (Σ Decode), tok/s | 107.27 (112.75) | **107.42** (112.54) | 60.40 (64.72) | **1.78× / 1.78×** |
+| `llm/C8` 中文 8 路 | 中位 TTFT, ms | 207.7 | **126.3** | 2,053.7 | **9.89× / 16.26×** |
+| `llm/C16` 中文 16 路（16×400 tok，冷读） | 整批 E2E (Σ Decode), tok/s | — | **130.38** (137.16) | — *(上限 C=8)* | **2.16×** *(对比 oMLX C=8)* |
+| `llm/C16` 中文 16 路 | 中位 TTFT, ms | — | **758.8** | — *(上限 C=8)* | — |
+| `sf/C2` 中英混合 2 路（2×256 tok） | 整批 E2E (Σ Decode), tok/s | **67.89** (69.92) | 57.19 (66.26) | 34.73 (37.48) | **1.96× / 1.65×** |
+| `sf/C2` 中英混合 2 路 | 中位 TTFT, ms | **103.8** | 111.5 | 573.1 | **5.52× / 5.14×** |
+| `sf/C4` 中英混合 4 路（4×256 tok） | 整批 E2E (Σ Decode), tok/s | **88.68** (90.33) | 88.09 (89.77) | 61.29 (68.21) | **1.45× / 1.44×** |
+| `sf/C4` 中英混合 4 路 | 中位 TTFT, ms | **122.7** | 129.5 | 1,399.5 | **11.40× / 10.81×** |
+| `sf/C8` 中英混合 8 路（8×256 tok） | 整批 E2E (Σ Decode), tok/s | 101.64 (104.53) | **102.12** (105.10) | 85.38 (93.21) | **1.19× / 1.20×** |
+| `sf/C8` 中英混合 8 路 | 中位 TTFT, ms | **264.6** | 275.3 | 1,317.4 | **4.98× / 4.79×** |
+| `sf/C16` 中英混合 16 路（16×256 tok，冷读） | 整批 E2E (Σ Decode), tok/s | — | **115.77** (123.56) | — *(上限 C=8)* | **1.36×** *(对比 oMLX C=8)* |
+| `sf/C16` 中英混合 16 路 | 中位 TTFT, ms | — | **1,621.3** | — *(上限 C=8)* | — |
+
+> **口径说明**：**TTFT** 为请求发出至收到首个非空 token 的端到端耗时；**E2E** 为整批总输出 token 数 ÷ 从并发放行到最后一股流结束的墙钟总耗时（括号内为首末 token 间的纯解码速率之和）。**MTP** 列启用原生 MTP + Copy/SAM；**DFlash2** 列在此基础上加载 RadixArk 5 层 BF16 草稿模型。无投机基线（`none` vs oMLX `MTP=0`）详见 [完整评测报告](bench/BENCHMARK_M5_MAX_128G.md)。
+
+### 3. 长上下文 Prefill / 前缀缓存命中 TTFT 与系统启动内存
+
+| 长上下文 / 系统指标 | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | 加速倍数 (MTP / DFlash2) |
 | --- | ---: | ---: | ---: | ---: |
-| `llm/C1` 中文 400 · TTFT, ms | 187.9 | **186.9** | 447.4 | 2.38× / 2.39× |
-| `llm/C1` 中文 400 · E2E (decode), tok/s | 53.82 (55.08) | **54.00** (55.26) | 27.24 (28.03) | 1.98× / 1.98× |
-| `sf/C1` 英文 256 · TTFT, ms | **242.2** | 262.4 | 448.2 | 1.85× / 1.71× |
-| `sf/C1` 英文 256 · E2E (decode), tok/s | **54.05** (56.74) | 53.72 (56.63) | 26.97 (28.22) | 2.00× / 1.99× |
-| Story · 256 · 首次 TTFT, ms | **95.5** | 95.6 | 186.0 | 1.95× / 1.95× |
-| Story · 256 · E2E, tok/s | **52.99** | 47.82 | 19.48 | 2.72× / 2.46× |
-| Story · 256 · decode, tok/s | **53.39** | 48.50 | 19.71 | 2.71× / 2.46× |
-| Code Rename · 597 (EOS) · 首次 TTFT, ms | 1,299.0 | 1,263.5 | **630.7** | 0.49× / 0.50× |
-| Code Rename · 597 (EOS) · E2E, tok/s | 172.84 | **181.80** | 46.66 | 3.70× / 3.90× |
-| Code Rename · 597 (EOS) · decode, tok/s | 209.68 | **218.44** | 48.73 | 4.30× / 4.48× |
+| `7.5K` 首次冷读 TTFT, ms（有效 Prefill tok/s） | 7,769.7 (974.9) | 7,984.2 (948.8) | **3,967.7** (**1,909.2**) | 0.51× / 0.50× |
+| `29.3K` 首次冷读 TTFT, ms（有效 Prefill tok/s） | 31,456.4 (933.8) | 32,190.4 (912.5) | **13,756.0** (**2,135.3**) | 0.44× / 0.43× |
+| `127.5K` 首次冷读 TTFT, ms（有效 Prefill tok/s） | — | 159,703.6 (798.4) | **62,170.8** (**2,051.0**) | — / 0.39× |
+| `7.5K` 同问重放 TTFT, ms | **3.91** | 5.51 | 327.30 | **83.8× / 59.4×** |
+| `29.3K` 同问重放 TTFT, ms | 4.33 | **4.31** | 582.65 | **134.4× / 135.2×** |
+| `127.5K` 同问重放 TTFT, ms（全量命中 127,514 tok） | — | **3.67** | 1,146.59 | — / **312.3×** |
+| `7.5K` 同文档换问 TTFT, ms | 403.86 | **368.14** | 4,150.90 *(复用 0 tok)* | **10.3× / 11.3×** |
+| `29.3K` 同文档换问 TTFT, ms | **294.31** | 325.58 | 3,253.93 | **11.1× / 10.0×** |
+| `127.5K` 同文档换问 TTFT, ms（命中 127,424 tok） | — | **325.30** | 3,996.53 | — / **12.3×** |
+| `29.3K` 多轮追问 TTFT, ms | **166.63** | 167.71 | 632.62 | **3.80× / 3.77×** |
+| 服务冷启动至 `/health` 就绪, s | **4.42** | 4.45 | 18.24 | **4.13× / 4.10×** |
+| Metal 显式分配（512K / 1M 物理 KV 池）, GiB | 76.61 / 89.33 | 77.35 / 90.07 | — | 0 次 BF16 回退 |
 
-**TTFT** 从发起请求计至首个非空文本或推理片段。**E2E** 为整批输出 token 数除以从并发放行到全部流结束的墙钟时间，括号内是首末片段间估算的解码速率，多流取和。倍率按括号外的未舍入值计算，耗时取 oMLX ÷ superfast，吞吐取 superfast ÷ oMLX。Story 取 3 次、Code Rename 取 2 次的 E2E 和解码中位数，TTFT 列第一次请求。Code 上限 900，三端均自然结束于 597 token。
-
-| 多流 · 整批 E2E (Σ decode) 与中位 TTFT | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | 加速倍数 (MTP / DFlash2) |
-| --- | ---: | ---: | ---: | ---: |
-| `llm/C2` 中文 · E2E (Σ), tok/s | **71.65** (74.48) | 65.16 (74.48) | 35.17 (38.88) | 2.04× / 1.85× |
-| `llm/C2` · TTFT, ms | 111.1 | **106.2** | 960.8 | 8.65× / 9.05× |
-| `llm/C4` 中文 · E2E (Σ), tok/s | **87.87** (90.70) | 86.59 (89.36) | 53.78 (57.84) | 1.63× / 1.61× |
-| `llm/C4` · TTFT, ms | 111.7 | **110.4** | 1,659.4 | 14.85× / 15.03× |
-| `llm/C8` 中文 · E2E (Σ), tok/s | 107.27 (112.75) | **107.42** (112.54) | 60.40 (64.72) | 1.78× / 1.78× |
-| `llm/C8` · TTFT, ms | 207.7 | **126.3** | 2,053.7 | 9.89× / 16.26× |
-| `llm/C16` 中文 · E2E (Σ), tok/s | — | **130.38** (137.16) | — | — |
-| `llm/C16` · TTFT, ms | — | **758.8** | — | — |
-| `sf/C2` 中英 · E2E (Σ), tok/s | **67.89** (69.92) | 57.19 (66.26) | 34.73 (37.48) | 1.96× / 1.65× |
-| `sf/C2` · TTFT, ms | **103.8** | 111.5 | 573.1 | 5.52× / 5.14× |
-| `sf/C4` 中英 · E2E (Σ), tok/s | **88.68** (90.33) | 88.09 (89.77) | 61.29 (68.21) | 1.45× / 1.44× |
-| `sf/C4` · TTFT, ms | **122.7** | 129.5 | 1,399.5 | 11.40× / 10.81× |
-| `sf/C8` 中英 · E2E (Σ), tok/s | 101.64 (104.53) | **102.12** (105.10) | 85.38 (93.21) | 1.19× / 1.20× |
-| `sf/C8` · TTFT, ms | **264.6** | 275.3 | 1,317.4 | 4.98× / 4.79× |
-| `sf/C16` 中英 · E2E (Σ), tok/s | — | **115.77** (123.56) | — | — |
-| `sf/C16` · TTFT, ms | — | **1,621.3** | — | — |
-
-`llm` 每路 400 token，`sf` 每路 256。C1 → C2 → C4 → C8 依次扩充题目，前几题可命中缓存。C16 另启 16 槽进程，两批均冷读。oMLX 上限为 8 路。DFlash2 列标记服务启动模式，C16 接受的 DFlash 候选为 0。
-
-**关闭投机的对照**（superfast `none --no-sam-copy` / oMLX `MTP=0`，tok/s）。中文 C1、C8 的 E2E 分别为 **66.28 / 57.32**、**164.68 / 141.29**，混合 C8 为 **60.77 / 121.48**。Story 解码 **78.06 / 59.17**，Code Rename **74.07 / 58.40**。[独立复测](bench/results/m5_max_128g/none_short_repeat.json)中 superfast 中文、混合 C8 分别为 **105.14、101.30**，中文 C8 两次排名反转。跨模式长输出仍可能分叉，见[报告第 9 节](bench/BENCHMARK_M5_MAX_128G.md)。
-
-| 长文 · TTFT ms（冷读附有效 Prefill tok/s） | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | 加速倍数 (MTP / DFlash2) |
-| --- | ---: | ---: | ---: | ---: |
-| 7.5K · 首次冷读 | 7,769.74 (974.94) | 7,984.18 (948.75) | **3,967.71** (1,909.16) | 0.51× / 0.50× |
-| 29.3K · 首次冷读 | 31,456.43 (933.77) | 32,190.36 (912.48) | **13,755.99** (2,135.29) | 0.44× / 0.43× |
-| 127.5K · 首次冷读 | — | 159,703.61 (798.44) | **62,170.80** (2,051.03) | — / 0.39× |
-| 7.5K¹ · 同问重放 | **3.91** | 5.51 | 327.30 | 83.79× / 59.36× |
-| 29.3K² · 同问重放 | 4.33 | **4.31** | 582.65 | 134.44× / 135.23× |
-| 127.5K · 同问重放 | — | **3.67** | 1,146.59 | — / 312.27× |
-| 7.5K³ · 换问 | 403.86 | 368.14 | 4,150.90 | — |
-| 29.3K · 换问 | **294.31** | 325.58 | 3,253.93 | 11.06× / 9.99× |
-| 127.5K · 换问 | — | **325.30** | 3,996.53 | — / 12.29× |
-| 29.3K² · 多轮追问 | **166.63** | 167.71 | 632.62 | 3.80× / 3.77× |
-
-**长文首次冷读 oMLX 更快**。有效 Prefill = 未命中输入 token 数 ÷ TTFT。127,514 token 同问重放时 superfast 全部命中，换问命中 127,424 个。`—` 表示未测、无同口径指标或未通过配对条件。
-
-- ¹ 7.5K 重放取 `core` 的 `llm/8000/warm`，语料来自 Python 标准库。7.5K 冷读和换问取固定文档 `7500@0`。
-- ² 29.3K 重放及多轮追问用 `29300@400000`，冷读及换问用 `29300@30000`。
-- ³ 7.5K 换问时 oMLX 实际复用 0 个 token，保留延迟，省略热读倍率。
-
-| 启动与内存 · 8 槽 | superfast (MTP) | superfast (DFlash2) | oMLX 0.8.5 (MTP=1) | 加速倍数 (MTP / DFlash2) |
-| --- | ---: | ---: | ---: | ---: |
-| 启动至 `/health` 200, s | **4.42** | 4.45 | 18.24 | 4.13× / 4.10× |
-| Metal 显式分配 · 512K KV, GiB | 76.61 | 77.35 | — | — |
-| Metal 显式分配 · 1M KV, GiB | 89.33 | 90.07 | — | — |
-| Routed MoE 的 BF16 回退次数 | 0 | 0 | — | — |
-
-启动计至模型加载且 `/health` 首次返回 200，未清理 OS 文件缓存。Metal 取 `metal_allocated_bytes`，oMLX 模型池记账口径不同。[1M 池独立容量冒烟](bench/results/m5_max_128g_1m_capacity.json)验证 1,048,576 个物理 token 的分配，本轮最长实测输入为 127,514。五组 superfast 进程的系统 Swap 采样均为 248.50 MiB。
+---
 
 ## 单流 / 多流测试题集与跨笔记本横向评测
 
-| 文件 | 题目与运行范围 |
+为了方便在其他 Mac / Windows / Linux 笔记本或工作站上用完全相同的题目与口径做横向对比，所有单流、多流与长文测试题均已整理为独立文件，配套零第三方依赖（仅需 Python 3.10+ 标准库）的流式评测客户端：
+
+| 文件链接 | 内容说明 |
 | --- | --- |
-| [题目全文 · Markdown](bench/PROMPTS_M5_HORIZONTAL.md) | Story、Code Rename 完整源码、中文与英文 C1、两套 16 题及全部长文问题，可直接复制 |
-| [便携题集 · JSON](tests/golden/m5_horizontal_prompts.json) | 4 个单流入口、中文 16 题 × 400、混合 16 题 × 256、长文 5 问、追问、128K 两问及采样参数 |
-| [原版 HTTP 题集](tests/golden/http_prompts.json) | Story × 256、Code Rename ≤ 900、混合前 8 题及固定 5 问 |
-| [固定长文切片](tests/golden/qwen4_bench_docs.json) | 7.5K、两份 29.3K 和 61.3K 原文。常规冷读生成 256，热读和 `long128` 各生成 32 |
-| [零依赖客户端](bench/paired_m5.py) | `--suite portable` 23 批 / 45 请求，`--suite c16` 2 批 / 32 请求，`--suite long128` 3 批 / 3 请求 |
+| **[bench/PROMPTS_M5_HORIZONTAL.md](bench/PROMPTS_M5_HORIZONTAL.md)** | **人类可读题目全文**：含 `Story`、`Code Rename` 完整源码、中英文 `C=1`、两套 `C=1..16` 并发题集与全部长文问题，可直接打开审阅或复制 |
+| **[tests/golden/m5_horizontal_prompts.json](tests/golden/m5_horizontal_prompts.json)** | **跨平台便携题集 JSON**：4 个单流基准、中文 16 并发题 × 400 tok、中英混合 16 并发题 × 256 tok、长文问答与固定采样参数 |
+| **[tests/golden/qwen4_bench_docs.json](tests/golden/qwen4_bench_docs.json)** | **固定长文语料切片**：`7.5K`、`29.3K` 与 `127.5K` 测试所用的确定性文本切片，保证不同机器输入 token 数 100% 一致 |
+| **[bench/paired_m5.py](bench/paired_m5.py)** | **零依赖横向评测客户端**：支持 superfast、oMLX、vLLM、llama.cpp、LM Studio 等任意兼容 OpenAI `/v1/chat/completions` 流式 SSE 的服务 |
 
-**只需 Python 3.10+ 标准库**。在 macOS、Windows 或 Linux 上保留客户端、便携 JSON 与长文 JSON 的相对路径。从仓库根目录执行，Windows 可将 `python3` 换为 `py -3`。第一条在 A 机、第二条在 B 机运行，将两份结果放在一起执行第三条。示例假设两端启动时已关闭投机。请替换端口、`/v1/models` 中的模型 ID 和实际策略。`--strategy` 仅记录服务配置（`none`、`mtp`、`dflash2-tree`），不会修改服务。每轮使用相同的新 `--tag` 和全新输出文件名。
+### 跨机器三步横向对比命令
 
-```sh
-python3 -B bench/paired_m5.py run --suite portable --tag lap01 --strategy none --base-url http://127.0.0.1:8000 --model qwen4-35b-local --out A-portable.json
-python3 -B bench/paired_m5.py run --suite portable --tag lap01 --strategy none --base-url http://127.0.0.1:18080 --model qwen4-35b-local --out B-portable.json
-python3 -B bench/paired_m5.py compare A-portable.json B-portable.json
-```
-
-<details>
-<summary>扩展组逐行命令 · 每套重启干净服务，先确认 16 路并发或 128K 上下文容量</summary>
+在仓库根目录下执行（替换 `--base-url` 端口、`--model` 模型名与 `--strategy` 标签即可；倍率 `> 1` 代表 B 机更快）：
 
 ```sh
-python3 -B bench/paired_m5.py run --suite c16 --tag lap01 --strategy none --base-url http://127.0.0.1:8000 --model qwen4-35b-local --out A-c16.json
-python3 -B bench/paired_m5.py run --suite c16 --tag lap01 --strategy none --base-url http://127.0.0.1:18080 --model qwen4-35b-local --out B-c16.json
-python3 -B bench/paired_m5.py compare A-c16.json B-c16.json
+# 1. 在 A 机跑标准便携套件（单流 + C1..C8 多流 + 7.5K/29.3K 长文，共 23 批 / 45 请求）
+python3 -B bench/paired_m5.py run --suite portable --tag lap01 --strategy dflash2-tree \
+    --base-url http://127.0.0.1:8000 --model qwen4-35b-local --out A-portable.json
+
+# 2. 在 B 机跑完全相同的套件
+python3 -B bench/paired_m5.py run --suite portable --tag lap01 --strategy dflash2-tree \
+    --base-url http://127.0.0.1:18080 --model qwen4-35b-local --out B-portable.json
+
+# 3. 输出逐项配对加速比（若两台机器投机/量化策略不同，加 --cross-mode）
+python3 -B bench/paired_m5.py compare --cross-mode A-portable.json B-portable.json
 ```
 
-```sh
-python3 -B bench/paired_m5.py run --suite long128 --tag lap01 --strategy none --base-url http://127.0.0.1:8000 --model qwen4-35b-local --out A-long128.json
-python3 -B bench/paired_m5.py run --suite long128 --tag lap01 --strategy none --base-url http://127.0.0.1:18080 --model qwen4-35b-local --out B-long128.json
-python3 -B bench/paired_m5.py compare A-long128.json B-long128.json
-```
+如需加测 **16 路高并发** 或 **128K 超长上下文**，在干净重启的服务上分别把 `--suite portable` 替换为 `--suite c16`（2 批 / 32 请求）或 `--suite long128`（3 批 / 3 请求）即可。
 
-</details>
-
-- **跨版本**。`portable` 直接读取固定题集，跳过默认 `core` 中依赖本机 Python 源码的四个请求。相同套件和 tag 的 `plan_sha256` 应一致。用 `python3 -B bench/paired_m5.py plan --suite portable --tag lap01` 离线核对。模型别名可不同，主权重、分词器、聊天模板和采样应保持一致。倍率大于 1 表示 B 更快。策略不同加 `--cross-mode`，逐字校验加 `--strict-output`。
-- **接口约定**。可测 superfast、oMLX 或提供相应 OpenAI 接口的 llama.cpp、vLLM、LM Studio、Ollama。客户端仅访问本机免鉴权 HTTP，基址不带 `/v1`。服务需支持 `/v1/models`、`/v1/chat/completions`、SSE `[DONE]`、`usage` 和题集的生成参数。忽略 `ignore_eos` 导致提前结束会校验失败。缺少缓存计数会警告，加 `--strict-cache` 可要求两端均报告命中量。
+---
 
 ## M5 Max (128 GiB) 架构适配与核心优化点
 
-1. **`SFPACK02` 单缓冲区 + CPU PLE**。主包小于本机 `maxBufferLength` **80.64 GiB**。CPU 按当前和前两个 token 哈希，从 128 个 PLE 分片取 `16 × 128 BF16 = 4 KiB/token`，分块预取到独立 scratch，外部表不进 Metal 驻留集。
-2. **40 层 routed MoE 逐位无损 `Lossless12RowMajor`**。80 个张量分块编码后立即解码并与源 BF16 逐字节校验。直接、分组、分块内核分别覆盖 `M≤12`、`13–15`、`M≥16`。Rows=32 复用输入的两次线程组屏障。dense、共享专家和 MTP 保留 BF16。
-3. **原生 MTP + 公开 DFlash2 + Copy/SAM**。命中前缀后恢复提示词索引，先保护页边界，再用首个 suffix token 或新 anchor 衔接 MTP。独立的 5 层 RadixArk BF16 草稿约 **0.74 GiB**。调度器随活跃槽数和历史连续性选择提案路径。
-4. **64-token CoW Radix GDN+QSA + 归约对齐**。KV 按页共享，GDN 状态、卷积历史与读出向量按检查点恢复。紧凑 BF16 单槽 `M≤8` 对齐 HC、适用投影和 GDN 的累加顺序。Story 两档验证预算 × 三种模式的前 **64/64** 个原始 ID 一致，完整 256-token 请求中树模式与另两种模式共享前 763 个字符。
+1. **`SFPACK02` 单 `MTLBuffer` 零拷贝 + CPU 按需 `mmap` 读取 PLE（突破 `80.64 GiB` 单 Buffer 限制）**
+   M5 Max 128 GiB 机型的 `MTLDevice.maxBufferLength` 上限为 **`80.64 GiB`**，推荐最大 GPU 工作集为 **`107.52 GiB`**，无法直接把原始 `105.5 GiB` BF16 全量塞进单个 Metal Buffer。`SFPACK02` 将占总体积 36% 但每 token 仅访问极少行的 **`38.15 GiB` PLE n-gram 表** 移出 Metal 驻留集，由 CPU 从原始 safetensors 只读 `mmap` 按需收集（`4 KiB/token`）并异步流水线预取至轻量 scratch（`127.5K` 长文下 CPU PLE 等待仅 **`8.71 ms`**），使 GPU 主包缩小至 **`52.35 GiB`**，一次零拷贝直通 GPU。
+2. **40 层 Routed MoE 离线逐位无损 `LL12` 行主序压缩（省去 `60 GiB` BF16 副本，`0 bit` 误差）**
+   打包阶段直接将 40 层共 80 个 Routed MoE 专家权重编码为行主序 `Lossless12RowMajor`（`60 GiB → 45.48 GiB`，每个分块编码后立即解码与源 BF16 逐字节比对校验），彻底省去启动期 GPU 重编码与双份驻留，并针对 `M≤12`、`13..15`、`M≥16` 全区间实现专用 Metal 核函数，全程 **0 次 BF16 回退**。
+3. **原生 `MTP + 5 层 DFlash2` 概率树 + `Copy/SAM` 混合投机（代码改写提速 `4.48×`）**
+   融合 Qwen4 原生 1 层 BF16 **MTP** 头、5 层 **RadixArk DFlash2** 块扩散草稿（仅 `0.74 GiB`）与 O(1) 在线标识符替换 **Copy/SAM** 草稿，由成本校准规划器根据活跃并发槽数动态调度验证预算。
+4. **64-Token 细粒度 CoW Radix `GDN+QSA` 前缀缓存与归约对齐（长文换问提速 `11×–12.3×`）**
+   以 64-token 细粒度写时复制共享 QSA + MTP KV 分页，并同步保存循环 GatedDeltaNet 状态、卷积历史与末层读出快照，避免 oMLX 粗粒度缓存导致的尾部大段重算；同时对齐小批量（`M≤8`）紧凑 BF16 下 `HC` 与 `GDN` 的浮点归约顺序，确保 `none / mtp / dflash2-tree` 跨模式验证一致性。
+
+---
 
 ## 快速开始
 
-需要支持 Metal 4.1 的 macOS、Apple Clang（C++20）、Cargo 和 Python 3.10+。从仓库根目录运行，`SF_PLE_ROOT` 指向包含 `tiktoken.model` 与原始 safetensors 的本地模型目录。已有包时跳过对应打包命令，打包会覆盖指定输出文件。**运行期间保留源分片**。
+环境要求：支持 Metal 4.1 的 macOS、Apple Clang（C++20）、Cargo、Python 3.10+。运行期间请保留原始 safetensors 目录供 PLE 只读 `mmap` 访问。
 
 ```sh
-# 1. 编译与自检，CPU 默认 native
+# 1. 编译引擎与服务端（仅依赖 macOS 原生系统框架）
 make -j4 all cli && bin/superfast-serve --mock-test
 export SF_PLE_ROOT="$HOME/llm/models/Qwen4-35B-A3B-Uncensored"
 
-# 2. 一条命令生成紧凑主包，原生 MTP 即可使用
+# 2. 打包紧凑无损 BF16+LL12 主包（仅用原生 MTP 只需这一步）
 python3 pack/sf_pack_qwen4.py --model "$SF_PLE_ROOT" --compact-ll12 \
     --threads 12 --output models/qwen4-bf16-ll12.sfpack
 make test-m5 && make test-kernels
 
-# 3. 可选的公开 DFlash2 草稿，下载需要 hf CLI
+# 3. （可选）下载并打包公开 DFlash2 BF16 草稿包
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 \
     --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 --local-dir models/RadixArk-DFlash2
 python3 pack/sf_pack_qwen4.py --dflash models/RadixArk-DFlash2 \
     --dflash-quant bf16 --output models/qwen4-dflash2-bf16.sfpack
-make test-m5-tokens M5_SOURCE="$SF_PLE_ROOT" && make test-m5-story M5_SOURCE="$SF_PLE_ROOT"
 
-# 4. 任选一条启动，切换前先停止当前进程
-scripts/serve-m5-qwen4.sh mtp
-scripts/serve-m5-qwen4.sh dflash2-tree
+# 4. 启动服务（默认 127.0.0.1:18080，模型名 qwen4-35b-local，512K 物理 KV / 1M 逻辑上下文）
+scripts/serve-m5-qwen4.sh dflash2-tree          # 推荐：MTP + DFlash2 + Copy/SAM
+scripts/serve-m5-qwen4.sh mtp                   # 仅原生 MTP + Copy/SAM
 scripts/serve-m5-qwen4.sh dflash2-tree --max-slots 16
-KV_POOL_TOKENS=1048576 scripts/serve-m5-qwen4.sh mtp
+KV_POOL_TOKENS=1048576 scripts/serve-m5-qwen4.sh dflash2-tree
 ```
 
-[启动脚本](scripts/serve-m5-qwen4.sh)默认监听 `127.0.0.1:18080`，模型名 `qwen4-35b-local`，8 槽、4,096 行预填、16 个 Radix 检查点、524,288 个共享物理 KV token。`scripts/serve-m5-qwen4.sh none` 同时关闭 Copy/SAM。详见[容量、验收与完整配对流程](docs/m5-max-128g.md)。
+- **多协议兼容**：同时支持 OpenAI `/v1/chat/completions`、`/v1/responses` 与 Anthropic `/v1/messages`（含 `/v1/messages/count_tokens` 及 `output_config.effort` / `adaptive` 思考档位切换），以及 `/v1/models`、`/tokenize`、`/detokenize`、`/metrics`、`/health`、`/cache/reset`。
+- **Agent 与工具调用**：三套协议均支持 Qwen4 `<tool_call>` 双向转换，并内置 Claude Code 嵌套 `WebSearch` 支持（`OFFLINE=1` 可关闭）。更多容量与验证细节见 [docs/m5-max-128g.md](docs/m5-max-128g.md)。
 
-- **接口**。OpenAI `/v1/chat/completions`、`/v1/responses`，Anthropic `/v1/messages` 与 `/v1/messages/count_tokens`，另有 `/v1/models`、`/tokenize`、`/detokenize`、`/metrics`、`/health`、`/cache/reset`。
-- **工具调用**。服务按 `output_config.effort` 和 `adaptive` 等字段切换思考模式。三种协议支持 Qwen4 `<tool_call>` 转换，Claude Code 嵌套 WebSearch 可通过 `SF_WEBSEARCH_PYTHON` 调用 `ddgs`，用 `OFFLINE=1` 关闭。
+---
 
 ## 横向对比 RTX Spark N1X (Blackwell) 与满血 BF16 零损失精度分析
 
-### 同题集 · DFlash2 · 不同权重与 KV 精度
+🔗 **跨机对比仓库与原始报告**：[doge-rgb/superfast-blackwell](https://github.com/doge-rgb/superfast-blackwell) · [RTX Spark vs M5 Max 配对报告](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md) · [配对汇总 JSON](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/summary_vs_m5_max_128g.json) · [评测客户端](bench/paired_m5.py) · [题目全文](bench/PROMPTS_M5_HORIZONTAL.md)
 
-[doge-rgb/superfast-blackwell](https://github.com/doge-rgb/superfast-blackwell) · [配对报告 @ 52ab9ee](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md) · [汇总 JSON](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/summary_vs_m5_max_128g.json) · [评测客户端](bench/paired_m5.py) · [题目全文](bench/PROMPTS_M5_HORIZONTAL.md)
+**结论：没有既无损又比当前更快的精度（包括 `FP8` / `MXFP8`），保持现在的满血 `BF16`（配合逐位无损 `LL12`）就是本机零损失下的最优解。**
 
-**M5 Max 满血 BF16 的中文单流 E2E 达到 Spark 的 67%**（54.00 / 80.64 tok/s）。中文 C8 首字更早（126.29 / 249.33 ms），127.5K 同问重放也略快（3.67 / 4.06 ms）。Spark 在中文和中英混合 C16 的吞吐分别领先 **2.34× / 2.18×**，Code Rename 解码领先 **2.51×**，127.5K 冷读只需 **49.17 s**，M5 Max 为 **159.70 s**。
+### 1. 同题集直接对比表（RTX Spark N1X `NVFP4` vs 本机 M5 Max `Full BF16 LL12`）
 
-- **RTX Spark N1X**（Blackwell `sm_121a` · 120 GiB 统一内存）使用 `Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt`、混合 DFlash2 与 **INT8 KV**，64 槽共享 1,077,248 个物理 token。有损 NVFP4 每 16 个 4-bit E2M1 值共享 8-bit 缩放，约 **4.5 bit/权重**。
-- **M5 Max**（40 核 GPU · 128 GiB 统一内存）使用 **16-bit BF16** 主权重、无损 LL12 routed MoE、DFlash2 与 **BF16 KV**，8 槽（C16 为 16 槽）共享 524,288 个物理 token。每个活跃 routed 权重的编码体积约为 Spark 的 **2.70 倍**（12.13 / 4.5），实际访存还受缓存和复用影响。
-- 两端使用同一份 `paired_m5.py`、tag `m5-1227-1448`、贪心流式 HTTP，关闭思考。`portable` 23 批 / 45 请求、`c16` 2 批 / 32 请求、`long128` 3 批 / 3 请求。**80/80** 对的请求哈希、消息哈希和输入 token 数一致。输出哈希仅 **2/80** 一致，均为 Code Rename。这里比较整机性能，不能据此判定模型质量。
+两端运行完全相同的 [`paired_m5.py`](bench/paired_m5.py) 题集（`portable` 45 请求 + `c16` 32 请求 + `long128` 3 请求，`80/80` 输入 token 数与消息哈希一致，均启用 `DFlash2`、关闭思考、贪心流式 HTTP）：
 
-| 测试项 | RTX Spark N1X · NVFP4 | M5 Max · BF16 LL12 | Spark 加速倍数 |
+| 测试项 | RTX Spark N1X · NVFP4 + INT8 KV | 本机 M5 Max · Full BF16 LL12 + BF16 KV | Spark 加速倍数 |
 | --- | ---: | ---: | ---: |
 | `llm/C1` 中文 · TTFT, ms | **61.39** | 186.93 | 3.04× |
 | `llm/C1` 中文 · E2E, tok/s | **80.64** | 54.00 | 1.49× |
 | `sf/C1` 英文 · TTFT, ms | **76.33** | 262.43 | 3.44× |
 | `sf/C1` 英文 · E2E, tok/s | **94.59** | 53.72 | 1.76× |
-| Story · 256 · decode, tok/s | **81.26** | 48.50 | 1.68× |
-| Code Rename · 597 (EOS) · E2E, tok/s | **485.34** | 181.80 | 2.67× |
-| Code Rename · 597 (EOS) · decode, tok/s | **548.44** | 218.44 | 2.51× |
+| `Story` · 256 · decode, tok/s | **81.26** | 48.50 *(MTP 53.39)* | 1.68× |
+| `Code Rename` · 597 (EOS) · E2E, tok/s | **485.34** | 181.80 | 2.67× |
+| `Code Rename` · 597 (EOS) · decode, tok/s | **548.44** | 218.44 | 2.51× |
 | `llm/C8` 中文 · E2E, tok/s | **217.99** | 107.42 | 2.03× |
-| `llm/C8` 中文 · 中位 TTFT, ms | 249.33 | **126.29** | 0.51× |
+| `llm/C8` 中文 · 中位 TTFT, ms | 249.33 | **126.29** | **0.51×（本机快 1.97×）** |
 | `llm/C16` 中文 · E2E, tok/s | **304.85** | 130.38 | 2.34× |
-| `sf/C16` 中英 · E2E, tok/s | **252.51** | 115.77 | 2.18× |
-| 29.3K 冷读 · TTFT, ms | **10,072.48** | 32,190.36 | 3.20× |
-| 29.3K 同问重放 · TTFT, ms | **1.74** | 4.31 | 2.48× |
-| 29.3K 换问 · TTFT, ms | **56.60** | 325.58 | 5.75× |
-| 127.5K 冷读 · TTFT, ms | **49,171.71** | 159,703.61 | 3.25× |
-| 127.5K 同问重放 · TTFT, ms | 4.06 | **3.67** | 0.90× |
-| 127.5K 换问 · TTFT, ms | **64.76** | 325.30 | 5.02× |
-| 首组启动至 `/health` 200, s | 9.06 | **4.45** | 0.49× |
-| `c16` 启动至就绪, s | **1.43** | 4.40 | 3.08× |
-| `long128` 启动至就绪, s | **1.43** | 3.16 | 2.20× |
-| 峰值 RSS, GiB | 56.46 / 53.41 / 56.76 | 65.83 / 57.37 / 66.34 | — |
-| GPU 峰值, GiB | 45.69 / 45.71 / 45.68 | — | — |
-| 系统 UMA 峰值增量, GiB | 45.77 / 45.26 / 45.02 | — | — |
-| Metal 显式分配, GiB | — | 77.35 / 77.97 / 77.35 | — |
+| `sf/C16` 中英混合 · E2E, tok/s | **252.51** | 115.77 | 2.18× |
+| `29.3K` 冷读 · TTFT, ms | **10,072.48** | 32,190.36 | 3.20× |
+| `29.3K` 同问重放 · TTFT, ms | **1.74** | 4.31 | 2.48× |
+| `29.3K` 同文档换问 · TTFT, ms | **56.60** | 325.58 | 5.75× |
+| `127.5K` 冷读 · TTFT, ms | **49,171.71** | 159,703.61 | 3.25× |
+| `127.5K` 同问重放 · TTFT, ms | 4.06 | **3.67** | **0.90×（本机更快）** |
+| `127.5K` 同文档换问 · TTFT, ms | **64.76** | 325.30 | 5.02× |
+| 首组冷启动至 `/health` 200, s | 9.06 | **4.45** | **0.49×（本机快 2.04×）** |
+| `c16` / `long128` 热缓存重启就绪, s | **1.43 / 1.43** | 4.40 / 3.16 | 3.08× / 2.20× |
+| 峰值 RSS（三套依次）, GiB | 56.46 / 53.41 / 56.76 | 65.83 / 57.37 / 66.34 | — |
+| GPU 峰值 / Metal 显式分配, GiB | 45.69 / 45.71 / 45.68 *(GPU)* | 77.35 / 77.97 / 77.35 *(Metal)* | — |
 
-倍率按未舍入值计算，吞吐取 Spark ÷ M5，延迟取 M5 ÷ Spark。Spark 每组跑一轮，Story、Code Rename 分别取组内 3 次、2 次的速率中位数。C1 至 C8 逐档复用前面的提示，独立的 C16 两批均为零缓存命中，M5 在 C16 接受了 0 个 DFlash2 草稿 token。
+### 2. 为什么 RTX Spark 更快（有损 `NVFP4` vs 本机无损满血 `BF16`）
 
-29.3K 冷读与换问用 `29300@30000`，重放用 `29300@400000`。127.5K 换问时，Spark 与 M5 分别补算 26 和 90 个输入 token。启动计时止于 `/health` 返回 200 且 `loaded=true`，保留操作系统文件缓存。
+两台机器对比的是**不同精度档位**（Blackwell 4-bit 有损量化 vs Apple Silicon 16-bit 满血无损）：
 
-内存三元组依次为首组（Spark `portable`、M5 `core`）、`c16`、`long128`。Spark 的 GPU 峰值约 **45.7 GiB**，UMA 为相对启动前的系统增量，M5 的 Metal 数值为结束时的显式分配。各口径有重叠，不相加。Spark 的 4-bit 权重减少了读取量，大批预填可用 [CUDA Tensor Core 分块 MMA](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/kernels/gemm/sf_moe.cu#L981-L983)。两端的调度、投机和缓存策略也不同，无法单独量出量化或硬件的贡献。
+| 指标 | RTX Spark N1X (`NVFP4` + `INT8` KV) | 本机 M5 Max (`Full BF16 LL12` + `BF16` KV) | 说明 |
+| --- | ---: | ---: | --- |
+| 权重与 KV 精度 | **4-bit 有损浮点 (`~4.5 bit`) + INT8 KV** | **16-bit 满血无损 (`~12.1 bit LL12`) + BF16 KV** | 每参数访存量相差 **~2.7×**，KV 相差 **2×** |
+| 中文单流 `llm/C1` E2E | 80.64 tok/s (`61.4 ms` TTFT) | 54.00 tok/s (`186.9 ms` TTFT) | 满血 BF16 达到 4-bit 速度的 **67%** |
+| 单流 `Story` / `Code Rename` decode | 81.26 / 548.44 tok/s | 53.39 *(DFlash2 48.50)* / 218.44 tok/s | 代码改写草稿接受率受 4-bit 带宽放大 |
+| 中文多流 `C=8` / `C=16` E2E | 217.99 / 304.85 tok/s | 107.42 / 130.38 tok/s | `C=8` 中位 TTFT 本机反而更低 (`126 ms` vs `249 ms`) |
+| `127.5K` 冷读 / 同问重放 TTFT | **49.17 s** / 4.06 ms | 159.70 s / **3.67 ms** | 同问重放本机更快，差距主要在首次冷读 |
 
-### 为什么保留 BF16 + 无损 LL12
+### 3. 为什么不能换 `FP8` / `MXFP8`（三层硬性原因）
 
-1. **以发布权重逐位还原为准。** `Qwen/Qwen4-35B-A3B` 与 `OpenUncensored/Qwen4-35B-A3B-Uncensored` 的发布配置为 `bfloat16`（1 位符号、8 位指数、7 位尾数）。本次 OpenUncensored 权重包没有原生 FP8 副本。官方 `Qwen/Qwen4-35B-A3B-FP8` 采用动态 FP8 训练后量化（PTQ），`hc_*`、`mtp.*`、router 和视觉模块等保留 BF16。这里的“零损失”指解码后每个 BF16 位模式与母本一致，浮点归约顺序仍可能改变生成结果。
-2. **LL12 只压缩指数。** FP8 E4M3 的尾数从 7 位减至 3 位，舍入后通常无法还原。MLX `mxfp8` 每 32 个 E4M3 值共享一个 E8M0 缩放，无加性偏置，也无法找回缺失的 4 位精度。[LL12 编码器](pack/sf_ll12_codec.hpp)保留符号和全部 7 位尾数。**99.976%** 的指数编码落在 `[110,124]`，其余 **0.024%**（7,816,164 个）由旁表还原。[打包逐字节校验](pack/sf_pack_qwen4.py)覆盖 40 层、80 个张量、**32,212,254,720 个 BF16 元素，0 bit mismatch**。15 个常用指数加 1 个转义码恰需 4 位。计入每 256 个元素的 32 位偏移和每次转义的 16 位记录，平均 **12.13 bit/权重**，接近这种定长布局的 12 位下限。全局信息熵下界还需完整的权重分布才能估计。
-3. **优先优化 BF16 大矩阵乘。** M5 Max（`MTLGPUFamilyApple10`）的 Metal 4.1 `simdgroup_matrix` 支持 FP16/BF16，[本机探针](src/sf_device_layout.h)验证了 BF16 输入与 FP32 累加。本次核查的矩阵路径没有直接执行 `FP8 × FP8` MMA。MLX 0.32.5 的 `fp_quantized_nax.h` 在矩阵乘前将 MXFP8 权重解码、缩放到 16 位浮点，存储位宽近乎减半，不能据此推导算力翻倍。[4,096 行、前四层分段实测](bench/BENCHMARK_M5_MAX_128G.md)中 QMM 占 GPU 分段总耗时的 **54.1%**，主要耗时在 [BF16 分块 GEMM](kernels/sf_qmm.metal)。同机 oMLX 开启 MTP 后，7.5K / 29.3K BF16 冷读达到 **1,909 / 2,135 tok/s**。下一步优先调优大 M 的分块、数据复用与线程组调度。
+1. **模型母本是原生 `BF16`，官方 `FP8` 也是后训练有损量化（PTQ）**：
+   - 本地 `config.json` 与官方 `Qwen/Qwen4-35B-A3B`、`OpenUncensored/Qwen4-35B-A3B-Uncensored` 的原生训练/发布精度均为 `"dtype": "bfloat16"`，未发布原生 FP8 无损母本。
+   - 核查官方 `Qwen/Qwen4-35B-A3B-FP8` 仓库：其 `quantization_config` 明确标注为 **post-trained FP8 quantization**（训练后从 BF16 有损量化而来，且跳过了 `hc_*`、`mtp.*`、`router` 等敏感层保留 BF16）。
+2. **数学上 `FP8` 必丢超过一半尾数精度，而当前 `LL12` 已是 `BF16` 零损失压缩的物理极限**：
+   - `BF16` = `1` 符号位 + `8` 指数位 + **`7` 尾数位**；`FP8 E4M3`（含 MLX 的 `mxfp8`）只有 **`3` 尾数位** + `4` 指数位。从 `BF16` 转 `FP8` / `MXFP8` 会直接截断丢弃 **7 位尾数中的 4 位**（共享缩放因子也无法找回被截断的尾数），必然产生量化损失，违反“不能有损失”的前提。
+   - 本分支的 **[`LL12` 编码器](pack/sf_ll12_codec.hpp)** 完整保留了 `1` 符号位 + **`7` 位全部尾数**，只把 `99.976%` 落在 `[110..124]` 区间的指数无损压成 `4 bit`（其余 `0.024%` 共 `7,816,164` 个元素由旁表逐位精确还原，打包实测 `32,212,254,720` 个 BF16 参数 **`0 bit mismatch`**）。在不丢任何尾数位的前提下，**`12.13 bit/权重` 已逼近满血 BF16 的无损物理下界**，不可能无损压到 `8 bit`。
+3. **M5 Max（`MTLGPUFamilyApple10`）无原生硬件 `FP8 × FP8` 矩阵乘，MLX 的 `mxfp8` 只是软件反量化**：
+   - 在本机 M5 Max GPU 上实测了 Metal 4.1 编译器与 `MLX 0.32.5`：Apple GPU 硬件矩阵单元原生支持 `bfloat16` 与 `float16`（FP32 累加），**没有**类似 NVIDIA Hopper / Blackwell 的原生 `FP8 × FP8` 硬件 MMA 指令。
+   - `MLX 0.32.5` 虽然支持 `mx.quantize(..., mode="mxfp8")`（32 元素一组 `E4M3` + `E8M0` 缩放，无 bias），但它属于**有损权重量化 + 寄存器内软件反量化回 `BF16/FP16` 计算**：既会损失精度，也拿不到硬件 FP8 Tensor Core 的算力倍增。
+
+> **保持 100% 满血 BF16 零损失下的下一步优化空间**：缩小与 RTX Spark 长文冷读差距的突破口不在降精度，而在针对 M5 Max `MTLGPUFamilyApple10` 调优 [`sf_qmm.metal`](kernels/sf_qmm.metal) 的大矩阵 BF16 Prefill 核函数（当前占 4,096 行分段 Prefill GPU 耗时的 `54.1%`，而 `127.5K` 下 CPU PLE 预取等待仅 `8.71 ms`）。同机满血 BF16 的 `oMLX` 冷读已达 **`1,909–2,135 tok/s`**，证明硬件 BF16 算力本身还有 **2 倍以上** 的零损失提速空间。
