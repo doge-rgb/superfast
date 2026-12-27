@@ -6,7 +6,7 @@
 
 ## M5 Max · 40 核 GPU · 128 GiB
 
-紧凑 BF16 主包为 52.35 GiB，routed 专家使用无损 LL12，PLE 从原始分片按需读取。使用原生 MTP 和 524,288 个物理 KV token 时，superfast 在中文 C8 题集上的整批吞吐为 **106.28 tok/s**，oMLX 0.8.5 开启 MTP 时为 **60.40 tok/s**。两端关闭投机后，同题集由 oMLX 领先，分别为 **141.29 和 113.89 tok/s**。冷读与前缀命中的延迟差异明显，跨模式贪心输出也存在分叉。
+紧凑 BF16 主包为 52.35 GiB，routed 专家采用无损 LL12，PLE 从原始分片按需读取。使用原生 MTP 和 524,288 个物理 KV token 时，superfast 中文 C8 整批吞吐为 **107.27 tok/s**，同机 oMLX 0.8.5 开启 MTP 为 **60.40 tok/s**。长文冷读仍是瓶颈。修复后，单槽 Story 探针的三种模式前 64 个原始 token ID 一致，更长的输出仍可能分叉。
 
 [构建、打包与验证](docs/m5-max-128g.md) · [M5 Max 实测报告、原始数据与限制](bench/BENCHMARK_M5_MAX_128G.md)
 

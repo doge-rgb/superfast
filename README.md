@@ -6,7 +6,7 @@ Zero-framework **Qwen4-35B-A3B** GPU inference engine for Apple Silicon — writ
 
 ## M5 Max · 40 GPU cores · 128 GiB
 
-The compact BF16 target uses a 52.35 GiB pack with lossless routed experts and an external, memory-mapped PLE table. With native MTP and a 524,288-token KV pool, superfast delivered **106.28 tok/s** on the Chinese C8 batch versus **60.40 tok/s** for oMLX 0.8.5 with MTP. With speculation disabled, oMLX led **141.29 to 113.89 tok/s** on the same batch. Cold prefill and cache hits differed sharply. Greedy text also varied across modes.
+The compact BF16 target uses a 52.35 GiB pack with lossless LL12 routed experts and a memory-mapped external PLE table. With native MTP and a 524,288-token KV pool, the Chinese C8 batch reached **107.27 tok/s** versus **60.40 tok/s** on the same machine with oMLX 0.8.5 and MTP. Cold prefill remains a bottleneck. The first 64 Story token IDs now match across all three modes in the single-slot probe. Longer outputs can still diverge.
 
 [Setup and verification](docs/m5-max-128g.md) · [M5 Max results, raw data and limitations](bench/BENCHMARK_M5_MAX_128G.md) (Chinese)
 

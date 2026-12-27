@@ -74,6 +74,7 @@ make test-m5
 SF_FUSED_ROUTER=1 build/test_ll12_storage
 make test-m5-pool
 make test-m5-tokens M5_SOURCE="$SF_PLE_ROOT"
+make test-m5-story M5_SOURCE="$SF_PLE_ROOT"
 bin/superfast-serve --mock-test
 cargo test --locked --manifest-path front/Cargo.toml
 python3 bench/smoke_m5.py --out build/smoke-512k
@@ -91,9 +92,9 @@ test-kernels 缺少外部 4-bit 权重与 layer_trace_4bit.bin 时会明确跳�
 [中文实测报告](../bench/BENCHMARK_M5_MAX_128G.md)覆盖 oMLX 0.8.5、三种
 superfast 策略、16 路并发和约 128K token 的长文档。可从
 [汇总 JSON](../bench/results/m5_max_128g_paired_summary.json) 查看逐请求质量、
-缓存与资源采样摘要。原生 MTP 在中文 C8 下为 106.28 tok/s，oMLX 开启 MTP 为 60.40 tok/s。
-在 127,514-token 专项中，superfast 的 dflash2-tree 冷读耗时 156.03 秒，
-同问重放为 3.64 ms，换问为 294.04 ms。跨模式严格输出校验有分叉，详见报告中的原始 ID 对照。
+缓存与资源采样摘要。原生 MTP 在中文 C8 下为 107.27 tok/s，oMLX 开启 MTP 为 60.40 tok/s。
+在 127,514-token 专项中，superfast 的 dflash2-tree 冷读耗时 159.70 秒，
+同问重放为 3.67 ms，换问为 325.30 ms。单槽 Story 探针前 64 个 ID 已对齐，256-token HTTP 请求的 tree 输出在第 763 个共同字符后分叉。
 
 在本机安装相同的 oMLX 0.8.5 应用及其沙箱启动文件，备好两个模型包，确保
 8000、18080 空闲。自动脚本需要 macOS、Python 3 和本地 oMLX 目录布局。
@@ -128,23 +129,41 @@ compare 返回非零。使用 `--strict-cache` 时缺失缓存计数也会导致
 `--strict-output` 可以要求输出、长度和结束原因完全一致。HTTP 结果无法
 证明 token ID 逐个一致，精确 ID 检查用 `test-m5-tokens`。
 
-## 两项独立诊断
+## 只复测 superfast
 
-先完成配对并退出测试服务。以下命令读取同一 tag 的 128K 文档做 CPU 侧 PLE 重读，
-再用固定 Story 请求对比单槽验证预算为 1 行与 32 行时的 64 个原始 token ID。
-它们独立于配对数据，不计入服务端测速。
+沿用已归档的 oMLX 基线时，保持原 tag、请求体和 Python 环境。编排脚本只启动
+指定的五个服务，依次关闭后再启动下一个。用独立输出目录，避免覆盖之前的测量。
 
 ```bash
-make build/m5_ple_probe build/m5_greedy_probe
+tag=m5-1227-1448
+out=$(mktemp -d build/m5-retest.XXXXXX)
+cp bench/results/m5_max_128g/omlx*.json "$out/"
+python3 -B bench/run_m5_matrix.py --tag "$tag" --out "$out" --runs none mtp tree c16 tree128
+python3 -B bench/summarize_m5.py "$out" --out "$out/results"
+```
+
+## 三项独立诊断
+
+所有服务退出后，使用相同 tag 的 128K 文档复测 PLE 和前四层 GPU 时间。
+固定 Story 请求验证单槽不同验证行数下的第 6 个 token。探针均独立于服务端测速。
+
+```bash
+make build/m5_ple_probe build/m5_prefill_probe build/m5_greedy_probe
+target=models/qwen4-bf16-ll12.sfpack
+draft=models/qwen4-dflash2-bf16.sfpack
+tokenizer="$SF_PLE_ROOT/tiktoken.model"
 PYTHONPATH=bench python3 -B -c '
 import paired_m5, sys
 req = paired_m5.workloads(sys.argv[1], [], False, "long128")["sf/128k/cold"][0]
 sys.stdout.write(req["messages"][0]["content"])
-' "$tag" | build/m5_ple_probe models/qwen4-bf16-ll12.sfpack "$SF_PLE_ROOT/tiktoken.model" > "$out/ple_replay.json"
-build/m5_greedy_probe models/qwen4-bf16-ll12.sfpack models/qwen4-dflash2-bf16.sfpack \
-    "$SF_PLE_ROOT/tiktoken.model" > "$out/greedy_rows.json"
+' "$tag" > "$out/user.txt"
+build/m5_ple_probe "$target" "$tokenizer" < "$out/user.txt" > "$out/ple_replay.json"
+build/m5_prefill_probe "$target" "$tokenizer" < "$out/user.txt" > "$out/prefill_final.json"
+SF_VERIFY_TRACE=1 build/m5_greedy_probe "$target" "$draft" "$tokenizer" --check \
+    > "$out/greedy_rows.json" 2> "$out/trace.log"
 ```
 
-PLE 使用已存在的系统页缓存。每个 4,096 行分块执行一次读取，再立即重读，
-并逐字节校验，两遍分别记录 gather 耗时与进程 faults、page-ins。
-相邻读取的耗时差也包含地址转换、CPU 缓存与调度差异。
+- PLE 每个 4,096 行分块读取后立即重读，逐字节校验并记录耗时和进程 faults、page-ins。系统页缓存保留，时间差包含地址转换、CPU 缓存与调度影响。
+- 预填探针取前 4,096 个输入运行第 0–3 层，分别测正常并发编码和按算子类别分段的 GPU 时间。两种执行方式的最终隐藏状态必须逐字节一致。分段改变了调度，仅用于判断量级。
+- Story 关闭 Copy/SAM 和前缀缓存，保持原 greedy 内核。从实际胜出块读取 FP32 分数，并用相同 BF16 隐藏状态和权重做 FP64 点积复核。加 `--check` 或运行 `make test-m5-story` 会校验两档预算、三种策略下的 64 个原始 ID、前五步隐藏状态、点积误差和多行覆盖。可选的 `SF_VERIFY_TRACE=1` 只在诊断构建中生效，逐层记录首个验证位置与单行参考的差异。
+- 紧凑 BF16 单槽小批验证（M≤8）对齐 HC、适用的 dense 投影和 GDN 归约次序。GDN 接受路径提交沿用预填的四段累加次序。旧版单行 greedy 输出可能改变，较宽的验证树及并发批次仍可能分叉。详见[实测报告第 9 节](../bench/BENCHMARK_M5_MAX_128G.md)。
