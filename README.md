@@ -205,3 +205,54 @@ python3 -B bench/paired_bf16.py --base-url http://127.0.0.1:18080 \
 python3 -B bench/paired_c12.py --pack bf16 --output bench/results/c12_bf16.json
 make test-kernels && make test-verify
 ```
+
+## Cross-Device Comparison vs RTX Spark N1X (Blackwell) & Zero-Loss BF16 Precision Analysis
+
+### Same prompts with DFlash2, different weight and KV precision
+
+[doge-rgb/superfast-blackwell](https://github.com/doge-rgb/superfast-blackwell) · [Paired report @ 52ab9ee](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md) · [Summary JSON](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/summary_vs_m5_max_128g.json) · [Benchmark client](bench/paired_m5.py) · [Full prompts](bench/PROMPTS_M5_HORIZONTAL.md)
+
+**Full BF16 on M5 Max reached 67% of Spark’s single-stream Chinese E2E rate** (54.00 vs 80.64 tok/s). M5 delivered the first token sooner at Chinese C8 (126.29 vs 249.33 ms) and was slightly faster on the 127.5K exact repeat (3.67 vs 4.06 ms). Spark led by **2.34× / 2.18×** on Chinese and mixed C16 throughput and **2.51×** on Code Rename decode. Cold TTFT at 127.5K was **49.17 s** on Spark and **159.70 s** on M5 Max.
+
+- **RTX Spark N1X** (Blackwell `sm_121a` · 120 GiB unified memory) used `Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt`, hybrid DFlash2 and **INT8 KV** with 1,077,248 physical tokens shared across 64 slots. NVFP4 shares one 8-bit scale across 16 lossy 4-bit E2M1 values, about **4.5 bits/weight**.
+- **M5 Max** (40 GPU cores · 128 GiB unified memory) used a **16-bit BF16** target, lossless LL12 routed MoE, DFlash2 and **BF16 KV** with 524,288 physical tokens across eight slots (16 for C16). Each active routed weight occupies about **2.70×** as many encoded bytes as on Spark (12.13 / 4.5). Caching and reuse affect actual memory traffic.
+- Both used the same `paired_m5.py`, tag `m5-1227-1448` and greedy streaming HTTP with thinking off. `portable` covered 23 batches / 45 requests, `c16` 2 / 32 and `long128` 3 / 3. Request hashes, message hashes and prompt token counts matched on **80/80** pairs. Output hashes matched on **2/80**, both Code Rename trials. These whole-system timings do not establish model quality.
+
+| Workload | RTX Spark N1X · NVFP4 | M5 Max · BF16 LL12 | Spark speedup |
+| --- | ---: | ---: | ---: |
+| `llm/C1` Chinese · TTFT, ms | **61.39** | 186.93 | 3.04× |
+| `llm/C1` Chinese · E2E, tok/s | **80.64** | 54.00 | 1.49× |
+| `sf/C1` English · TTFT, ms | **76.33** | 262.43 | 3.44× |
+| `sf/C1` English · E2E, tok/s | **94.59** | 53.72 | 1.76× |
+| Story · 256 · decode, tok/s | **81.26** | 48.50 | 1.68× |
+| Code Rename · 597 (EOS) · E2E, tok/s | **485.34** | 181.80 | 2.67× |
+| Code Rename · 597 (EOS) · decode, tok/s | **548.44** | 218.44 | 2.51× |
+| `llm/C8` Chinese · E2E, tok/s | **217.99** | 107.42 | 2.03× |
+| `llm/C8` Chinese · median TTFT, ms | 249.33 | **126.29** | 0.51× |
+| `llm/C16` Chinese · E2E, tok/s | **304.85** | 130.38 | 2.34× |
+| `sf/C16` Mixed · E2E, tok/s | **252.51** | 115.77 | 2.18× |
+| 29.3K cold · TTFT, ms | **10,072.48** | 32,190.36 | 3.20× |
+| 29.3K exact repeat · TTFT, ms | **1.74** | 4.31 | 2.48× |
+| 29.3K changed question · TTFT, ms | **56.60** | 325.58 | 5.75× |
+| 127.5K cold · TTFT, ms | **49,171.71** | 159,703.61 | 3.25× |
+| 127.5K exact repeat · TTFT, ms | 4.06 | **3.67** | 0.90× |
+| 127.5K changed question · TTFT, ms | **64.76** | 325.30 | 5.02× |
+| First suite · launch to `/health` 200, s | 9.06 | **4.45** | 0.49× |
+| `c16` launch to ready, s | **1.43** | 4.40 | 3.08× |
+| `long128` launch to ready, s | **1.43** | 3.16 | 2.20× |
+| Peak RSS, GiB | 56.46 / 53.41 / 56.76 | 65.83 / 57.37 / 66.34 | — |
+| Peak GPU, GiB | 45.69 / 45.71 / 45.68 | — | — |
+| Peak system UMA increase, GiB | 45.77 / 45.26 / 45.02 | — | — |
+| Explicit Metal buffers, GiB | — | 77.35 / 77.97 / 77.35 | — |
+
+Ratios use unrounded rates (Spark ÷ M5) or times (M5 ÷ Spark). Spark ran each suite once. Story and Code Rename use median rates over three and two trials within the suite. C1 through C8 progressively reused earlier prompts. Both standalone C16 batches had zero cache hits, and M5 accepted zero DFlash2 draft tokens at C16.
+
+The 29.3K cold read and changed question use `29300@30000`. The exact repeat uses `29300@400000`. On the changed 127.5K question, Spark processed 26 uncached input tokens and M5 processed 90. Startup timing ends when `/health` returns 200 with `loaded=true`. OS file caches were retained.
+
+Memory figures are listed in order for the first suite (Spark `portable`, M5 `core`), `c16` and `long128`. Spark GPU usage peaked near **45.7 GiB**. UMA is the system-wide increase from before launch. M5 Metal figures are explicit allocations at the end of each run. These counters overlap and cannot be added. Spark’s 4-bit weights reduce the bytes needed to read a block, and large prefill batches can use [CUDA Tensor Core block-scaled MMA](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/kernels/gemm/sf_moe.cu#L981-L983). Scheduling, speculation and cache policies also differ, so these runs cannot isolate the contribution of quantization or hardware.
+
+### Why keep BF16 with lossless LL12?
+
+1. **Recover the published weights bit for bit.** The release configurations for `Qwen/Qwen4-35B-A3B` and `OpenUncensored/Qwen4-35B-A3B-Uncensored` specify `bfloat16` (1 sign bit, 8 exponent bits, 7 fraction bits). The OpenUncensored checkpoint used here contains no native FP8 copy. The official `Qwen/Qwen4-35B-A3B-FP8` variant uses dynamic FP8 post-training quantization (PTQ), keeping modules such as `hc_*`, `mtp.*`, the router and vision components in BF16. Zero loss means recovering every original BF16 bit pattern. Floating-point reduction order can still change generated tokens.
+2. **LL12 compresses only exponents.** FP8 E4M3 reduces the fraction from 7 bits to 3. Rounding is generally irreversible. MLX `mxfp8` shares one E8M0 scale across 32 E4M3 values without an additive bias. The shared scale cannot recover those four bits of precision. The [LL12 codec](pack/sf_ll12_codec.hpp) preserves the sign and all 7 fraction bits. **99.976%** of the encoded exponents fall in `[110,124]`. A side table restores the remaining **0.024%** (7,816,164 values). The [packer’s byte comparison](pack/sf_pack_qwen4.py) covered 40 layers, 80 tensors and **32,212,254,720 BF16 values with 0 bit mismatches**. Fifteen common exponents plus one escape require 4 bits. Including a 32-bit offset per 256 values and 16 bits per escape gives **12.13 bits/weight**, close to the 12-bit floor for this fixed-width layout. Estimating the entropy bound would require the full weight distribution.
+3. **Prioritize large BF16 matrix multiplies.** On M5 Max (`MTLGPUFamilyApple10`), Metal 4.1 `simdgroup_matrix` supports FP16/BF16. The [device probe](src/sf_device_layout.h) verified BF16 inputs with FP32 accumulation. The matrix paths examined here do not issue direct `FP8 × FP8` MMA. MLX 0.32.5’s `fp_quantized_nax.h` decodes and scales MXFP8 weights to 16-bit floating point before matrix multiplication. Nearly halving storage does not imply twice the compute throughput. QMM took **54.1%** of [segmented GPU time over 4,096 rows and the first four layers](bench/BENCHMARK_M5_MAX_128G.md), mostly in [tiled BF16 GEMM](kernels/sf_qmm.metal). On the same Mac, oMLX with MTP reached **1,909 / 2,135 tok/s** on cold 7.5K / 29.3K BF16 prompts. The next targets are tile sizes, data reuse and threadgroup scheduling at large M.

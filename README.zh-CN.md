@@ -205,3 +205,54 @@ python3 -B bench/paired_bf16.py --base-url http://127.0.0.1:18080 \
 python3 -B bench/paired_c12.py --pack bf16 --output bench/results/c12_bf16.json
 make test-kernels && make test-verify
 ```
+
+## 横向对比 RTX Spark N1X (Blackwell) 与满血 BF16 零损失精度分析
+
+### 同题集 · DFlash2 · 不同权重与 KV 精度
+
+[doge-rgb/superfast-blackwell](https://github.com/doge-rgb/superfast-blackwell) · [配对报告 @ 52ab9ee](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/BENCHMARK_VS_M5_MAX_128G.md) · [汇总 JSON](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/bench/results/m5_horizontal/summary_vs_m5_max_128g.json) · [评测客户端](bench/paired_m5.py) · [题目全文](bench/PROMPTS_M5_HORIZONTAL.md)
+
+**M5 Max 满血 BF16 的中文单流 E2E 达到 Spark 的 67%**（54.00 / 80.64 tok/s）。中文 C8 首字更早（126.29 / 249.33 ms），127.5K 同问重放也略快（3.67 / 4.06 ms）。Spark 在中文和中英混合 C16 的吞吐分别领先 **2.34× / 2.18×**，Code Rename 解码领先 **2.51×**，127.5K 冷读只需 **49.17 s**，M5 Max 为 **159.70 s**。
+
+- **RTX Spark N1X**（Blackwell `sm_121a` · 120 GiB 统一内存）使用 `Qwen4-35B-A3B-Uncensored-1.8-NVFP4.basalt`、混合 DFlash2 与 **INT8 KV**，64 槽共享 1,077,248 个物理 token。有损 NVFP4 每 16 个 4-bit E2M1 值共享 8-bit 缩放，约 **4.5 bit/权重**。
+- **M5 Max**（40 核 GPU · 128 GiB 统一内存）使用 **16-bit BF16** 主权重、无损 LL12 routed MoE、DFlash2 与 **BF16 KV**，8 槽（C16 为 16 槽）共享 524,288 个物理 token。每个活跃 routed 权重的编码体积约为 Spark 的 **2.70 倍**（12.13 / 4.5），实际访存还受缓存和复用影响。
+- 两端使用同一份 `paired_m5.py`、tag `m5-1227-1448`、贪心流式 HTTP，关闭思考。`portable` 23 批 / 45 请求、`c16` 2 批 / 32 请求、`long128` 3 批 / 3 请求。**80/80** 对的请求哈希、消息哈希和输入 token 数一致。输出哈希仅 **2/80** 一致，均为 Code Rename。这里比较整机性能，不能据此判定模型质量。
+
+| 测试项 | RTX Spark N1X · NVFP4 | M5 Max · BF16 LL12 | Spark 加速倍数 |
+| --- | ---: | ---: | ---: |
+| `llm/C1` 中文 · TTFT, ms | **61.39** | 186.93 | 3.04× |
+| `llm/C1` 中文 · E2E, tok/s | **80.64** | 54.00 | 1.49× |
+| `sf/C1` 英文 · TTFT, ms | **76.33** | 262.43 | 3.44× |
+| `sf/C1` 英文 · E2E, tok/s | **94.59** | 53.72 | 1.76× |
+| Story · 256 · decode, tok/s | **81.26** | 48.50 | 1.68× |
+| Code Rename · 597 (EOS) · E2E, tok/s | **485.34** | 181.80 | 2.67× |
+| Code Rename · 597 (EOS) · decode, tok/s | **548.44** | 218.44 | 2.51× |
+| `llm/C8` 中文 · E2E, tok/s | **217.99** | 107.42 | 2.03× |
+| `llm/C8` 中文 · 中位 TTFT, ms | 249.33 | **126.29** | 0.51× |
+| `llm/C16` 中文 · E2E, tok/s | **304.85** | 130.38 | 2.34× |
+| `sf/C16` 中英 · E2E, tok/s | **252.51** | 115.77 | 2.18× |
+| 29.3K 冷读 · TTFT, ms | **10,072.48** | 32,190.36 | 3.20× |
+| 29.3K 同问重放 · TTFT, ms | **1.74** | 4.31 | 2.48× |
+| 29.3K 换问 · TTFT, ms | **56.60** | 325.58 | 5.75× |
+| 127.5K 冷读 · TTFT, ms | **49,171.71** | 159,703.61 | 3.25× |
+| 127.5K 同问重放 · TTFT, ms | 4.06 | **3.67** | 0.90× |
+| 127.5K 换问 · TTFT, ms | **64.76** | 325.30 | 5.02× |
+| 首组启动至 `/health` 200, s | 9.06 | **4.45** | 0.49× |
+| `c16` 启动至就绪, s | **1.43** | 4.40 | 3.08× |
+| `long128` 启动至就绪, s | **1.43** | 3.16 | 2.20× |
+| 峰值 RSS, GiB | 56.46 / 53.41 / 56.76 | 65.83 / 57.37 / 66.34 | — |
+| GPU 峰值, GiB | 45.69 / 45.71 / 45.68 | — | — |
+| 系统 UMA 峰值增量, GiB | 45.77 / 45.26 / 45.02 | — | — |
+| Metal 显式分配, GiB | — | 77.35 / 77.97 / 77.35 | — |
+
+倍率按未舍入值计算，吞吐取 Spark ÷ M5，延迟取 M5 ÷ Spark。Spark 每组跑一轮，Story、Code Rename 分别取组内 3 次、2 次的速率中位数。C1 至 C8 逐档复用前面的提示，独立的 C16 两批均为零缓存命中，M5 在 C16 接受了 0 个 DFlash2 草稿 token。
+
+29.3K 冷读与换问用 `29300@30000`，重放用 `29300@400000`。127.5K 换问时，Spark 与 M5 分别补算 26 和 90 个输入 token。启动计时止于 `/health` 返回 200 且 `loaded=true`，保留操作系统文件缓存。
+
+内存三元组依次为首组（Spark `portable`、M5 `core`）、`c16`、`long128`。Spark 的 GPU 峰值约 **45.7 GiB**，UMA 为相对启动前的系统增量，M5 的 Metal 数值为结束时的显式分配。各口径有重叠，不相加。Spark 的 4-bit 权重减少了读取量，大批预填可用 [CUDA Tensor Core 分块 MMA](https://github.com/doge-rgb/superfast-blackwell/blob/52ab9ee/kernels/gemm/sf_moe.cu#L981-L983)。两端的调度、投机和缓存策略也不同，无法单独量出量化或硬件的贡献。
+
+### 为什么保留 BF16 + 无损 LL12
+
+1. **以发布权重逐位还原为准。** `Qwen/Qwen4-35B-A3B` 与 `OpenUncensored/Qwen4-35B-A3B-Uncensored` 的发布配置为 `bfloat16`（1 位符号、8 位指数、7 位尾数）。本次 OpenUncensored 权重包没有原生 FP8 副本。官方 `Qwen/Qwen4-35B-A3B-FP8` 采用动态 FP8 训练后量化（PTQ），`hc_*`、`mtp.*`、router 和视觉模块等保留 BF16。这里的“零损失”指解码后每个 BF16 位模式与母本一致，浮点归约顺序仍可能改变生成结果。
+2. **LL12 只压缩指数。** FP8 E4M3 的尾数从 7 位减至 3 位，舍入后通常无法还原。MLX `mxfp8` 每 32 个 E4M3 值共享一个 E8M0 缩放，无加性偏置，也无法找回缺失的 4 位精度。[LL12 编码器](pack/sf_ll12_codec.hpp)保留符号和全部 7 位尾数。**99.976%** 的指数编码落在 `[110,124]`，其余 **0.024%**（7,816,164 个）由旁表还原。[打包逐字节校验](pack/sf_pack_qwen4.py)覆盖 40 层、80 个张量、**32,212,254,720 个 BF16 元素，0 bit mismatch**。15 个常用指数加 1 个转义码恰需 4 位。计入每 256 个元素的 32 位偏移和每次转义的 16 位记录，平均 **12.13 bit/权重**，接近这种定长布局的 12 位下限。全局信息熵下界还需完整的权重分布才能估计。
+3. **优先优化 BF16 大矩阵乘。** M5 Max（`MTLGPUFamilyApple10`）的 Metal 4.1 `simdgroup_matrix` 支持 FP16/BF16，[本机探针](src/sf_device_layout.h)验证了 BF16 输入与 FP32 累加。本次核查的矩阵路径没有直接执行 `FP8 × FP8` MMA。MLX 0.32.5 的 `fp_quantized_nax.h` 在矩阵乘前将 MXFP8 权重解码、缩放到 16 位浮点，存储位宽近乎减半，不能据此推导算力翻倍。[4,096 行、前四层分段实测](bench/BENCHMARK_M5_MAX_128G.md)中 QMM 占 GPU 分段总耗时的 **54.1%**，主要耗时在 [BF16 分块 GEMM](kernels/sf_qmm.metal)。同机 oMLX 开启 MTP 后，7.5K / 29.3K BF16 冷读达到 **1,909 / 2,135 tok/s**。下一步优先调优大 M 的分块、数据复用与线程组调度。
