@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-面向 Apple Silicon 的零框架 **Qwen4-35B-A3B** GPU 推理引擎，直接使用 **Metal 4.1**、C++20/ObjC++ 与仅依赖 `std` 的 Rust HTTP/SSE 服务端。本分支为 **128 GiB 统一内存（M5 Max · 40 核 GPU）** 增加 `SFPACK02` 紧凑无损架构。**52.35 GiB** 主包零拷贝映射到单个 `MTLBuffer`，40 层 routed MoE 离线只存一份行主序 **LL12**，省去 **60 GiB** 的 BF16 副本。**38.15 GiB** PLE n-gram 表从原始分片只读 `mmap` 按需访问。保留 512 GiB M3 Ultra 的全量 BF16 与 4-bit `SFPACK01` 包支持。
+面向 Apple Silicon 的零框架 **Qwen4-35B-A3B** GPU 推理引擎，直接使用 **Metal 4.1**、C++20/ObjC++ 与仅依赖 `std` 的 Rust HTTP/SSE 服务端。本分支为 **128 GiB 统一内存（M5 Max · 40 核 GPU）** 增加 `SFPACK02` 紧凑无损架构。**52.35 GiB** 主包零拷贝映射到单个 `MTLBuffer`，40 层 routed MoE 离线只存一份行主序 **LL12**，省去 **60 GiB** 的 BF16 副本。**38.15 GiB** PLE n-gram 表从原始分片只读 `mmap` 按需访问。
 
 ## 满血 BF16 实测对比 oMLX 0.8.5（M5 Max · 40 核 GPU · 128 GiB）
 
@@ -121,7 +121,7 @@ python3 -B bench/paired_m5.py compare A-long128.json B-long128.json
 3. **原生 MTP + 公开 DFlash2 + Copy/SAM**。命中前缀后恢复提示词索引，先保护页边界，再用首个 suffix token 或新 anchor 衔接 MTP。独立的 5 层 RadixArk BF16 草稿约 **0.74 GiB**。调度器随活跃槽数和历史连续性选择提案路径。
 4. **64-token CoW Radix GDN+QSA + 归约对齐**。KV 按页共享，GDN 状态、卷积历史与读出向量按检查点恢复。紧凑 BF16 单槽 `M≤8` 对齐 HC、适用投影和 GDN 的累加顺序。Story 两档验证预算 × 三种模式的前 **64/64** 个原始 ID 一致，完整 256-token 请求中树模式与另两种模式共享前 763 个字符。
 
-## 快速开始（M5 Max 128 GiB & 通用构建）
+## 快速开始
 
 需要支持 Metal 4.1 的 macOS、Apple Clang（C++20）、Cargo 和 Python 3.10+。从仓库根目录运行，`SF_PLE_ROOT` 指向包含 `tiktoken.model` 与原始 safetensors 的本地模型目录。已有包时跳过对应打包命令，打包会覆盖指定输出文件。**运行期间保留源分片**。
 
@@ -153,58 +153,6 @@ KV_POOL_TOKENS=1048576 scripts/serve-m5-qwen4.sh mtp
 
 - **接口**。OpenAI `/v1/chat/completions`、`/v1/responses`，Anthropic `/v1/messages` 与 `/v1/messages/count_tokens`，另有 `/v1/models`、`/tokenize`、`/detokenize`、`/metrics`、`/health`、`/cache/reset`。
 - **工具调用**。服务按 `output_config.effort` 和 `adaptive` 等字段切换思考模式。三种协议支持 Qwen4 `<tool_call>` 转换，Claude Code 嵌套 WebSearch 可通过 `SF_WEBSEARCH_PYTHON` 调用 `ddgs`，用 `OFFLINE=1` 关闭。
-
-## 满血 BF16 · 1M 上下文实测对比 oMLX 0.8.9（M3 Ultra · 80 核 GPU · 512 GiB）
-
-在统一 **1M（`1,048,576`）** 上下文窗口下，使用完全相同的 `Qwen4-35B-A3B-Uncensored` 满血 BF16 主权重与 `DFlash2` 草稿权重，按 29 组 SHA-256 哈希一致的流式 HTTP 请求外加 `146.6k` 超长上下文配对实测（[详细报告](bench/BENCHMARK_BF16_VS_OMLX.md) · [原始 JSON](bench/results/bf16_vs_omlx.json)）。
-
-| 测试项 | superfast (1M) | oMLX 0.8.9 (1M) | 加速倍数 |
-| --- | ---: | ---: | ---: |
-| 冷启动就绪耗时, s | **10.0** | 41.0 | **4.10×** |
-| Story 自然语言单路 (`C=1`), tok/s | **113.08** *(直测 **112.4 / 143.5**)* | 74.09 | **1.53×** |
-| Story 同前缀重问 TTFT, ms | **2.45** | 77.22 | **31.5×** |
-| Code rename 代码改写 (`C=1`), tok/s | **845.26** *(直测 **841.7 / 728.9**)* | 229.61 | **3.68×** |
-| C++20 重构 / 新写 Python (`C=1` / `C=2`), tok/s | **474.6 / 631.1** · **172.5 / 233.3** | — | — |
-| `C=1` 并发 sum / wall, tok/s | **140.86 / 134.20** | 88.79 / 86.45 | **1.59× / 1.55×** |
-| `C=2` 并发 sum / wall, tok/s | **158.45 / 148.42** | 110.31 / 99.18 | **1.44× / 1.50×** |
-| `C=4` 并发 sum / wall, tok/s | **179.92 / 177.08** | 150.49 / 130.70 | **1.20× / 1.35×** |
-| `C=8` 并发 sum / wall, tok/s | **233.96 / 229.82** | 226.90 / 175.47 | **1.03× / 1.31×** |
-| `C=16` 并发 sum / wall, tok/s | **420.74 / 419.74** | — *(上限 C=8)* | **2.39×** vs C=8 wall |
-| `C=32` 并发 sum / wall, tok/s | **711.35 / 709.52** | — *(上限 C=8)* | **4.04×** vs C=8 wall |
-| `C=64` 并发 sum / wall, tok/s | **685.94 / 683.57** | — *(上限 C=8)* | **3.90×** vs C=8 wall |
-| 冷 Prefill `7.5k` / `29.3k`, tok/s | **2,921.02 / 2,930.93** | 2,804.79 / 2,788.73 | **1.04× / 1.05×** |
-| `7.5k` 换问题缓存命中 TTFT, ms | **148.37** | 1,504.37 | **10.1×** |
-| `29.3k` 首次冷首字 TTFT, ms | **9,987.15** | 10,629.86 | **1.06×** |
-| `29.3k` 同问题重问 TTFT, ms | **2.81** | 456.97 | **162.6×** |
-| `29.3k` 换问题缓存命中 TTFT, ms | **145.56** | 927.32 | **6.37×** |
-| `29.3k` 多轮追问 TTFT, ms | **88.95** | 445.67 | **5.01×** |
-| `146.6k` 超长上下文冷 Prefill, tok/s | 2,276.67 | **2,615.47** | 0.87× |
-| `146.6k` 换问题缓存命中 TTFT, ms | **184.10** *(命中 146,560)* | 3,338.57 *(命中 143,360)* | **18.1×** |
-| `146.6k` 同问题重问 TTFT, ms | **15.02** *(命中 146,642)* | 1,218.05 *(命中 146,637)* | **81.1×** |
-
-### 复现 M3 Ultra 全量包
-
-以下为原版 512 GiB 配置。全量 BF16 在启动时构建 LL12，64 槽结果来自上表的独立测试。`make test` 和 `make test-verify` 还需备好 Makefile 指定的 Q4 包。
-
-```sh
-python3 pack/sf_pack_qwen4.py --model models/Qwen4-35B-A3B-Uncensored \
-    --dflash models/Qwen4-35B-A3B-Dflash2-Uncensored-Agent \
-    --output models/qwen4-openuncensored-bf16-dflash2.sfpack
-make all cli
-./bin/superfast-serve --lib ./build/libsuperfast.dylib \
-    --model ./models/qwen4-openuncensored-bf16-dflash2.sfpack \
-    --host 127.0.0.1 --port 18080 --max-slots 64 --max-model-len 1048576 \
-    --spec-mode dflash2-tree --max-verify-rows 48
-```
-
-原版基准分开执行。`paired_bf16.py` 连接已启动的 HTTP 服务。运行 `paired_c12.py` 直测 C ABI 或执行验证测试前，先停止服务。
-
-```sh
-python3 -B bench/paired_bf16.py --base-url http://127.0.0.1:18080 \
-    --model qwen4-35b-a3b-superfast-bf16 --tag bf16-1m --extended --metrics --out bench/results/sf_bf16_1m.json
-python3 -B bench/paired_c12.py --pack bf16 --output bench/results/c12_bf16.json
-make test-kernels && make test-verify
-```
 
 ## 横向对比 RTX Spark N1X (Blackwell) 与满血 BF16 零损失精度分析
 

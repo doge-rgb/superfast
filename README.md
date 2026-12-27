@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Zero-framework **Qwen4-35B-A3B** inference on Apple Silicon, built directly on **Metal 4.1**, C++20/ObjC++ and a `std`-only Rust HTTP/SSE server. This branch adds lossless `SFPACK02` for **128 GiB Macs (M5 Max · 40 GPU cores)**. One zero-copy `MTLBuffer` maps the **52.35 GiB** target pack. The 40 layers of routed MoE weights are encoded offline in a single row-major **LL12** representation, eliminating a **60 GiB** BF16 copy. The CPU reads the **38.15 GiB** PLE n-gram table on demand from read-only `mmap` views of the original shards. Full BF16 and 4-bit `SFPACK01` packs for the 512 GiB M3 Ultra remain supported.
+Zero-framework **Qwen4-35B-A3B** inference on Apple Silicon, built directly on **Metal 4.1**, C++20/ObjC++ and a `std`-only Rust HTTP/SSE server. This branch adds lossless `SFPACK02` for **128 GiB Macs (M5 Max · 40 GPU cores)**. One zero-copy `MTLBuffer` maps the **52.35 GiB** target pack. The 40 layers of routed MoE weights are encoded offline in a single row-major **LL12** representation, eliminating a **60 GiB** BF16 copy. The CPU reads the **38.15 GiB** PLE n-gram table on demand from read-only `mmap` views of the original shards.
 
 ## Full BF16 vs oMLX 0.8.5 (M5 Max · 40 GPU cores · 128 GiB)
 
@@ -121,7 +121,7 @@ python3 -B bench/paired_m5.py compare A-long128.json B-long128.json
 3. **Native MTP + public DFlash2 + Copy/SAM.** Prefix hits restore the prompt index and protect the boundary page before the first suffix token or a new anchor resumes MTP. The separate five-layer RadixArk BF16 draft adds about **0.74 GiB**. Active slots and continuity of model state determine which proposals run.
 4. **64-token CoW Radix GDN+QSA cache and consistent reductions.** KV pages are shared. Checkpoints restore GDN state, convolution history and readout vectors. Small single-slot compact BF16 batches (`M≤8`) align HC, eligible projections and GDN accumulation order. All **64** Story token IDs in the probe matched across two verify budgets and three modes. On the 256-token HTTP request the tree mode shared 763 characters with the others before diverging.
 
-## Quickstart (M5 Max 128 GiB and general build)
+## Quickstart
 
 Requires macOS with Metal 4.1, Apple Clang (C++20), Cargo and Python 3.10+. Run from the repository root. Set `SF_PLE_ROOT` to the local model directory containing `tiktoken.model` and the original safetensors. Skip packing if you already have the packs. Packing replaces the specified output. **Keep the source shards in place while serving.**
 
@@ -153,58 +153,6 @@ The [launcher](scripts/serve-m5-qwen4.sh) defaults to `127.0.0.1:18080`, model `
 
 - **Endpoints.** OpenAI `/v1/chat/completions` and `/v1/responses`, Anthropic `/v1/messages` and `/v1/messages/count_tokens`, plus `/v1/models`, `/tokenize`, `/detokenize`, `/metrics`, `/health` and `/cache/reset`.
 - **Tools.** The server uses `output_config.effort` and `adaptive` to toggle thinking. All three APIs translate Qwen4 `<tool_call>` messages. Claude Code nested WebSearch uses `ddgs` via `SF_WEBSEARCH_PYTHON`. Set `OFFLINE=1` to disable it.
-
-## Full BF16 @ 1M Context vs oMLX 0.8.9 (M3 Ultra · 80 GPU · 512 GiB)
-
-Paired streaming HTTP benchmark at **1M (`1,048,576`)** max context on identical `Qwen4-35B-A3B-Uncensored` BF16 target bytes and `DFlash2` draft weights across 29 SHA-256-matched requests plus `146.6k`-token ultra-long context tests ([report](bench/BENCHMARK_BF16_VS_OMLX.md) · [JSON](bench/results/bf16_vs_omlx.json)).
-
-| Workload | superfast (1M) | oMLX 0.8.9 (1M) | Speedup |
-| --- | ---: | ---: | ---: |
-| Cold startup to ready, s | **10.0** | 41.0 | **4.10×** |
-| Story decode (`C=1`), tok/s | **113.08** *(direct **112.4 / 143.5**)* | 74.09 | **1.53×** |
-| Story cached repeat TTFT, ms | **2.45** | 77.22 | **31.5×** |
-| Code rename decode (`C=1`), tok/s | **845.26** *(direct **841.7 / 728.9**)* | 229.61 | **3.68×** |
-| C++20 refactor / New Python (`C=1` / `C=2`), tok/s | **474.6 / 631.1** · **172.5 / 233.3** | — | — |
-| `C=1` sum / wall, tok/s | **140.86 / 134.20** | 88.79 / 86.45 | **1.59× / 1.55×** |
-| `C=2` sum / wall, tok/s | **158.45 / 148.42** | 110.31 / 99.18 | **1.44× / 1.50×** |
-| `C=4` sum / wall, tok/s | **179.92 / 177.08** | 150.49 / 130.70 | **1.20× / 1.35×** |
-| `C=8` sum / wall, tok/s | **233.96 / 229.82** | 226.90 / 175.47 | **1.03× / 1.31×** |
-| `C=16` sum / wall, tok/s | **420.74 / 419.74** | — *(max C=8)* | **2.39×** vs C=8 wall |
-| `C=32` sum / wall, tok/s | **711.35 / 709.52** | — *(max C=8)* | **4.04×** vs C=8 wall |
-| `C=64` sum / wall, tok/s | **685.94 / 683.57** | — *(max C=8)* | **3.90×** vs C=8 wall |
-| Cold prefill `7.5k` / `29.3k`, tok/s | **2,921.02 / 2,930.93** | 2,804.79 / 2,788.73 | **1.04× / 1.05×** |
-| `7.5k` Changed question TTFT, ms | **148.37** | 1,504.37 | **10.1×** |
-| `29.3k` Cold TTFT, ms | **9,987.15** | 10,629.86 | **1.06×** |
-| `29.3k` Exact repeat TTFT, ms | **2.81** | 456.97 | **162.6×** |
-| `29.3k` Changed question TTFT, ms | **145.56** | 927.32 | **6.37×** |
-| `29.3k` Follow-up TTFT, ms | **88.95** | 445.67 | **5.01×** |
-| `146.6k` Cold prefill, tok/s | 2,276.67 | **2,615.47** | 0.87× |
-| `146.6k` Changed question TTFT, ms | **184.10** *(146,560 cached)* | 3,338.57 *(143,360 cached)* | **18.1×** |
-| `146.6k` Exact repeat TTFT, ms | **15.02** *(146,642 cached)* | 1,218.05 *(146,637 cached)* | **81.1×** |
-
-### Reproduce the M3 Ultra full-pack run
-
-The original 512 GiB configuration encodes LL12 at startup. Its 64-slot results belong to the separate benchmark above. `make test` and `make test-verify` also require the Q4 pack named in the Makefile.
-
-```sh
-python3 pack/sf_pack_qwen4.py --model models/Qwen4-35B-A3B-Uncensored \
-    --dflash models/Qwen4-35B-A3B-Dflash2-Uncensored-Agent \
-    --output models/qwen4-openuncensored-bf16-dflash2.sfpack
-make all cli
-./bin/superfast-serve --lib ./build/libsuperfast.dylib \
-    --model ./models/qwen4-openuncensored-bf16-dflash2.sfpack \
-    --host 127.0.0.1 --port 18080 --max-slots 64 --max-model-len 1048576 \
-    --spec-mode dflash2-tree --max-verify-rows 48
-```
-
-Run the original benchmarks separately. `paired_bf16.py` uses the running HTTP server. Stop the server before the direct C ABI run with `paired_c12.py` or the verification tests.
-
-```sh
-python3 -B bench/paired_bf16.py --base-url http://127.0.0.1:18080 \
-    --model qwen4-35b-a3b-superfast-bf16 --tag bf16-1m --extended --metrics --out bench/results/sf_bf16_1m.json
-python3 -B bench/paired_c12.py --pack bf16 --output bench/results/c12_bf16.json
-make test-kernels && make test-verify
-```
 
 ## Cross-Device Comparison vs RTX Spark N1X (Blackwell) & Zero-Loss BF16 Precision Analysis
 
