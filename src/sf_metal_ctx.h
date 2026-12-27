@@ -59,8 +59,8 @@ struct SfBufferSlice {
 
 struct SfContextConfig {
     uint32_t    max_slots          = 32u;
-    uint32_t    max_model_len      = 131072u;
-    uint32_t    kv_pool_tokens     = 524288u;
+    uint32_t    max_model_len      = 1048576u;
+    uint32_t    kv_pool_tokens     = 1048576u;
     uint32_t    prefill_chunk_size = 4096u;
     uint32_t    max_batch_verify_m = kMaxBatchVerifyRows; // 512
     bool        enable_mtp         = true;

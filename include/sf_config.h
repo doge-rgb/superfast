@@ -212,7 +212,7 @@ inline constexpr int dflash_tap_ordinal(int layer) noexcept {
 inline constexpr uint32_t kMaxSlots                 = 64u;
 inline constexpr uint32_t kKvPageTokens             = 64u; // multiple of kQsaCompressRatio (4) -> 16 indexer blocks/page
 inline constexpr uint32_t kIdxBlocksPerPage         = kKvPageTokens / kQsaCompressRatio; // 16
-inline constexpr uint32_t kMaxModelLen              = 262144u;
+inline constexpr uint32_t kMaxModelLen              = 1048576u; // 1M native Qwen4-35B-A3B context window
 inline constexpr uint32_t kMaxTreeVerifyRows        = 64u;  // up to 16 tree rows or 64 copy/SAM rows per slot
 inline constexpr uint32_t kMaxBatchVerifyRows       = 512u; // max active M across continuous batch
 

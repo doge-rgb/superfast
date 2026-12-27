@@ -43,8 +43,8 @@ fn print_usage(prog: &str) {
            --host <ADDR>                 Bind address (default: 127.0.0.1)\n\
            --port <PORT>                 Bind TCP port (default: 18080)\n\
            --max-slots <1..64>           Max concurrent continuous-batch slots (default: 64)\n\
-           --max-model-len <TOKENS>      Max context window per slot (default: 131072)\n\
-           --kv-pool-tokens <TOKENS>     Total paged QSA KV pool tokens (default: 524288)\n\
+           --max-model-len <TOKENS>      Max context window per slot (default: 1048576)\n\
+           --kv-pool-tokens <TOKENS>     Total paged QSA KV pool tokens (default: auto, 1048576 at >=256 GiB)\n\
            --max-radix-checkpoints <N>   Max cached Radix GDN+conv snapshots (default: 128)\n\
            --prefill-chunk-size <TOKENS> Prefill chunk (auto: 16384 at 512 GiB or more, else 4096)\n\
            --spec-mode <MODE>            dflash2-tree | dflash2 | mtp | none (default: dflash2-tree)\n\
@@ -88,8 +88,8 @@ fn parse_cli() -> Result<CliArgs, String> {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 18080;
     let mut max_slots: u32 = 64;
-    let mut max_model_len: u32 = 131_072;
-    let mut kv_pool_tokens: u32 = 524_288;
+    let mut max_model_len: u32 = 1_048_576;
+    let mut kv_pool_tokens: u32 = 0;
     let mut max_radix_checkpoints: u32 = 128;
     let mut prefill_chunk_size: u32 = 0;
     let mut spec_mode: u32 = SF_SPEC_DFLASH2_TREE;

@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Zero-framework **Qwen4-35B-A3B** GPU inference engine for Apple Silicon — raw **Metal 4.1**, C++20/ObjC++, and a `std`-only Rust HTTP/SSE server (no MLX, oMLX, MPSGraph, PyTorch, or llama.cpp). Supports **Full BF16** (105.5 GiB, with runtime bit-exact lossless 12-bit exponent compression `LL12`) and **4-bit** (46.6 GiB) `.sfpack` zero-copy weights, native **MTP + 5-layer DFlash2** (`L=8/16`, top-32 tree) + **Substitution Copy/SAM** speculative decoding, **Radix GDN+QSA** prefix cache, and **64 concurrent slots** at **128K** context.
+Zero-framework **Qwen4-35B-A3B** GPU inference engine for Apple Silicon — raw **Metal 4.1**, C++20/ObjC++, and a `std`-only Rust HTTP/SSE server (no MLX, oMLX, MPSGraph, PyTorch, or llama.cpp). Supports **Full BF16** (105.5 GiB, with runtime bit-exact lossless 12-bit exponent compression `LL12`) and **4-bit** (46.6 GiB) `.sfpack` zero-copy weights, native **MTP + 5-layer DFlash2** (`L=8/16`, top-32 tree) + **Substitution Copy/SAM** speculative decoding, **Radix GDN+QSA** prefix cache, and **64 concurrent slots** at **1M** context.
 
 ## Benchmarks vs oMLX 0.8.9 (M3 Ultra · 80 GPU · 512 GiB)
 

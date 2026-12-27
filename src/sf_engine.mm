@@ -50,6 +50,14 @@ uint32_t default_prefill_chunk_size() {
     return large ? 16384u : 4096u;
 }
 
+uint32_t default_kv_pool_tokens(uint32_t max_model_len) {
+    uint64_t bytes = 0;
+    size_t size = sizeof(bytes);
+    const bool large = sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) == 0 &&
+                       bytes >= (256ULL << 30);
+    return large ? std::max<uint32_t>(1048576u, max_model_len) : 524288u;
+}
+
 // Classify fixed syntax/keyword literals across the 248,320 Qwen4 vocabulary once
 // at engine init (~1.5 ms) so `SkeletonSamIndex` maps user identifiers as variables
 // (`parse_line -> parse_record`, `row -> item`) while locking language syntax & keywords!
@@ -417,8 +425,10 @@ sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine)
                              : 32u;
     eng->cfg.max_model_len = cfg->max_model_len
                                  ? std::clamp<uint32_t>(cfg->max_model_len, 256u, sf::kMaxModelLen)
-                                 : 131072u;
-    eng->cfg.kv_pool_tokens = cfg->kv_pool_tokens ? cfg->kv_pool_tokens : 524288u;
+                                 : 1048576u;
+    eng->cfg.kv_pool_tokens = cfg->kv_pool_tokens
+                                  ? cfg->kv_pool_tokens
+                                  : default_kv_pool_tokens(eng->cfg.max_model_len);
     eng->cfg.max_radix_checkpoints = (cfg->enable_radix_cache == 0u)
                                          ? 0u
                                          : (cfg->max_radix_checkpoints ? cfg->max_radix_checkpoints : 128u);

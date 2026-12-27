@@ -65,8 +65,8 @@ typedef struct sf_engine_t sf_engine_t;
 typedef struct sf_init_cfg_t {
     uint32_t    abi_version;            // offset  0: must equal SF_ABI_VERSION (1)
     uint32_t    max_slots;              // offset  4: 1..64 (default 32)
-    uint32_t    max_model_len;          // offset  8: max context per slot (default 131072)
-    uint32_t    kv_pool_tokens;         // offset 12: total paged QSA KV tokens across pool (default 524288)
+    uint32_t    max_model_len;          // offset  8: max context per slot (default 1048576)
+    uint32_t    kv_pool_tokens;         // offset 12: total paged QSA KV tokens across pool (0 = auto: 1048576 at >=256 GiB, else 524288)
     uint32_t    max_radix_checkpoints;  // offset 16: max cached GDN+conv prefix snapshots (default 128 -> ~3.8 GiB BF16)
     uint32_t    spec_mode;              // offset 20: SF_SPEC_* (default SF_SPEC_DFLASH2_TREE)
     uint32_t    max_verify_rows_c1;     // offset 24: max speculative/copy verify rows at C=1 (default 32)

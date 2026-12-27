@@ -37,9 +37,9 @@ namespace sf::state {
 // ============================================================================
 struct SfGpuStatePoolLayout {
     uint32_t max_slots          = 32u;
-    uint32_t total_kv_pages     = 8192u; // 8192 * 64 = 524,288 tokens
+    uint32_t total_kv_pages     = 16384u; // 16384 * 64 = 1,048,576 tokens
     uint32_t qsa_layers         = kNumFullAttnLayers + kMtpNumLayers; // 11 (10 backbone + 1 MTP)
-    uint32_t max_pages_per_slot = (kMaxModelLen + kKvPageTokens - 1u) / kKvPageTokens; // 4096
+    uint32_t max_pages_per_slot = (kMaxModelLen + kKvPageTokens - 1u) / kKvPageTokens; // 16384
 
     // Per-page QSA KV bytes across all `qsa_layers`:
     //   K: [total_kv_pages, qsa_layers, 64, 2, 256] BF16

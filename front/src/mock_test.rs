@@ -68,8 +68,8 @@ sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine)
     e->info.abi_version = SF_ABI_VERSION;
     e->info.vocab_size = 248320;
     e->info.max_slots = cfg->max_slots;
-    e->info.max_model_len = cfg->max_model_len ? cfg->max_model_len : 131072;
-    e->info.kv_pool_tokens = cfg->kv_pool_tokens ? cfg->kv_pool_tokens : 524288;
+    e->info.max_model_len = cfg->max_model_len ? cfg->max_model_len : 1048576;
+    e->info.kv_pool_tokens = cfg->kv_pool_tokens ? cfg->kv_pool_tokens : 1048576;
     e->info.active_spec_mode = cfg->spec_mode;
     e->info.capabilities = SF_CAP_QUANT_AFFINE | SF_CAP_DFLASH2 | SF_CAP_MTP |
                            SF_CAP_SKELETON_SAM | SF_CAP_COPY_DRAFTER |
@@ -753,8 +753,8 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
         tokenizer_path: None,
         binary_archive_path: None,
         max_slots: 64,
-        max_model_len: 131_072,
-        kv_pool_tokens: 524_288,
+        max_model_len: 1_048_576,
+        kv_pool_tokens: 1_048_576,
         max_radix_checkpoints: 128,
         spec_mode: SF_SPEC_DFLASH2_TREE,
         max_verify_rows_c1: 32,
@@ -987,11 +987,11 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     assert_eq!(cd, 200);
     assert!(!bd.contains("\"type\":\"thinking\""), "disabled thinking must omit thinking block: {bd}");
 
-    // Verify Claude Desktop `claude-opus-5-5` Max effort with `max_tokens: 128000` + large system prompt
-    // clamps `max_tokens` to remaining context (`131072 - 64 - prompt_len`) instead of rejecting with 529!
+    // Verify Claude Desktop `claude-opus-5-5` Max effort with oversized `max_tokens: 1048576` + large system prompt
+    // clamps `max_tokens` to remaining context (`1048576 - 64 - prompt_len`) instead of rejecting with 529!
     let big_sys = "S".repeat(6000);
     let max_payload = format!(
-        "{{\"model\":\"claude-opus-5-5\",\"max_tokens\":128000,\"stream\":true,\
+        "{{\"model\":\"claude-opus-5-5\",\"max_tokens\":1048576,\"stream\":true,\
           \"thinking\":{{\"type\":\"adaptive\"}},\"output_config\":{{\"effort\":\"max\"}},\
           \"system\":[{{\"type\":\"text\",\"text\":\"{big_sys}\"}}],\
           \"messages\":[{{\"role\":\"user\",\"content\":\"你好\"}}]}}"

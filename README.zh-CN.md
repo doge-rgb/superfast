@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-面向 Apple Silicon 的零框架 **Qwen4-35B-A3B** 原生 GPU 推理引擎——直接基于 **Metal 4.1**、C++20/ObjC++ 与零第三方依赖（仅 `std`）的 Rust HTTP/SSE 服务端编写，不依赖 MLX、oMLX、MPSGraph、PyTorch 或 llama.cpp。支持 **满血 BF16**（105.5 GiB，支持 GPU 启动时逐比特无损 12-bit 指数压缩 `LL12`）与 **4-bit**（46.6 GiB）`.sfpack` 零拷贝权重、原生 **MTP + 5 层 DFlash2**（`L=8/16`、top-32 概率树）+ **学习型替换 Copy/SAM** 投机解码、**Radix GDN+QSA** 前缀缓存，以及 **128K** 上下文下的 **64 并发槽位**。
+面向 Apple Silicon 的零框架 **Qwen4-35B-A3B** 原生 GPU 推理引擎——直接基于 **Metal 4.1**、C++20/ObjC++ 与零第三方依赖（仅 `std`）的 Rust HTTP/SSE 服务端编写，不依赖 MLX、oMLX、MPSGraph、PyTorch 或 llama.cpp。支持 **满血 BF16**（105.5 GiB，支持 GPU 启动时逐比特无损 12-bit 指数压缩 `LL12`）与 **4-bit**（46.6 GiB）`.sfpack` 零拷贝权重、原生 **MTP + 5 层 DFlash2**（`L=8/16`、top-32 概率树）+ **学习型替换 Copy/SAM** 投机解码、**Radix GDN+QSA** 前缀缓存，以及 **1M** 上下文下的 **64 并发槽位**。
 
 ## 实测对比 oMLX 0.8.9（M3 Ultra · 80 核 GPU · 512 GiB）
 
