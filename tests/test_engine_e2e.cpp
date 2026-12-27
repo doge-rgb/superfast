@@ -275,6 +275,54 @@ bool verify_case_output(
     return !got_text.empty();
 }
 
+// Exercise the boundaries at which the engine can return with an outstanding
+// draft. Use one-token output capacity to drain multi-token bursts separately.
+bool verify_draft_lifetime(sf_engine_t* eng, const std::vector<int32_t>& prompt) {
+    sf_req_params_t req{};
+    req.request_id = 500;
+    req.seed = 97;
+    req.max_tokens = 12;
+    req.top_p = 1;
+    req.flags = SF_REQ_FLAG_IGNORE_EOS | SF_REQ_FLAG_NO_SAM_COPY;
+    req.spec_mode_override = SF_SPEC_DFLASH2_TREE;
+    auto submit = [&](bool hit) {
+        ++req.request_id;
+        uint32_t cached = 0;
+        return sf_engine_submit(eng, &req, prompt.data(), prompt.size(), &cached) == SF_OK &&
+               cached == (hit ? prompt.size() : 0);
+    };
+    sf_step_token_t token{};
+    auto step = [&] {
+        size_t count = 0;
+        return sf_engine_step(eng, &token, 1, &count) == SF_OK && count == 1 &&
+               token.request_id == req.request_id;
+    };
+    for (float t : {0.f, 0.8f}) {
+        req.temperature = t;
+        ++req.cache_salt_hash;
+        std::vector<int32_t> cold;
+        for (bool hit : {false, true}) {
+            if (!submit(hit)) return false;
+            for (int i = 0; i < req.max_tokens; ++i) {
+                if (!step() || token.token_id < 0 || bool(token.is_finished) != (i + 1 == req.max_tokens))
+                    return false;
+                if (!hit) cold.push_back(token.token_id);
+                else if (cold[i] != token.token_id) return false;
+                if (hit && i == 1 && sf_engine_reset_cache(eng) != SF_OK) return false;
+            }
+        }
+    }
+    ++req.cache_salt_hash;
+    if (!submit(false) || !step() || sf_engine_cancel(eng, req.request_id) != SF_OK ||
+        !step() || token.finish_reason != SF_FINISH_CANCELLED) return false;
+    if (!submit(true) || !step() || !step() || sf_engine_abort_all(eng) != SF_OK) return false;
+    if (sf_engine_reset_cache(eng) != SF_OK) return false;
+    sf_metrics_t metrics{};
+    if (sf_engine_metrics(eng, &metrics) != SF_OK || metrics.active_slots || metrics.kv_used_pages) return false;
+    // Leave an active decode to exercise destruction with work in flight.
+    return submit(false) && step() && step();
+}
+
 static const char* kCodeEditPrompt =
     "Rename the method `parse_line` to `parse_record` everywhere in this file (definition and all calls).\n"
     "Output the complete updated file in one ```python code block and nothing else.\n\n"
@@ -331,15 +379,13 @@ static const char* kCodeEditPrompt =
 int main(int argc, char** argv) {
     std::string model_path = "models/qwen4-unbound-4bit-dflash2.sfpack";
     std::string draft_path = "";
-    bool smoke_only = false;
+    bool smoke_only = false, full_context = false;
     if (argc >= 2) model_path = argv[1];
-    if (argc >= 3 && std::string_view(argv[2]) == "--smoke") {
-        smoke_only = true;
-    } else if (argc >= 3) {
-        draft_path = argv[2];
-    }
-    if (argc >= 4 && std::string_view(argv[3]) == "--smoke") {
-        smoke_only = true;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--smoke") smoke_only = true;
+        else if (arg == "--full-context") full_context = true;
+        else draft_path = argv[i];
     }
 
     const std::string golden_json = "tests/golden/golden_4bit_greedy.json";
@@ -355,13 +401,13 @@ int main(int argc, char** argv) {
     std::printf("=== Initializing libsuperfast engine (%s) ===\n", model_path.c_str());
     sf_init_cfg_t cfg{};
     cfg.abi_version           = SF_ABI_VERSION;
-    cfg.max_slots             = 16;
-    cfg.max_model_len         = 32768;
-    cfg.kv_pool_tokens        = 131072;
+    cfg.max_slots             = full_context ? 64 : 16;
+    cfg.max_model_len         = full_context ? 1048576 : 32768;
+    cfg.kv_pool_tokens        = full_context ? 1048576 : 131072;
     cfg.max_radix_checkpoints = 32;
     cfg.spec_mode             = SF_SPEC_DFLASH2_TREE;
-    cfg.max_verify_rows_c1    = 32;
-    cfg.prefill_chunk_size    = 2048;
+    cfg.max_verify_rows_c1    = full_context ? 48 : 32;
+    cfg.prefill_chunk_size    = full_context ? 0 : 2048;
     cfg.model_path            = model_path.c_str();
     cfg.draft_model_path      = draft_path.empty() ? nullptr : draft_path.c_str();
     cfg.enable_radix_cache    = 1;
@@ -430,6 +476,14 @@ int main(int argc, char** argv) {
                 return 1;
             }
             std::printf("  [OK] %-16s -> \"%s\" (TTFT=%.2f ms)\n", gc.id.c_str(), got.c_str(), cap.ttft_ms);
+        }
+        if (is_bf16_model) {
+            if (!verify_draft_lifetime(eng, cases[0].prompt_token_ids)) {
+                std::fprintf(stderr, "FAIL: draft lifetime or cached greedy/sampled replay\n");
+                sf_engine_destroy(eng);
+                return 1;
+            }
+            std::puts("  [OK] cached greedy/sampled replay, single-token drain, reset, cancel, abort and reuse");
         }
         sf_engine_destroy(eng);
         return 0;

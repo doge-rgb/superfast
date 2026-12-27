@@ -414,6 +414,51 @@ kernel void test_expert_unpack(device const uchar* packed [[buffer(0)]],
             }
             std::printf("[PASS] QMM including Q4_G64 GEMV at M=2..8, register-direct at M=9..256 and tiled tails at M=257,260 across five formats\n");
 
+            // Compare every output bit across the packed prefill crossover.
+            // Include padding in the comparison so stray tail stores are visible.
+            {
+                constexpr uint32_t rows = 1025, k = 2048, n = 128, ldx = k + 8, ldy = n + 8;
+                SplitMix64 local_rng(0x5041434bULL);
+                std::vector<uint16_t> w(n * k), x(rows * ldx);
+                for (auto& v : w) v = f32_to_bf16(local_rng.uniform(-0.25f, 0.25f));
+                for (auto& v : x) v = f32_to_bf16(local_rng.uniform(-0.5f, 0.5f));
+                auto input = mkBuf(x.data(), x.size() * 2);
+                auto raw = mkBuf(w.data(), w.size() * 2);
+                auto packed = mkBuf(nullptr, w.size() * 2);
+                auto prefill = getPSO(libQmm, "sf_qmm_packed_prefill");
+                for (uint32_t flags : {0u, 4u}) {
+                    SfQmmParams p{rows, k, n, 0u, 16u, flags, ldx, ldy};
+                    const size_t bytes = (rows + 31) * ldy * (flags ? 4u : 2u);
+                    auto ref = mkBuf(nullptr, bytes);
+                    auto out = mkBuf(nullptr, bytes);
+                    std::memset(ref.contents, 0x55, bytes);
+                    std::memset(out.contents, 0x55, bytes);
+                    auto cb = [queue commandBuffer];
+                    auto enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:getPSO(libQmm, "sf_pack_bf16")];
+                    [enc setBuffer:raw offset:0 atIndex:0];
+                    [enc setBuffer:packed offset:0 atIndex:1];
+                    [enc setBytes:&k length:sizeof(k) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(w.size() / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    for (uint32_t tile : {64u, 32u}) {
+                        [enc setComputePipelineState:tile == 64 ? psoTileBF16 : prefill];
+                        [enc setBuffer:input offset:0 atIndex:0];
+                        [enc setBuffer:tile == 64 ? raw : packed offset:0 atIndex:1];
+                        [enc setBuffer:raw offset:0 atIndex:2];
+                        [enc setBuffer:tile == 64 ? ref : out offset:0 atIndex:3];
+                        [enc setBytes:&p length:sizeof(p) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(n / 64, (rows + tile - 1) / tile, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    assert(cb.status == MTLCommandBufferStatusCompleted);
+                    assert(std::memcmp(ref.contents, out.contents, bytes) == 0);
+                }
+                std::puts("[PASS] Packed prefill matches canonical BF16 and FP32 outputs at M=1025");
+            }
+
             // Small-row projections use FP32 affine weights. Check against
             // the unrounded CPU oracle, including non-contiguous rows.
             {
@@ -656,6 +701,68 @@ kernel void test_expert_unpack(device const uchar* packed [[buffer(0)]],
         // TEST 2: sf_hc_ple.metal — 4-Stream Hyper-Connections & Layer-1 PLE
         // ====================================================================
         {
+            // Cover an incomplete four-row split, both up tile tails, and
+            // every stream of the capture buffer with nonuniform BF16 data.
+            {
+                constexpr uint32_t rows = 67;
+                SplitMix64 gen(0x48435449ULL);
+                auto random_bf16 = [&](size_t n) {
+                    std::vector<uint16_t> v(n);
+                    for (auto& b : v) b = f32_to_bf16(gen.uniform(-0.25f, 0.25f));
+                    return mkBuf(v.data(), n * 2);
+                };
+                auto u = random_bf16(rows * 8192);
+                auto wd = random_bf16(256 * 8192);
+                auto wi = random_bf16(4 * 8192);
+                auto wu = random_bf16(8192 * 256);
+                SfHcParams hp{rows, 1u, 1e-6f, 3u};
+                SfHcWeightMetaHost bf{16, 0, 16, 0};
+                auto run = [&](bool tiled) {
+                    auto mid = mkBuf(nullptr, rows * 256 * 2);
+                    auto inj = mkBuf(nullptr, rows * 4 * 4);
+                    auto mix = mkBuf(nullptr, rows * 2048 * 2);
+                    auto tap = mkBuf(nullptr, rows * 5 * 2048 * 2);
+                    std::memset(tap.contents, 0, tap.length);
+                    auto cb = [queue commandBuffer];
+                    auto enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:getPSO(libHc, tiled ? "sf_hc_split_4x2" : "sf_hc_down_split")];
+                    [enc setBuffer:u offset:0 atIndex:0];
+                    [enc setBuffer:wd offset:0 atIndex:1];
+                    [enc setBuffer:wd offset:0 atIndex:2];
+                    [enc setBuffer:wi offset:0 atIndex:3];
+                    [enc setBuffer:wi offset:0 atIndex:4];
+                    [enc setBuffer:mid offset:0 atIndex:5];
+                    [enc setBuffer:inj offset:0 atIndex:6];
+                    [enc setBytes:&hp length:sizeof(hp) atIndex:7];
+                    [enc setBytes:&bf length:sizeof(bf) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(tiled ? 130 : 260, (rows + 3) / 4, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc setComputePipelineState:getPSO(libHc, tiled ? "sf_hc_up_64" : "sf_hc_up_16")];
+                    [enc setBuffer:mid offset:0 atIndex:0];
+                    [enc setBuffer:wu offset:0 atIndex:1];
+                    [enc setBuffer:u offset:0 atIndex:2];
+                    [enc setBuffer:mix offset:0 atIndex:3];
+                    [enc setBuffer:tap offset:0 atIndex:4];
+                    [enc setBytes:&hp length:sizeof(hp) atIndex:5];
+                    const uint32_t groups = tiled ? 128 * ((rows + 63) / 64) : 256 * ((rows + 15) / 16);
+                    [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(tiled ? 128 : 32, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    assert(cb.status == MTLCommandBufferStatusCompleted);
+                    const auto* taps = static_cast<const uint16_t*>(tap.contents);
+                    const auto* mixed = static_cast<const uint16_t*>(mix.contents);
+                    for (uint32_t i = 0; i < rows; ++i)
+                        assert(!std::memcmp(mixed + i * 2048, taps + (i * 5 + hp.capture_slot) * 2048, 4096));
+                    return std::vector<id<MTLBuffer>>{mid, inj, mix, tap};
+                };
+                const auto ref = run(false), out = run(true);
+                for (size_t i = 0; i < ref.size(); ++i)
+                    assert(!std::memcmp(ref[i].contents, out[i].contents, ref[i].length));
+                std::puts("[PASS] BF16 HC split, gates, fused up tiles and capture at M=67");
+            }
+
             id<MTLComputePipelineState> psoHcNorm = getPSO(libHc, "sf_hc_norm_8192");
             id<MTLComputePipelineState> psoHcDown = getPSO(libHc, "sf_hc_down_silu_inj");
             id<MTLComputePipelineState> psoHcUp   = getPSO(libHc, "sf_hc_up_gate_mix");

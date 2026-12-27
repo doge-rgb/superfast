@@ -96,12 +96,28 @@ void test_throughput_gate() {
     assert(gate.should_draft() && gate.alpha() < before);
     assert(gate.cost(4, false) == initial_cost && gate.draft_ms == 2.2);
     gate.begin_batch(1, true, true);
-    assert(gate.cost(4, false) < initial_cost && gate.cost(16, false) < gate.cost(12, false));
+    assert(gate.cost(4, false) < initial_cost);
+    assert(gate.greedy_tree_budget(48, 0.49f, 256, true) == 4);
+    assert(gate.greedy_tree_budget(3, 0.49f, 256, true) == 3);
+    assert(gate.greedy_tree_budget(48, 0.50f, 256, true) == 48);
+    assert(gate.greedy_tree_budget(48, 0.49f, 256, false) == 48);
+    assert(gate.greedy_tree_budget(48, 0.49f, sf::kQsaDenseBypassMaxTokens, true) == 48);
+    for (int m = 2; m <= 48; ++m) {
+        assert(gate.cost(m, false) > gate.cost(m - 1, false));
+        assert(gate.cost(m, true) > gate.cost(m - 1, true));
+    }
     gate.begin_batch(1, true, false);
     assert(gate.cost(4, false) == initial_cost);
+    assert(gate.greedy_tree_budget(48, 0.49f, 256, true) == 48);
     gate.begin_batch(2, true, true);
     assert(!gate.ll12);
+    assert(gate.greedy_tree_budget(20, 0.49f, 256, true) == 20);
+    assert(gate.paired_ll12 && gate.fixed_prices() && gate.draft_ms == 2.8);
+    const double pair_cost = gate.cost(8, true);
+    for (int i = 0; i < 12; ++i) gate.observe(8, true, 35, true, 1.8, 0);
+    assert(gate.should_draft() && gate.cost(8, true) == pair_cost && gate.alpha() < before);
     gate.begin_batch(2, true);
+    assert(!gate.fixed_prices());
     for (int i = 0; i < 6; ++i) gate.observe(4, false, 20, true, 1.8, 0);
     assert(!gate.should_draft());
     gate.begin_batch(1, true);
@@ -179,6 +195,48 @@ void test_copy_edit() {
     assert(copy.propose_copy(result.emitted_tokens.data(), result.emitted_tokens.size()).empty());
     copy.reset();
     assert(copy.propose_copy(prompt.data(), 4).empty());
+}
+
+void test_edit_draft() {
+    using namespace sf::spec;
+    const std::string block = "\n```lang\na a12 a_ x.a = b\n```";
+    const auto hint = fenced_edit_draft("Change `a` to `b` and 'b' -> 'c'." + block + "\ntrailing");
+    assert(hint == "```lang\nb a12 a_ x.b = c\n```");
+    assert(fenced_edit_draft("No substitutions." + block).empty());
+    assert(fenced_edit_draft("Replace `missing` with `a`." + block).empty());
+    assert(fenced_edit_draft("`a` to `b` \n```lang\na").empty());
+    assert(fenced_edit_draft("`a` to `b` and `a` to `c`" + block).empty());
+
+    CopyPredictionDrafter copy;
+    const int32_t first = 10;
+    copy.add_source_tokens(&first, 1);
+    const auto next = [&]() { return copy.propose_copy(&first, 1, 3); };
+    copy.set_prediction({11, 12}, first);
+    assert(next().empty());
+    copy.set_prediction({10, -1}, first);
+    assert(next().empty());
+    copy.set_prediction({10, 11, 12, 13, 14, 15}, first);
+    assert((next() == std::vector<int32_t>{11, 12, 13}));
+    const int32_t unverified[] = {10, 11, 12, 13};
+    assert(copy.continuation(unverified, 4, 2).empty());
+    copy.record_outcome(3, 3);
+    assert(copy.current_width() == 8);
+    const int32_t committed[] = {11, 12};
+    copy.add_source_tokens(committed, 2);
+    assert((next() == std::vector<int32_t>{13, 14, 15}));
+    const int32_t correction = 99;
+    copy.add_source_tokens(&correction, 1);
+    assert(next().empty());
+    copy.set_prediction({10, 11, 12}, first);
+    copy.add_source_tokens(committed, 2);
+    assert(next().empty());
+    copy.set_prediction({10, 11, 12, 13}, first);
+    const int32_t corrupt[] = {11, sf::kVocabSize};
+    copy.add_source_tokens(corrupt, 2);
+    assert(next().empty());
+    copy.set_prediction({10, 11, 12}, first);
+    copy.reset();
+    assert(next().empty());
 }
 
 void test_copy_substitution() {
@@ -277,6 +335,7 @@ int main() {
     test_mtp_anchor_cow();
     test_draft_vocabulary();
     test_copy_edit();
+    test_edit_draft();
     test_copy_substitution();
     std::puts("PASS: adaptive DFlash2 depth, draft vocabulary and verified copy edits");
 }

@@ -9,13 +9,14 @@ static void check(bool ok, const std::string& why) {
     if (!ok) throw std::runtime_error(why);
 }
 int main(int argc, char** argv) try { @autoreleasepool {
-    check(argc == 2, "expected pack path");
+    const bool full = argc == 3 && !std::strcmp(argv[2], "--full-context");
+    check(argc == 2 || full, "expected pack path [--full-context]");
     SfRuntime rt;
     SfContextConfig cfg;
     cfg.kernels_dir = "kernels";
     cfg.max_slots = 3;
-    cfg.max_model_len = 4096;
-    cfg.kv_pool_tokens = 8192;
+    cfg.max_model_len = full ? 1048576 : 4096;
+    cfg.kv_pool_tokens = full ? 1048576 : 8192;
     cfg.max_batch_verify_m = 96;
     cfg.prefill_chunk_size = 2048;
     std::string error;
@@ -139,7 +140,64 @@ int main(int argc, char** argv) try { @autoreleasepool {
     commit(true); // crosses a KV page
     prefill(2049-slots[0].committed_len);
     commit(false); // crosses the first sparse block
+    // Compare the same causal sequence at identical total widths, once
+    // contiguous and once after unrelated siblings. Include completed
+    // sparse blocks, a page crossing, and bits 32..47 in the ancestor mask.
+    auto sparse_branch = [&](int width, int gap, int temp, bool accept = false) {
+        SfSlotVerifyTask task;
+        task.need_full_logits = temp != 0;
+        std::vector<uint16_t> ref;
+        std::vector<int32_t> winners;
+        for (int offset : {0, gap}) {
+            auto& sl = slots[offset ? 1 : 0];
+            check(sl.committed_len > kQsaDenseBypassMaxTokens, "expected sparse prefix");
+            sl.sample_params = {1234567, float(temp), 1.f, 0};
+            task.slot = &sl;
+            auto& plan = task.plan;
+            plan.init_root(852, sl.committed_len, sl.ple_hist.prev1, sl.ple_hist.prev2);
+            for (int j = 1; j < width; ++j) {
+                int parent = j == offset + 1 ? 0 : j - 1;
+                int token = j <= offset ? 1000 + j : 400 + j - offset;
+                check(plan.add_child(parent, token, spec::kDraftDFlash2) == j, "sparse plan");
+            }
+            SfBatchVerifyOutput result;
+            check(rt.run_verify_forward({task}, &result, &error), error);
+            const auto* mixed = rt.ctx().scratch().x_mixed.as<uint16_t>();
+            if (!offset) {
+                ref.assign(mixed, mixed + width * kHiddenSize);
+                winners = result.target_winners.at(0);
+            } else for (int j = 0; j < width - gap; ++j) {
+                int row = j ? j + gap : 0;
+                check(result.target_winners.at(0).at(row) == winners.at(j), "sparse target mismatch");
+                check(!std::memcmp(mixed + row * kHiddenSize, ref.data() + j * kHiddenSize,
+                                   kHiddenSize * sizeof(uint16_t)),
+                      "sparse readout differs at width " + std::to_string(width) + " depth " + std::to_string(j));
+            }
+            if (accept) {
+                SfSlotCommitTask ct;
+                ct.slot = &sl;
+                ct.plan = &plan;
+                for (int j = 0; j < width - gap; ++j) {
+                    const int row = j ? j + offset : 0;
+                    ct.accepted_rows.push_back(row);
+                    sl.tokens.push_back(plan.nodes[row].token_id);
+                }
+                check(rt.commit_and_draft_batch({ct}, nullptr, nullptr, &error), error);
+            }
+        }
+    };
+    for (int temp : {0, 1}) sparse_branch(12, 3, temp);
+    prefill(2110 - slots[0].committed_len);
+    for (int temp : {0, 1}) sparse_branch(48, 32, temp, temp == 1);
+    for (const auto& b : {sb.ple_conv, sb.gdn_state, sb.gdn_conv}) {
+        const size_t bytes = b.nbytes / cfg.max_slots;
+        check(!std::memcmp(b.host_ptr, b.as<char>() + bytes * 2, bytes), "sparse commit mismatch");
+    }
     run(2,24,false,0);
+    const auto* next = rt.ctx().scratch().x_mixed.as<uint16_t>();
+    check(!std::memcmp(next, next + 24 * kHiddenSize, 24 * kHiddenSize * sizeof(uint16_t)),
+          "readouts disagree after sparse KV compaction");
+    std::puts("PASS sparse QSA branches vs linear BF16 readout bits, greedy/coupled winners and commit");
     std::puts("PASS verify widths 1..48, greedy and coupled, chain and tree, page and sparse commits");
     if (rt.is_full_bf16() && rt.has_mtp() && rt.has_dflash2()) {
         // Force identical paths in two separate C=1 calls. A batched C=2

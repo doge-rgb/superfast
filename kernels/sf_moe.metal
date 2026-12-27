@@ -1866,6 +1866,66 @@ kernel void sf_moe_down_parallel_impl<true>(device const bfloat*, device const b
     device const uchar*, device const bfloat2*, device bfloat2*, constant SfMoeParams&,
     constant SfSharedExpertParams&, uint2, uint, uint);
 
+// One SIMD group per row for M <= 16. Each expert is selected at most
+// once per row, so a byte is enough for a slot and 16 entries suffice.
+// Append the shared expert to the same two indirect dispatches. The
+// down pass scatters routed values back to top-k order before summation.
+kernel void sf_moe_tile_small(
+    device const float* logits [[buffer(0)]],
+    device uint* ids [[buffer(1)]],
+    device float* weights [[buffer(2)]],
+    constant SfMoeParams& p [[buffer(3)]],
+    device uint4* groups [[buffer(4)]],
+    device uint4* indirect [[buffer(5)]],
+    device uint* order [[buffer(6)]],
+    device const float* gate [[buffer(7)]],
+    device float* scale [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint row [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup atomic_uint counts[256];
+    threadgroup atomic_uint next;
+    threadgroup atomic_uint base;
+    threadgroup uchar slots[256][16];
+    if (tid < 256u) atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+    if (tid < p.M) scale[tid] = float(bfloat(sf_sigmoid(gate[tid])));
+    if (tid == 0u) atomic_store_explicit(&base, 0u, memory_order_relaxed);
+    if (tid == 0u) atomic_store_explicit(&next, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row < p.M) {
+        float probs[8];
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j)
+            probs[j] = float(bfloat(logits[row * 256u + lane + j * 32u]));
+        const uint e = sf_moe_select_rank(probs, lane, lane, 8u, true,
+                                          ids + row * 8u, weights + row * 8u);
+        if (lane < 8u) {
+            const uint idx = atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+            slots[e][idx] = uchar(row * 8u + lane);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256u) {
+        const uint count = atomic_load_explicit(&counts[tid], memory_order_relaxed);
+        if (count) {
+            const uint first = atomic_fetch_add_explicit(&next, (count + 7u) / 8u, memory_order_relaxed);
+            const uint off = atomic_fetch_add_explicit(&base, count, memory_order_relaxed);
+            for (uint b = 0; b < count; b += 8u)
+                groups[first + b / 8u] = uint4(tid, off + b, min(count - b, 8u), 0u);
+            for (uint j = 0; j < count; ++j) order[off + j] = slots[tid][j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint count = atomic_load_explicit(&next, memory_order_relaxed);
+        for (uint b = 0; b < p.M; b += 8u)
+            groups[count++] = uint4(0u, b, min(p.M - b, 8u), 1u);
+        indirect[0] = uint4(16u, count, 1u, 0u);
+        indirect[1] = uint4(32u, count, 1u, 0u);
+    }
+}
+
 // M <= 15. Select all rows in one threadgroup. Entries contain the expert,
 // count, and up to four byte-sized original slot indices. Slot order inside
 // a group is immaterial: both projections scatter to the original slots.
@@ -2079,9 +2139,9 @@ kernel void sf_pack_moe_ll12(
     for (uint j = 0u; j < 8u; ++j) {
         const uint w = v[j >> 1] >> ((j & 1u) * 16u);
         exp[j] = (w >> 7) & 255u;
-        sm[j & 1u] |= (((w >> 8) & 128u) | (w & 127u)) << (8u * (j >> 1));
+        sm[j >> 2] |= (((w >> 8) & 128u) | (w & 127u)) << (4u * (j & 2u) + 16u * (j & 1u));
         const uint nib = min(exp[j] - 110u, 15u);
-        code |= nib << (j * 4u);
+        code |= nib << (4u * (j >> 1) + 16u * (j & 1u));
         escapes += nib == 15u;
     }
     reinterpret_cast<device uint2*>(p)[lane] = sm;
@@ -2102,7 +2162,8 @@ kernel void sf_pack_moe_ll12(
     if (escapes) {
         for (uint j = 0u; j < 8u; ++j) {
             if (exp[j] - 110u >= 15u) {
-                side[dest++] = uchar(lane * 8u + j);
+                // Index the nibble in the packed exponent word.
+                side[dest++] = uchar(lane * 8u + (j >> 1) + 4u * (j & 1u));
                 side[dest++] = uchar(exp[j]);
             }
         }

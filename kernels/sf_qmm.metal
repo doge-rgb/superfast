@@ -165,9 +165,7 @@ SF_INLINE uint4 sf_projection_load12(
     device const uint* tile = packed + (index >> 5) * 96u + (index & 31u);
     const uint n = tile[64];
     const uint2 s(tile[0], tile[32]);
-    const uint4 sm = uint4(s.x, s.x >> 8, s.y, s.y >> 8) & 0x00ff00ffu;
-    const uint4 e = (uint4(n) >> uint4(0, 4, 8, 12)) & 0x000f000fu;
-    const uint4 out = sm + (sm & 0x00800080u) * 255u + ((e + 0x006e006eu) << 7);
+    const uint4 out = sf_ll12_decode(s, n);
     const uint mask = n & (n >> 1);
     if (mask & (mask >> 2) & 0x11111111u) return raw[index];
     return out;
@@ -2040,6 +2038,73 @@ kernel void sf_pack_bf16(device const bfloat* w [[buffer(0)]], device uint4* pac
     for (uint j = 0; j<4; j++)t[j] = as_type<uint>(bfloat2(w[col*K+base+8u*j], w[(col+1u)*K+base+8u*j]));
     packed[i] = t;
 }
+
+// A 32 x 64 tile shares the 32 x 32 activation panel across four SIMD
+// groups. Each group reads two 8-column strips in sf_pack_bf16 order.
+// Alternate panels so the barrier before MMA also protects the previous read.
+// K advances in the same order as sf_qmm_tiled_prefill_bf16.
+kernel void sf_qmm_packed_prefill(
+    device const bfloat* x [[buffer(0)]],
+    device const uint4* w [[buffer(1)]],
+    device uchar* y [[buffer(3)]],
+    constant SfQmmParams& p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr uint pitch = 40;
+    threadgroup uint4 panels[2 * 32 * pitch / 8];
+    const uint bm = tg.y * 32u;
+    const uint bn = tg.x * 64u + sg * 16u;
+    const uint row = tid >> 2;
+    const uint col = tid & 3u;
+    const uint x0 = min(bm + row, p.M - 1u) * p.ld_x + col * 8u;
+
+    simdgroup_matrix<float, 8, 8> acc[4][2];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    for (uint k = 0; k < p.K; k += 32u) {
+        threadgroup uint4* panel = panels + ((k / 32u) & 1u) * (32u * pitch / 8u);
+        uint4 vec[2];
+        #pragma unroll
+        for (uint j = 0; j < 2; ++j)
+            vec[j] = w[(bn / 8u + j) * p.K + k + lane];
+        panel[row * (pitch / 8u) + col] = *reinterpret_cast<device const uint4*>(x + x0 + k);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            simdgroup_matrix<bfloat, 8, 8> a[4], b[2];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i)
+                simdgroup_load(a[i], reinterpret_cast<threadgroup bfloat*>(panel) + i * 8u * pitch + s * 8u, pitch);
+            #pragma unroll
+            for (uint j = 0; j < 2; ++j) {
+                const bfloat2 pair = as_type<bfloat2>(vec[j][s]);
+                b[j].thread_elements()[0] = pair.x;
+                b[j].thread_elements()[1] = pair.y;
+            }
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (uint j = 0; j < 2; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (uint j = 0; j < 2; ++j)
+            sf_store_c_tile_epilogue(acc[i][j], y, p.M, p.N, bm + i * 8u, bn + j * 8u, p.ld_y, p.flags, lane);
+    }
+}
+
 template<uint Tiles, bool Head, bool Lossless>
 SF_INLINE void sf_qmm_packed(device const bfloat* x, device const bfloat* w, device uchar* y,
     uint rows, uint K, uint stride_x, uint stride_y, uint flags, uint tg, uint sg, uint lane, threadgroup float2* partial, threadgroup float* scores,

@@ -649,7 +649,8 @@ bool SfMetalContext::allocate_state_and_scratch_pools(std::string* out_err) {
     const auto a_ple_voc   = ap.reserve(sizeof(kPleVocabSizes));
     const auto a_ple_off   = ap.reserve(sizeof(kPleOffsets));
 
-    const auto a_H_main    = ap.reserve(uint64_t(max_m) * kHcHiddenSize * 2ULL);
+    constexpr uint64_t hidden_row_bytes = kHcHiddenSize * sizeof(uint16_t);
+    const auto a_H_main    = ap.reserve((uint64_t(max_m) + 1) * hidden_row_bytes);
     const auto a_H_alt     = ap.reserve(uint64_t(max_m) * kHcHiddenSize * 2ULL);
     const auto a_ple_t1    = ap.reserve(uint64_t(max_m) * kHcHiddenSize * 2ULL);
     const auto a_ple_t2    = ap.reserve(uint64_t(max_m) * kHcHiddenSize * 2ULL);
@@ -677,7 +678,7 @@ bool SfMetalContext::allocate_state_and_scratch_pools(std::string* out_err) {
     const auto a_qsa_k     = ap.reserve(uint64_t(max_m) * kQsaKvProjDim * 2ULL);
     const auto a_qsa_v     = ap.reserve(uint64_t(max_m) * kQsaKvProjDim * 2ULL);
     const auto a_qsa_idx   = ap.reserve(uint64_t(max_m) * kQsaIdxProjDim * 2ULL);
-    const auto a_qsa_qidx  = ap.reserve(uint64_t(max_m) * kQsaIdxQHeads * kQsaIdxHeadDim * 2ULL);
+    const auto a_qsa_qidx  = ap.reserve(uint64_t(max_m) * (kQsaIdxQHeads + 1) * kQsaIdxHeadDim * 2ULL);
     const auto a_qsa_sel   = ap.reserve(uint64_t(max_m) * kQsaTopKBlocks * sizeof(int32_t));
     const auto a_qsa_scnt  = ap.reserve(uint64_t(max_m) * sizeof(int32_t));
     const auto a_qsa_bscr  = ap.reserve(uint64_t(max_verify_m) * max_idx_blks * sizeof(float));
@@ -765,7 +766,8 @@ bool SfMetalContext::allocate_state_and_scratch_pools(std::string* out_err) {
     scratch_.ple_vocab_sizes     = ArenaPlanner::bind(arena_buf, a_ple_voc);
     scratch_.ple_offsets         = ArenaPlanner::bind(arena_buf, a_ple_off);
 
-    scratch_.H_main              = ArenaPlanner::bind(arena_buf, a_H_main);
+    scratch_.H_with_bridge       = ArenaPlanner::bind(arena_buf, a_H_main);
+    scratch_.H_main              = scratch_.H_with_bridge.subslice(hidden_row_bytes, max_m * hidden_row_bytes);
     scratch_.H_alt               = ArenaPlanner::bind(arena_buf, a_H_alt);
     scratch_.ple_tmp_8192        = ArenaPlanner::bind(arena_buf, a_ple_t1);
     scratch_.ple_tmp2_8192       = ArenaPlanner::bind(arena_buf, a_ple_t2);

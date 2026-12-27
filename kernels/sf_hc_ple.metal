@@ -1031,3 +1031,235 @@ SF_HC_MIX(1, 1, "sf_hc_mix8")
 SF_HC_MIX(2, 1, "sf_hc_mix16")
 SF_HC_MIX(3, 4, "sf_hc_mix24")
 #undef SF_HC_MIX
+
+// Adjacent columns share each input fetch. Keep the K partition and
+// four-way reduction identical to sf_hc_down_split for short BF16 batches.
+template<uint Rows, uint Cols>
+kernel void sf_hc_bf16_split(
+    device const bfloat4* x    [[buffer(0)]],
+    device const bfloat4* down [[buffer(1)]],
+    device const bfloat4* inj  [[buffer(3)]],
+    device bfloat* y           [[buffer(5)]],
+    device float* gates        [[buffer(6)]],
+    constant SfHcParams& p     [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float partials[Rows * Cols][4];
+    const uint m = tg.y * Rows;
+    const uint first = tg.x * Cols;
+    const bool is_down = first < 256;
+    const uint n = is_down ? first : first - 256;
+    device const bfloat4* w = (is_down ? down : inj) + n * 2048;
+    float acc[Rows * Cols] = {};
+    #pragma unroll
+    for (uint k = 0; k < 8; ++k) {
+        const uint t = tid * 2 + k * 256;
+        float4 a[Cols], b[Cols];
+        #pragma unroll
+        for (uint j = 0; j < Cols; ++j) {
+            a[j] = float4(w[t + j * 2048]);
+            b[j] = float4(w[t + j * 2048 + 1]);
+        }
+        #pragma unroll
+        for (uint i = 0; i < Rows; ++i) {
+            const uint off = min(m + i, p.M - 1) * 2048 + t;
+            const float4 u = float4(x[off]), v = float4(x[off + 1]);
+            #pragma unroll
+            for (uint j = 0; j < Cols; ++j)
+                acc[i * Cols + j] += dot(u, a[j]) + dot(v, b[j]);
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < Rows * Cols; ++i) {
+        const float sum = simd_sum(acc[i]);
+        if (lane == 0) partials[i][sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row = m + tid / Cols;
+    const uint col = n + tid % Cols;
+    if (tid < Rows * Cols && row < p.M) {
+        const float v = 0.25f * ((partials[tid][0] + partials[tid][1]) +
+                                 (partials[tid][2] + partials[tid][3]));
+        if (is_down) y[row * 256 + col] = bfloat(sf_silu(v));
+        else gates[row * 4 + col] = float(bfloat(2.f * sf_sigmoid(v)));
+    }
+}
+
+template [[host_name("sf_hc_split_4x2")]]
+kernel void sf_hc_bf16_split<4, 2>(
+    device const bfloat4*, device const bfloat4*, device const bfloat4*, device bfloat*,
+    device float*, constant SfHcParams&, uint2, uint, uint, uint);
+
+// The tail groups of the down grid project four injection weights. Each
+// lane follows the same FMA chain as the dense row-major BF16 fallback.
+SF_INLINE float sf_hc_inj_dot4(float4 a, float4 b) {
+    return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w)));
+}
+
+SF_INLINE void sf_hc_inj_gate(
+    device const bfloat* x, device const bfloat* w, device float* gates,
+    uint idx, uint lane
+) {
+    device const bfloat4* a = reinterpret_cast<device const bfloat4*>(x) + (idx / 4) * 2048 + lane * 2;
+    device const bfloat4* b = reinterpret_cast<device const bfloat4*>(w) + (idx % 4) * 2048 + lane * 2;
+    float sum = 0;
+    #pragma clang loop unroll_count(4)
+    for (uint k = 0; k < 2048; k += 64) {
+        sum += sf_hc_inj_dot4(float4(a[k]), float4(b[k])) +
+               sf_hc_inj_dot4(float4(a[k + 1]), float4(b[k + 1]));
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) gates[idx] = float(bfloat(2.f * sf_sigmoid(0.25f * sum)));
+}
+
+// Down writes SiLU directly into the low-rank BF16 buffer. Up assigns
+// the same eight channels of all four streams to a SIMD group so the
+// gated mix stays in registers through the BF16 output and draft tap.
+template<bool Up, bool Shared>
+kernel void sf_hc_bf16_tile(
+    device const bfloat* x    [[buffer(0)]],
+    device const bfloat* w    [[buffer(1)]],
+    device const bfloat* side [[buffer(2)]], // injection weights or normalized streams
+    device bfloat2* y         [[buffer(3)]],
+    device uchar* aux         [[buffer(4)]], // injection gates or draft taps
+    constant SfHcParams& p    [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr uint K = Up ? 256 : 8192;
+    constexpr uint rows = Shared ? 64 : 16;
+    constexpr uint cols = Up && !Shared ? 8 : 16;
+    constexpr uint groups = (Up ? 2048 : 256) / cols;
+    constexpr uint R = Shared ? 4 : 2;
+    constexpr uint C = Up ? 4 : 2;
+    if (!Up) {
+        const uint tiles = ((p.M + rows - 1) / rows) * groups;
+        if (tg >= tiles) {
+            const uint idx = tg - tiles;
+            sf_hc_inj_gate(x, side, reinterpret_cast<device float*>(aux), idx, lane);
+            return;
+        }
+    }
+    const uint bm = (tg / groups) * rows;
+    const uint bn = (tg % groups) * cols;
+    const uint sm = Shared ? (sg / 2) * 32 : 0;
+    const uint sn = Shared ? (sg % 2) * 32 : 0;
+    const uint row = bm + sm + sf_g15d_row(lane);
+    const uint col = sf_g15d_col0(lane);
+    simdgroup_matrix<float, 8, 8> acc[R][C];
+    #pragma unroll
+    for (uint i = 0; i < R; ++i) {
+        #pragma unroll
+        for (uint j = 0; j < C; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+    }
+    if (Shared) {
+        // 64x64 panel with 32 K values and four elements of padding.
+        threadgroup bfloat sm_x[64 * 36], sm_w[64 * 36];
+        const uint r = tid / 4, c = (tid % 4) * 8;
+        const uint n = bn + (r % 8) + (r / 8) * 2048;
+        for (uint k = 0; k < K; k += 32) {
+            #pragma unroll
+            for (uint i = 0; i < 2; ++i) {
+                const uint offset = (r + i * 32) * 36 + c;
+                const uint rx = min(p.M - 1, bm + r + i * 32);
+                const uint rw = n + i * 8;
+                threadgroup bfloat4* sx = reinterpret_cast<threadgroup bfloat4*>(sm_x + offset);
+                threadgroup bfloat4* sw = reinterpret_cast<threadgroup bfloat4*>(sm_w + offset);
+                device const bfloat4* dx = reinterpret_cast<device const bfloat4*>(x + rx * K + k + c);
+                device const bfloat4* dw = reinterpret_cast<device const bfloat4*>(w + rw * K + k + c);
+                sx[0] = dx[0];
+                sx[1] = dx[1];
+                sw[0] = dw[0];
+                sw[1] = dw[1];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint t = 0; t < 32; t += 8) {
+                simdgroup_matrix<bfloat, 8, 8> a[R], b[C];
+                #pragma unroll
+                for (uint i = 0; i < R; ++i)
+                    simdgroup_load(a[i], sm_x + (sm + i * 8) * 36 + t, 36);
+                #pragma unroll
+                for (uint j = 0; j < C; ++j)
+                    simdgroup_load(b[j], sm_w + (sn + j * 8) * 36 + t, 36, ulong2(0), true);
+                #pragma unroll
+                for (uint i = 0; i < R; ++i) {
+                    #pragma unroll
+                    for (uint j = 0; j < C; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        // Small grids need more independent work. One SIMD group walks
+        // the entire K dimension without a threadgroup barrier.
+        device const bfloat* arow[R];
+        #pragma unroll
+        for (uint i = 0; i < R; ++i)
+            arow[i] = x + min(p.M - 1, row + i * 8) * K + col;
+        #pragma clang loop unroll_count(4)
+        for (uint k = 0; k < K; k += 8) {
+            simdgroup_matrix<bfloat, 8, 8> a[R];
+            #pragma unroll
+            for (uint i = 0; i < R; ++i) {
+                bfloat2 v = *reinterpret_cast<device const bfloat2*>(arow[i] + k);
+                a[i].thread_elements()[0] = v.x;
+                a[i].thread_elements()[1] = v.y;
+            }
+            #pragma unroll
+            for (uint j = 0; j < C; ++j) {
+                simdgroup_matrix<bfloat, 8, 8> b;
+                simdgroup_load(b, w + (bn + j * (Up ? 2048 : 8)) * K + k, K, ulong2(0), true);
+                #pragma unroll
+                for (uint i = 0; i < R; ++i)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b, acc[i][j]);
+            }
+        }
+    }
+    const uint n = (bn + sn / 4 + col) / 2;
+    #pragma unroll
+    for (uint i = 0; i < R; ++i) {
+        const uint m = row + i * 8;
+        if (m >= p.M) continue;
+        float2 sum = 0;
+        #pragma unroll
+        for (uint j = 0; j < C; ++j) {
+            float2 v(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]);
+            if (Up) {
+                float2 gate = float2(bfloat2(bfloat(sf_sigmoid(v.x)), bfloat(sf_sigmoid(v.y))));
+                device const bfloat2* u = reinterpret_cast<device const bfloat2*>(side);
+                sum = fma(gate, float2(u[m * 4096 + j * 1024 + n]), sum);
+            } else {
+                y[m * 128 + n + j * 4] = bfloat2(bfloat(sf_silu(0.25f * v.x)), bfloat(sf_silu(0.25f * v.y)));
+            }
+        }
+        if (Up) {
+            bfloat2 value = bfloat2(0.25f * sum);
+            y[m * 1024 + n] = value;
+            if (p.capture_slot < 5)
+                reinterpret_cast<device bfloat2*>(aux)[(m * 5 + p.capture_slot) * 1024 + n] = value;
+        }
+    }
+}
+
+template [[host_name("sf_hc_down_16")]]
+kernel void sf_hc_bf16_tile<false, false>(
+    device const bfloat*, device const bfloat*, device const bfloat*, device bfloat2*,
+    device uchar*, constant SfHcParams&, uint, uint, uint, uint);
+
+template [[host_name("sf_hc_up_16")]]
+kernel void sf_hc_bf16_tile<true, false>(
+    device const bfloat*, device const bfloat*, device const bfloat*, device bfloat2*,
+    device uchar*, constant SfHcParams&, uint, uint, uint, uint);
+
+template [[host_name("sf_hc_up_64")]]
+kernel void sf_hc_bf16_tile<true, true>(
+    device const bfloat*, device const bfloat*, device const bfloat*, device bfloat2*,
+    device uchar*, constant SfHcParams&, uint, uint, uint, uint);

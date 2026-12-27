@@ -7,6 +7,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -31,12 +32,13 @@ enum class Cache { Miss, Hit, Bypass, ResetAfterHit };
 
 int main(int argc, char** argv) try {
     sf_init_cfg_t cfg{};
+    const bool full = argc == 3 && std::string_view(argv[2]) == "--full-context";
     cfg.abi_version = SF_ABI_VERSION;
     cfg.model_path = argc > 1 ? argv[1] : "models/qwen4-unbound-4bit-dflash2.sfpack";
     cfg.max_slots = 1;
-    cfg.max_model_len = 512;
-    cfg.kv_pool_tokens = 2048;
-    cfg.prefill_chunk_size = 128;
+    cfg.max_model_len = full ? 1048576 : 512;
+    cfg.kv_pool_tokens = full ? 1048576 : 2048;
+    cfg.prefill_chunk_size = full ? 16384 : 128;
     cfg.spec_mode = SF_SPEC_NONE;
     cfg.enable_radix_cache = 1;
     cfg.max_radix_checkpoints = 4;
@@ -147,9 +149,22 @@ int main(int argc, char** argv) try {
         check(tokens.size() == 6u, "incomplete continuation");
         return tokens;
     };
+    if (full) {
+        // An unaligned short prompt should finish in a single prefill pass.
+        std::vector<int32_t> ids(659);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = prompt[i % length];
+        success(sf_engine_reset_cache(engine), "short reset");
+        const auto steps = metrics().steps_total;
+        const auto cold = generate(ids, 0, false, greedy);
+        check(metrics().steps_total == steps + 6, "unexpected short document split");
+        check(cold == generate(ids, ids.size(), false, greedy), "short replay");
+        ids.back() = 42;
+        check(generate(ids, 0, false, greedy) == generate(ids, 0, true, greedy), "short prompt changed");
+    }
+    const size_t prefix = full ? 4096 : 192;
     for (size_t tail : {32u, 95u}) {
         success(sf_engine_reset_cache(engine), "document reset");
-        std::vector<int32_t> ids(192u + tail);
+        std::vector<int32_t> ids(prefix + tail);
         for (size_t i = 0; i < ids.size(); ++i) ids[i] = prompt[i % length];
         const auto cold = generate(ids, 0, false, greedy);
         check(cold == generate(ids, ids.size(), false, greedy), "greedy full continuation");
@@ -158,7 +173,7 @@ int main(int argc, char** argv) try {
         check(ref == generate(ids, ids.size(), false, sampled_req), "resampled full continuation");
         ids.back() = ids.back() == 42 ? 43 : 42;
         ref = generate(ids, 0, true, sampled_req);
-        check(ref == generate(ids, 192, false, sampled_req), "resampled partial continuation");
+        check(ref == generate(ids, prefix, false, sampled_req), "resampled partial continuation");
     }
     success(sf_engine_reset_cache(engine), "final reset");
     check(metrics().kv_used_pages == 0, "leaked KV pages");

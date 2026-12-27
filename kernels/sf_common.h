@@ -292,19 +292,23 @@ SF_INLINE long sf_ple_row_index(
     return (h % vocab_sizes[head_idx]) + offsets[head_idx];
 }
 
-// LL12 preserves the original lane order of eight BF16 words, including
-// sign, zero, subnormals and non-finite encodings. Operate only on bits.
+// Pair even and odd BF16s in the two halves of each word so exponent and
+// sign/mantissa unpacking need no cross-half shuffle. Nibble 15 is an
+// escape; a dense projection replaces the vector, an expert patches bits.
+SF_INLINE uint4 sf_ll12_decode(uint2 s, uint n) {
+    const uint4 sm = uint4(s.x, s.x >> 8, s.y, s.y >> 8) & 0x00ff00ffu;
+    const uint4 e = (uint4(n) >> uint4(0, 4, 8, 12)) & 0x000f000fu;
+    return sm + (sm & 0x00800080u) * 255u + ((e + 0x006e006eu) << 7);
+}
+
+// Preserve the original lane order of eight BF16 words, including sign,
+// zero, subnormals and non-finite encodings. Operate only on bits.
 SF_INLINE uint4 sf_moe_ll12(device const uchar* main, device const uchar* side, uint i) {
     const uint tile = i >> 5, lane = i & 31u;
     device const uchar* p = main + tile * 384u;
     const uint2 sm = reinterpret_cast<device const uint2*>(p)[lane];
     const uint n = reinterpret_cast<device const uint*>(p + 256u)[lane];
-    const uint4 shifts = uint4(0, 8, 16, 24);
-    uint4 out = ((uint4(sm.x) >> shifts) & 255u) | (((uint4(sm.y) >> shifts) & 255u) << 16);
-    out += (out & 0x00800080u) * 255u;
-    const uint4 nib = uint4(n) >> shifts;
-    const uint4 exps = (nib & 15u) | ((nib & 240u) << 12);
-    out += (exps + 0x006e006eu) << 7;
+    uint4 out = sf_ll12_decode(sm, n);
     uint mask = n & (n >> 1);
     mask &= (mask >> 2) & 0x11111111u;
     if (mask) {
@@ -315,7 +319,7 @@ SF_INLINE uint4 sf_moe_ll12(device const uchar* main, device const uchar* side, 
             const uint pair = table[k++];
             const uint j = (pair & 255u) - lane * 8u;
             if (j < 8u) {
-                out[j >> 1] += ((pair >> 8) - 125u) << (7u + (j & 1u) * 16u);
+                out[j & 3u] += ((pair >> 8) - 125u) << (7u + (j >> 2) * 16u);
                 mask &= ~(1u << (4u * j));
             }
         } while (mask);

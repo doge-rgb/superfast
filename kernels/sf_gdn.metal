@@ -835,7 +835,9 @@ SF_INLINE void sf_gdn_chain_tile(
     const device bfloat4* q, const device bfloat4* k, const device bfloat* v,
     const device float* g, const device float* beta, device float4* state,
     device float* y, constant SfGdnParams& p, uint2 tg, uint tid,
-    uint slot, uint first, uint end
+    uint slot, uint first, uint end,
+    const device SfTokenRowMeta* rows = nullptr,
+    threadgroup float* deltas = nullptr
 ) {
     constexpr uint Lanes = 4u;
     constexpr uint Vectors = 32u / Lanes;
@@ -851,6 +853,29 @@ SF_INLINE void sf_gdn_chain_tile(
     for (uint j = 0; j < Vectors; ++j) s[j] = state[base + j];
 
     for (uint m = first; m < end; ++m) {
+        // At a fork, reconstruct this channel from its committed state and
+        // the ancestor deltas. Preserve the chain's multiply/FMA order.
+        // Expanding the recurrence as dot products changes FP32 rounding.
+        if (rows && m != first && rows[m].parent_row != int(m - 1u)) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint j = 0; j < Vectors; ++j) s[j] = state[base + j];
+            uint lo = rows[m].tree_mask_lo;
+            uint hi = rows[m].tree_mask_hi;
+            while (lo || hi) {
+                const uint a = lo ? ctz(lo) : 32u + ctz(hi);
+                if (first + a == m) break;
+                if (lo) lo &= lo - 1u;
+                else hi &= hi - 1u;
+                const float d = deltas[a * 32u + tid / Lanes];
+                const float decay = g[(first + a) * 32u + hv];
+                #pragma unroll
+                for (uint j = 0; j < Vectors; ++j) {
+                    const float4 key = float4(k[(first + a) * 512u + qk + j]);
+                    s[j] = fma(float4(d), key, s[j] * decay);
+                }
+            }
+        }
         const float decay = g[m * 32u + hv];
         const float gain = beta[m * 32u + hv];
         const float value = float(v[m * 4096u + elem]);
@@ -869,6 +894,7 @@ SF_INLINE void sf_gdn_chain_tile(
             kv += simd_shuffle_xor(kv, stride);
         const float delta = (value - kv) * gain;
 
+        if (rows && part == 0u) deltas[(m - first) * 32u + tid / Lanes] = delta;
         float result = 0.0f;
         #pragma unroll
         for (uint j = 0; j < Vectors; ++j) {
@@ -920,6 +946,25 @@ kernel void sf_gdn_verify_chains(
 ) {
     const uint4 span = spans[tg.z];
     sf_gdn_chain_tile(q, k, v, g, beta, state, y, p, tg.xy, tid, span.x, span.y, span.y + span.z);
+}
+
+kernel void sf_gdn_verify_paths(
+    const device bfloat4* q        [[buffer(0)]],
+    const device bfloat4* k        [[buffer(1)]],
+    const device bfloat*  v        [[buffer(2)]],
+    const device float*   g        [[buffer(3)]],
+    const device float*   beta     [[buffer(4)]],
+    const device uint4*   spans    [[buffer(5)]],
+    const device SfTokenRowMeta* rows [[buffer(6)]],
+    device float4*        state    [[buffer(7)]],
+    device float*         y        [[buffer(8)]],
+    constant SfGdnParams& p        [[buffer(9)]],
+    uint3                 tg       [[threadgroup_position_in_grid]],
+    uint                  tid      [[thread_index_in_threadgroup]]
+) {
+    threadgroup float deltas[64 * 32];
+    const uint4 span = spans[tg.z];
+    sf_gdn_chain_tile(q, k, v, g, beta, state, y, p, tg.xy, tid, span.x, span.y, span.y + span.z, rows, deltas);
 }
 
 // One SIMD group per (token, head), after the four value tiles finish.

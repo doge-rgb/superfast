@@ -16,11 +16,15 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace sf::spec {
@@ -394,10 +398,15 @@ inline bool draft_head_covers_recent(const std::vector<int32_t>& tokens) noexcep
     return !tokens.empty();
 }
 
+inline bool use_compact_draft_head(const std::vector<int32_t>& tokens) noexcept {
+    static const bool force_full = std::getenv("SF_DFLASH_FULL_HEAD") != nullptr;
+    return !force_full && draft_head_covers_recent(tokens);
+}
+
 // Refit M3 Ultra wall time priors online by shape and occupancy.
 struct DFlashThroughputGate {
     uint32_t streams = 0;
-    bool bf16 = false, ll12 = false;
+    bool bf16 = false, ll12 = false, paired_ll12 = false;
     int cooldown = 0, probes = 0, backoff = 12;
     double draft_ms = 1.2;
     double predicted = 0, observed = 0, tokens = 0, elapsed = 0;
@@ -406,13 +415,24 @@ struct DFlashThroughputGate {
 
     void begin_batch(uint32_t count, bool full = false, bool compressed = false) noexcept {
         const bool use_ll12 = full && count == 1 && compressed;
-        if (streams == count && bf16 == full && ll12 == use_ll12) return;
+        const bool pair = full && count == 2 && compressed;
+        if (streams == count && bf16 == full && ll12 == use_ll12 && paired_ll12 == pair) return;
         *this = {};
         streams = count;
         bf16 = full;
         ll12 = use_ll12;
-        draft_ms = count == 1 ? (full ? 2.2 : 1.2) : 1.8;
+        paired_ll12 = pair;
+        draft_ms = pair ? 2.8 : count == 1 ? (full ? 2.2 : 1.2) : 1.8;
         root_ms = prior(count, false);
+    }
+    bool fixed_prices() const noexcept { return (bf16 && streams == 1) || paired_ll12; }
+    // A diffuse root can assign substantial total mass to many weak
+    // continuations. Keep these plans on the direct MoE path. Full-head
+    // and sparse attention plans have different measured cost curves.
+    int greedy_tree_budget(int budget, float root_mass, int prefix, bool compact) const noexcept {
+        if (ll12 && compact && root_mass < 0.5f && prefix < kQsaDenseBypassMaxTokens)
+            return std::min(budget, 4);
+        return budget;
     }
     bool should_draft() const noexcept {
         return streams && streams < 4 && !cooldown;
@@ -423,9 +443,11 @@ struct DFlashThroughputGate {
         static constexpr double bf[] = {13, 16.3, 18.2, 23.4, 28.7, 30, 35, 38.5, 43, 47};
         // M3 Ultra, single-stream BF16. Preserve the established wide-copy costs.
         static constexpr double single[] = {12.4, 14.3, 17.3, 21.8, 25.8, 29.7, 35.1, 38.5, 43, 47};
-        // Fixed 40-layer plans on M3 Ultra. A different expert kernel at
-        // M=16 makes that width slightly cheaper than M=12.
-        static constexpr double packed[] = {11.8, 13.0, 16.7, 21.3, 25.4, 25.0, 29.8, 35.1, 40.0, 44.8};
+        // M3 Ultra BF16 tree plans with tiled routed and shared experts
+        // from 5 through 16 rows. Interpolate halfway from the previous
+        // prices to the short-prefix measurements to allow for lower reuse
+        // on less predictable branches. Keep the wider copy-chain prices.
+        static constexpr double packed[] = {11.8, 13.0, 16.3, 19.95, 23.45, 24.0, 29.8, 35.1, 40.0, 44.8};
         const auto* t = ll12 ? packed : bf16 ? (streams == 1 ? single : bf) : q4;
         unsigned i = 1;
         while (i < 9 && width[i] < m) ++i;
@@ -442,9 +464,10 @@ struct DFlashThroughputGate {
     }
     void observe(unsigned rows, bool tree, double ms, bool tried, double mass, int accepted) noexcept {
         // Timing jitter can otherwise change verify shape and BF16 rounding
-        // across cache hits. Adapt to observed acceptance, keep prices stable
-        // and reconsider speculation on every single-stream BF16 step.
-        if (bf16 && streams == 1) {
+        // across cache hits. For a pair, charging the entire batch time to
+        // each stream can put just the slower one into repeated cooldown.
+        // Keep adapting to acceptance on both streams at stable prices.
+        if (fixed_prices()) {
             if (tried) {
                 predicted = predicted * 0.92 + mass;
                 observed = observed * 0.92 + accepted;
@@ -642,6 +665,60 @@ private:
     size_t indexed_up_to_ = 0;
 };
 
+// Explicit quoted substitutions and a fenced source block supply a
+// possible continuation. Replace whole names simultaneously.
+inline std::string fenced_edit_draft(std::string_view prompt) {
+    const size_t start = prompt.find("\n```");
+    if (start == prompt.npos) return {};
+    const size_t end = prompt.find("\n```", start + 4);
+    if (end == prompt.npos) return {};
+    const auto source = prompt.substr(start + 1, end + 3 - start); // retain both fences
+    const auto instructions = prompt.substr(0, start);
+    const auto ident = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+    std::unordered_map<std::string_view, std::string_view> edits;
+    for (size_t i = 0; i < instructions.size();) {
+        const char quote = instructions[i++];
+        if (quote != '`' && quote != '"' && quote != '\'') continue;
+        const auto name = [&]() -> std::string_view {
+            const size_t a = i;
+            while (i < instructions.size() && ident(instructions[i])) ++i;
+            if (a == i || i == instructions.size() || instructions[i] != quote) return {};
+            const auto word = instructions.substr(a, i - a);
+            ++i;
+            return word;
+        };
+        const auto from = name();
+        if (from.empty()) continue;
+        const auto link = instructions.substr(i);
+        if (link.starts_with(" to ") || link.starts_with(" -> ") || link.starts_with(" => ")) i += 4;
+        else if (link.starts_with(" with ")) i += 6;
+        else continue;
+        if (i == instructions.size() || instructions[i] != quote) continue;
+        ++i;
+        const auto to = name();
+        if (to.empty() || to.size() > 128 || edits.size() == 32 || !edits.emplace(from, to).second) return {};
+    }
+    if (edits.empty()) return {};
+    std::string out(source.substr(0, source.find('\n') + 1));
+    for (size_t i = out.size(); i < source.size();) {
+        if (!ident(source[i])) {
+            out += source[i++];
+            continue;
+        }
+        const size_t begin = i;
+        while (i < source.size() && ident(source[i])) ++i;
+        const auto word = source.substr(begin, i - begin);
+        const auto it = edits.find(word);
+        out += it == edits.end() ? word : it->second;
+        if (out.size() > 2 * source.size()) return {};
+    }
+    if (out == source) return {};
+    return out;
+}
+
 // ============================================================================
 // 5. Adaptive Exact Copy & Predicted-Outputs Drafter (8 -> 16 -> 32 -> 64 rows)
 //    Indexes 4-gram occurrences across prompt + generated tokens +
@@ -655,6 +732,8 @@ public:
 
     void reset() {
         source_.clear();
+        prediction_.clear();
+        predicted_at_ = 0;
         index_.clear();
         edits_.clear();
         pending_ = {};
@@ -671,10 +750,18 @@ public:
         const size_t old_sz = source_.size();
         if (n > size_t(std::numeric_limits<int32_t>::max()) - old_sz ||
             std::any_of(toks, toks + n, [](int32_t t) { return t < 0 || t >= kVocabSize; })) {
+            prediction_.clear();
             pending_ = {};
             proposal_len_ = 0;
             resume_at_size_ = 0;
             return;
+        }
+        if (!prediction_.empty()) {
+            if (n >= prediction_.size() - predicted_at_ ||
+                !std::equal(toks, toks + n, prediction_.data() + predicted_at_))
+                prediction_.clear();
+            else
+                predicted_at_ += n;
         }
         source_.insert(source_.end(), toks, toks + n);
         for (auto& p : pending_) if (p.accepted) observe_correction(p);
@@ -687,6 +774,16 @@ public:
         }
     }
 
+    // Keep this prediction separate from history. A single mismatch,
+    // including a correction after a full hit, cancels its continuation.
+    void set_prediction(std::vector<int32_t> ids, int32_t first) {
+        prediction_.clear();
+        if (ids.size() <= 1 || ids.front() != first ||
+            std::any_of(ids.begin(), ids.end(), [](int32_t t) { return t < 0 || t >= kVocabSize; })) return;
+        prediction_ = std::move(ids);
+        predicted_at_ = 1;
+    }
+
     // DFlash can probe an unverified leaf without changing which copy
     // proposal will receive the next verifier outcome.
     std::vector<int32_t> continuation(const int32_t* tail, size_t tail_len, int32_t max_len) const {
@@ -696,7 +793,12 @@ public:
 
     std::vector<int32_t> propose_copy(const int32_t* tail, size_t tail_len, int32_t max_len = -1) {
         proposal_len_ = 0;
-        if (!tail) return {};
+        if (!tail || !tail_len) return {};
+        if (!prediction_.empty()) {
+            const size_t limit = max_len > 0 ? std::min(max_len, kMaxCopyWidth) : kMaxCopyWidth;
+            return {prediction_.begin() + predicted_at_,
+                    prediction_.begin() + std::min(predicted_at_ + limit, prediction_.size())};
+        }
         int32_t cap = (max_len > 0) ? std::min(max_len, current_width_) : current_width_;
         int32_t pos;
         if (resume_at_size_ && resume_at_size_ == source_.size()) {
@@ -715,7 +817,9 @@ public:
     }
 
     void record_outcome(int32_t proposed, int32_t accepted) noexcept {
-        if (proposed <= 0) return;
+        // An explicitly positioned prediction has no offset in source_.
+        // Only a normal copy proposal participates in adaptive edit learning.
+        if (proposed <= 0 || !prediction_.empty()) return;
         resume_at_size_ = 0;
         // The scheduler can truncate the proposal to fit its tree. A
         // mismatch inside an inserted replacement has no raw source offset.
@@ -852,7 +956,8 @@ private:
         return h;
     }
 
-    std::vector<int32_t> source_;
+    std::vector<int32_t> source_, prediction_;
+    size_t predicted_at_ = 0;
     std::unordered_map<uint64_t, std::vector<int32_t>> index_;
     int     consecutive_misses_ = 0;
     int32_t current_width_      = 8;

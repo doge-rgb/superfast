@@ -215,6 +215,8 @@ def main():
     workloads = cases()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pack", choices=PACKS, required=True)
+    parser.add_argument("--full-context", action="store_true",
+                        help="Use the HTTP benchmark's 64 slots, 1M window and 1M KV pool")
     parser.add_argument("--library", type=Path, default=Path("build/libsuperfast.dylib"))
     parser.add_argument("--max-verify-rows", type=int, choices=range(1, 49), default=48)
     parser.add_argument("--mode", choices=MODES, default="tree")
@@ -238,8 +240,11 @@ def main():
                   timing="After every stream has one token until all finish, excluding the first token of each",
                   pairs={}, runs=[])
     lib = load_library(args.library)
-    cfg = Config(abi_version=1, max_slots=2, max_model_len=8192, kv_pool_tokens=32768,
-                 spec_mode=MODES[args.mode], max_verify_rows_c1=args.max_verify_rows, prefill_chunk_size=1024,
+    cfg = Config(abi_version=1, max_slots=64 if args.full_context else 2,
+                 max_model_len=1048576 if args.full_context else 8192,
+                 kv_pool_tokens=1048576 if args.full_context else 32768,
+                 spec_mode=MODES[args.mode], max_verify_rows_c1=args.max_verify_rows,
+                 prefill_chunk_size=0 if args.full_context else 1024,
                  model_path=PACKS[args.pack].encode(), binary_archive_path=str(args.output.parent / "c12.binarch").encode(),
                  enable_sam_and_copy=1, quantize_drafter_q4=1)
     engine = Engine()
@@ -247,6 +252,7 @@ def main():
     try:
         info = Info()
         lib.sf_engine_info(engine, ct.byref(info))
+        report.update(max_slots=info.max_slots, max_model_len=info.max_model_len, kv_pool_tokens=info.kv_pool_tokens)
         if info.active_spec_mode != cfg.spec_mode:
             raise RuntimeError(f"Engine selected mode {info.active_spec_mode}, expected {cfg.spec_mode}")
         run_pair(lib, engine, 1, ["List the months of the year in order."], 16, IGNORE_EOS | NO_PREFIX_CACHE)

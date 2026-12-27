@@ -96,7 +96,8 @@ test: $(BUILD)/test_spec $(ENGINE_TESTS)
 	$(BUILD)/test_spec
 	$(BUILD)/test_radix_sampling $(Q4_PACK)
 	$(BUILD)/test_engine_e2e $(Q4_PACK)
-	$(BUILD)/test_engine_e2e $(BF16_PACK) --smoke
+	$(BUILD)/test_radix_sampling $(BF16_PACK) --full-context
+	$(BUILD)/test_engine_e2e $(BF16_PACK) --smoke --full-context
 
 test-kernels: $(KERNEL_TESTS)
 	$(BUILD)/test_kernels_dense_moe
@@ -106,12 +107,15 @@ clean:
 	rm -rf $(BUILD) $(BIN)
 
 -include $(ALL_OBJS:.o=.o.d)
--include $(BUILD)/test_verify.d $(CLI_BIN).d $(BUILD)/test_spec.d $(addsuffix .d,$(ENGINE_TESTS) $(KERNEL_TESTS))
+-include $(BUILD)/test_verify.d $(BUILD)/test_ll12.d $(CLI_BIN).d $(BUILD)/test_spec.d $(addsuffix .d,$(ENGINE_TESTS) $(KERNEL_TESTS))
 
-.PHONY: test-verify
-$(BUILD)/test_verify: tests/test_verify.mm $(SHLIB) | $(BUILD)
+.PHONY: test-verify test-ll12
+$(BUILD)/test_verify $(BUILD)/test_ll12: $(BUILD)/%: tests/%.mm $(SHLIB) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $< -L$(BUILD) -lsuperfast -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@
 
 test-verify: $(BUILD)/test_verify
 	$< $(Q4_PACK)
+	$< $(BF16_PACK) --full-context
+
+test-ll12: $(BUILD)/test_ll12
 	$< $(BF16_PACK)

@@ -2586,7 +2586,7 @@ kernel void sf_rt_moe_build_csr_tiled32(
     device uint*          slots         [[buffer(5)]],
     device uint*          indirect_args [[buffer(7)]],
     constant SfMoeParams& p             [[buffer(8)]],
-    constant uint&        panel_cols    [[buffer(9)]],
+    constant uint2&       shape         [[buffer(9)]],
     uint                  tid           [[thread_index_in_threadgroup]]
 ) {
     threadgroup atomic_uint cursor[256];
@@ -2604,7 +2604,7 @@ kernel void sf_rt_moe_build_csr_tiled32(
         atomic_fetch_add_explicit(&cursor[topk_ids[i]], 1u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint tile_m = (p.M < 512u) ? 8u : 32u;
+    const uint tile_m = shape.y;
     const uint count = atomic_load_explicit(&cursor[tid], memory_order_relaxed);
     if (count > 0u) {
         const uint n = (count + tile_m - 1u) / tile_m;
@@ -2623,7 +2623,7 @@ kernel void sf_rt_moe_build_csr_tiled32(
         indirect_args[0] = (tile_m == 8u) ? 16u : 8u;
         indirect_args[1] = n;
         indirect_args[2] = 1u;
-        indirect_args[4] = panel_cols / ((tile_m == 8u) ? 64u : 128u);
+        indirect_args[4] = shape.x / ((tile_m == 8u) ? 64u : 128u);
         indirect_args[5] = n;
         indirect_args[6] = 1u;
     }
@@ -2635,8 +2635,8 @@ kernel void sf_rt_moe_build_csr_tiled32(
 
 // UP shares gathered X between gate and value, writing SwiGLU directly in
 // CSR order. DOWN reads contiguous CSR panels and restores slot order on
-// store. M=8 uses register gathers. M=32 shares X among four SIMD groups.
-template<bool Up, bool Q4, uint Rows, bool LL12 = false>
+// store. 8/16 rows use register gathers. 32 rows share X across SIMD groups.
+template<bool Up, bool Q4, uint Rows, bool LL12 = false, bool Shared = false>
 SF_INLINE void sf_rt_moe_tile(
     device const bfloat* x,
     device const bfloat* bf,
@@ -2662,11 +2662,16 @@ SF_INLINE void sf_rt_moe_tile(
     const uint count = tile.z;
 
     // Mask only the final store. Duplicate the last valid row for a tail.
-    const uint r = (Rows == 8u) ? row : (tid >> 2);
-    const uint csr = base + min(r, count - 1u);
-    const uint input_row = Up ? (slots[csr] >> 3u) : csr;
-    const uint k_lane = (Rows == 8u) ? col : ((tid & 3u) * 8u);
-    device const bfloat* xi = x + input_row * K + k_lane;
+    constexpr bool gather = Rows != 32u;
+    const uint r = gather ? row : (tid >> 2);
+    const uint k_lane = gather ? col : ((tid & 3u) * 8u);
+    uint x_index[gather ? MB : 1u];
+    #pragma unroll
+    for (uint i = 0; i < (gather ? MB : 1u); ++i) {
+        const uint csr = base + min(r + 8u * i, count - 1u);
+        const uint input_row = Up && !Shared ? (slots[csr] >> 3u) : csr;
+        x_index[i] = input_row * K + k_lane;
+    }
 
     simdgroup_matrix<float, 8, 8> acc[MB][NB];
     #pragma unroll
@@ -2683,9 +2688,9 @@ SF_INLINE void sf_rt_moe_tile(
     }
     for (uint kt = 0; kt < K / 32u; ++kt) {
         const uint k0 = kt * 32u;
-        if (Rows == 32u) {
+        if (!gather) {
             threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(sm_x + r * 36u + k_lane);
-            device const bfloat4* src = reinterpret_cast<device const bfloat4*>(xi + k0);
+            device const bfloat4* src = reinterpret_cast<device const bfloat4*>(x + x_index[0] + k0);
             dst[0] = src[0];
             dst[1] = src[1];
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2715,8 +2720,8 @@ SF_INLINE void sf_rt_moe_tile(
             simdgroup_matrix<bfloat, 8, 8> a[MB], b[NB];
             #pragma unroll
             for (uint i = 0; i < MB; ++i) {
-                if (Rows == 8u) {
-                    const bfloat2 v = *reinterpret_cast<device const bfloat2*>(xi + k0 + s * 8u);
+                if (gather) {
+                    const bfloat2 v = *reinterpret_cast<device const bfloat2*>(x + x_index[i] + k0 + s * 8u);
                     a[i].thread_elements()[0] = v.x;
                     a[i].thread_elements()[1] = v.y;
                 } else {
@@ -2743,15 +2748,15 @@ SF_INLINE void sf_rt_moe_tile(
                     simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
             }
         }
-        if (Rows == 32u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!gather) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     #pragma unroll
     for (uint i = 0; i < MB; ++i) {
         const uint rel = i * 8u + row;
         if (rel < count) {
-            const uint dst = Up ? (base + rel) : slots[base + rel];
-            const float weight = Up ? 1.0f : weights[dst];
+            const uint dst = Up || Shared ? (base + rel) : slots[base + rel];
+            const float weight = Up || Shared ? 1.0f : weights[dst];
             const uint pitch = panel.y;
             #pragma unroll
             for (uint j = 0; j < Width; ++j) {
@@ -2812,6 +2817,22 @@ kernel void sf_rt_moe_up_ll12(
     threadgroup bfloat sm_x[1];
     const uint4 tile = tiles[tg.y];
     sf_rt_moe_tile<true,false,8,true>(x, bf, sw, sb, slots, nullptr, out, sm_x, tile, tg.x, sg, lane, tid, uint2(0u, 512u));
+}
+
+kernel void sf_rt_moe_up_tiled16(
+    device const bfloat*  x          [[buffer(0)]],
+    device const bfloat*  bf         [[buffer(1)]],
+    device const uint4*   tiles      [[buffer(4)]],
+    device const uint*    slots      [[buffer(7)]],
+    device bfloat*        out        [[buffer(8)]],
+    uint2                 tg         [[threadgroup_position_in_grid]],
+    uint                  sg         [[simdgroup_index_in_threadgroup]],
+    uint                  lane       [[thread_index_in_simdgroup]],
+    uint                  tid        [[thread_index_in_threadgroup]]
+) {
+    threadgroup bfloat sm_x[1];
+    const uint4 tile = tiles[tg.y];
+    sf_rt_moe_tile<true,false,16>(x, bf, nullptr, nullptr, slots, nullptr, out, sm_x, tile, tg.x, sg, lane, tid, uint2(0u, 512u));
 }
 
 kernel void sf_rt_moe_up_tiled32(
@@ -2883,6 +2904,24 @@ kernel void sf_rt_moe_down_ll12(
     sf_rt_moe_tile<false,false,8,true>(x, bf, sw, sb, slots, weights, out, sm_x, tile, tg.x, sg, lane, tid, panel);
 }
 
+kernel void sf_rt_moe_down_tiled16(
+    device const bfloat*  x          [[buffer(0)]],
+    device const bfloat*  bf         [[buffer(1)]],
+    device const uint4*   tiles      [[buffer(4)]],
+    device const uint*    slots      [[buffer(6)]],
+    device const float*   weights    [[buffer(7)]],
+    device bfloat*        out        [[buffer(8)]],
+    constant uint2&       panel      [[buffer(10)]],
+    uint2                 tg         [[threadgroup_position_in_grid]],
+    uint                  sg         [[simdgroup_index_in_threadgroup]],
+    uint                  lane       [[thread_index_in_simdgroup]],
+    uint                  tid        [[thread_index_in_threadgroup]]
+) {
+    threadgroup bfloat sm_x[1];
+    const uint4 tile = tiles[tg.y];
+    sf_rt_moe_tile<false,false,16>(x, bf, nullptr, nullptr, slots, weights, out, sm_x, tile, tg.x, sg, lane, tid, panel);
+}
+
 kernel void sf_rt_moe_down_tiled32(
     device const bfloat*  x          [[buffer(0)]],
     device const bfloat*  bf         [[buffer(1)]],
@@ -2907,6 +2946,59 @@ kernel void sf_rt_moe_down_tiled32(
         sf_rt_moe_tile<false,false,32>(x, bf, sw, sb, slots, weights, out, sm_x, tile, tg.x, sg, lane, tid, panel);
     }
 }
+
+// Tile.w selects the shared expert. Its input/output use dense token
+// order, and the combine kernel applies the sigmoid scale once.
+template<bool Up, bool LL12>
+kernel void sf_rt_moe_shared_tile(
+    device const bfloat*  x          [[buffer(0)]],
+    device const bfloat*  bf         [[buffer(1)]],
+    device const bfloat2* sb         [[buffer(2)]],
+    device const uint4*   tiles      [[buffer(3)]],
+    device const uint*    slots      [[buffer(4)]],
+    device const float*   weights    [[buffer(5)]],
+    device bfloat*        out        [[buffer(6)]],
+    device const bfloat*  sh_bf      [[buffer(7)]],
+    device const bfloat2* sh_sb      [[buffer(8)]],
+    device bfloat*        sh_mid     [[buffer(9)]],
+    device bfloat*        sh_out     [[buffer(10)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup bfloat sm_x[1];
+    const uint4 tile = tiles[tg.y];
+    const uint2 panel = uint2(0u, Up ? 512u : 2048u);
+    if (tile.w) {
+        sf_rt_moe_tile<Up, false, 8, LL12, true>(Up ? x : sh_mid, sh_bf, nullptr, sh_sb,
+            slots, weights, Up ? sh_mid : sh_out, sm_x, tile, tg.x, sg, lane, tid, panel);
+    } else {
+        sf_rt_moe_tile<Up, false, 8, LL12>(x, bf, nullptr, sb, slots, weights, out,
+            sm_x, tile, tg.x, sg, lane, tid, panel);
+    }
+}
+
+template [[host_name("sf_rt_moe_up_shared_raw")]]
+kernel void sf_rt_moe_shared_tile<true, false>(
+    device const bfloat*, device const bfloat*, device const bfloat2*, device const uint4*,
+    device const uint*, device const float*, device bfloat*, device const bfloat*,
+    device const bfloat2*, device bfloat*, device bfloat*, uint2, uint, uint, uint);
+template [[host_name("sf_rt_moe_up_shared_ll12")]]
+kernel void sf_rt_moe_shared_tile<true, true>(
+    device const bfloat*, device const bfloat*, device const bfloat2*, device const uint4*,
+    device const uint*, device const float*, device bfloat*, device const bfloat*,
+    device const bfloat2*, device bfloat*, device bfloat*, uint2, uint, uint, uint);
+template [[host_name("sf_rt_moe_down_shared_raw")]]
+kernel void sf_rt_moe_shared_tile<false, false>(
+    device const bfloat*, device const bfloat*, device const bfloat2*, device const uint4*,
+    device const uint*, device const float*, device bfloat*, device const bfloat*,
+    device const bfloat2*, device bfloat*, device bfloat*, uint2, uint, uint, uint);
+template [[host_name("sf_rt_moe_down_shared_ll12")]]
+kernel void sf_rt_moe_shared_tile<false, true>(
+    device const bfloat*, device const bfloat*, device const bfloat2*, device const uint4*,
+    device const uint*, device const float*, device bfloat*, device const bfloat*,
+    device const bfloat2*, device bfloat*, device bfloat*, uint2, uint, uint, uint);
 
 // Deterministic In-Encoder GPU Compute Slot Zeroing (`0` Blit-vs-Compute DMA overlap race!)
 kernel void sf_rt_zero_slot_state(
@@ -3159,8 +3251,10 @@ struct SfRuntime::PipelineCache {
     PsoRef qmm_decode_gemv         = nil;
     PsoRef qmm_verify_splitk       = nil;
     PsoRef qmm_verify_wide         = nil;
-    bool   single_bf16             = false;
+    uint32_t direct_moe_rows       = 12u;
+    bool   fast_bf16               = false;
     PsoRef ll12_gemv = nil, ll12_packed[3] = {}, lm_ll12[6] = {};
+    PsoRef bf16_packed_prefill    = nil;
     PsoRef bf16_packed[6]          = {};
     bool   wide_verify             = false;
     PsoRef moe_down_parallel9      = nil;
@@ -3189,6 +3283,10 @@ struct SfRuntime::PipelineCache {
     PsoRef hc_inject_norm_down_m1 = nil;
     PsoRef hc_inject_down_bf16   = nil;
     PsoRef hc_inject_down_q4     = nil;
+    PsoRef hc_split_4x2 = nil;
+    PsoRef hc_down_16 = nil;
+    PsoRef hc_up_16 = nil;
+    PsoRef hc_up_64 = nil;
     PsoRef hc_down_split   = nil;
     PsoRef hc_inject_norm = nil;
     PsoRef hc_mix8 = nil, hc_mix16 = nil, hc_mix24 = nil;
@@ -3210,6 +3308,9 @@ struct SfRuntime::PipelineCache {
     PsoRef moe_group_down_ll12      = nil;
     PsoRef rt_moe_up_ll12           = nil;
     PsoRef rt_moe_down_ll12         = nil;
+    PsoRef small_route            = nil;
+    PsoRef shared_up[2]           = {};
+    PsoRef shared_down[2]         = {};
     PsoRef moe_group_small        = nil;
     PsoRef moe_group_up_bf16      = nil;
     PsoRef moe_group_down_bf16    = nil;
@@ -3224,8 +3325,10 @@ struct SfRuntime::PipelineCache {
     PsoRef rt_moe_build_csr_fast    = nil;
     PsoRef rt_moe_build_csr_tiled32 = nil;
     PsoRef rt_moe_up_tiled8        = nil;
+    PsoRef rt_moe_up_tiled16        = nil;
     PsoRef rt_moe_up_tiled32        = nil;
     PsoRef rt_moe_down_tiled8      = nil;
+    PsoRef rt_moe_down_tiled16      = nil;
     PsoRef rt_moe_down_tiled32      = nil;
     PsoRef moe_router_topk          = nil;
     PsoRef moe_build_csr          = nil;
@@ -3243,6 +3346,7 @@ struct SfRuntime::PipelineCache {
     PsoRef gdn_commit             = nil;
     PsoRef gdn_prefill_chunk      = nil;
     PsoRef gdn_verify_chains      = nil;
+    PsoRef gdn_verify_paths       = nil;
     PsoRef gdn_prefill_norm       = nil;
     PsoRef rt_gdn_conv_contig     = nil;
     PsoRef rt_hc_down_epilogue    = nil;
@@ -3381,6 +3485,13 @@ bool SfRuntime::prepare_bf16_projections(std::string* out_err) {
         projections.push_back(l.is_full_attn ? &l.qsa.fused_qkv_idx : &l.gdn.fused_in_proj);
         projections.push_back(l.is_full_attn ? &l.qsa.o_proj : &l.gdn.out_proj);
     }
+    auto& mtp = weights_.mtp;
+    if (mtp.loaded && mtp.layer.qsa.fused_qkv_idx.valid()) {
+        projections.push_back(&mtp.fc_emb);
+        projections.push_back(&mtp.fc_hid);
+        projections.push_back(&mtp.layer.qsa.fused_qkv_idx);
+        projections.push_back(&mtp.layer.qsa.o_proj);
+    }
     uint64_t bytes = 0;
     for (auto* w : projections) {
         if (!w->valid() || w->quant_bits != 16u || w->ndim != 2u ||
@@ -3498,13 +3609,14 @@ bool SfRuntime::prepare_bf16_lossless(std::string* out_err) {
     dense(weights_.lm_head, true);
     for (auto& l : weights_.layers) {
         dense(l.is_full_attn ? l.qsa.fused_qkv_idx : l.gdn.fused_in_proj, true);
+        // For K=4096 the raw split-K layout is faster on M3 Ultra.
         dense(l.is_full_attn ? l.qsa.o_proj : l.gdn.out_proj, false);
     }
     auto& mtp = weights_.mtp;
     if (mtp.loaded) {
-        dense(mtp.fc_emb, false);
-        dense(mtp.fc_hid, false);
-        dense(mtp.layer.qsa.fused_qkv_idx, false);
+        dense(mtp.fc_emb, true);
+        dense(mtp.fc_hid, true);
+        dense(mtp.layer.qsa.fused_qkv_idx, true);
         dense(mtp.layer.qsa.o_proj, false);
     }
     if (!submit("sf_projection_pack12", "ll12_projections")) return false;
@@ -3524,10 +3636,15 @@ bool SfRuntime::prepare_bf16_lossless(std::string* out_err) {
         for (auto& l : weights_.layers) {
             expert(l.moe.experts_gate_up);
             expert(l.moe.experts_down);
-            if (!wide) {
-                expert(l.moe.shared_gate_up);
-                expert(l.moe.shared_down);
-            }
+            expert(l.moe.shared_gate_up);
+            expert(l.moe.shared_down);
+        }
+        // Only the last MTP row consumes expert weights, even after a long accept.
+        if (!wide && mtp.loaded) {
+            expert(mtp.layer.moe.experts_gate_up);
+            expert(mtp.layer.moe.experts_down);
+            expert(mtp.layer.moe.shared_gate_up);
+            expert(mtp.layer.moe.shared_down);
         }
         if (!submit("sf_pack_moe_ll12", wide ? "ll12_moe_wide" : "ll12_moe")) return false;
     }
@@ -3540,7 +3657,8 @@ bool SfRuntime::prepare_bf16_lossless(std::string* out_err) {
         ll12_verify_ &= in.ll12.valid() && in.ll12_packed.valid() &&
             moe.experts_gate_up.ll12_moe.valid() && moe.experts_down.ll12_moe.valid() &&
             moe.shared_gate_up.ll12_moe.valid() && moe.shared_down.ll12_moe.valid() &&
-            moe.experts_gate_up.ll12_moe_wide.valid() && moe.experts_down.ll12_moe_wide.valid();
+            moe.experts_gate_up.ll12_moe_wide.valid() && moe.experts_down.ll12_moe_wide.valid() &&
+            moe.shared_gate_up.ll12_moe_wide.valid() && moe.shared_down.ll12_moe_wide.valid();
     }
     return true;
 }
@@ -3740,7 +3858,11 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
         return pso;
     };
 
-    if (is_full_bf16() && weights_.lm_head.quant_bits == 16u) {
+    pc.fast_bf16 = is_full_bf16() && weights_.lm_head.quant_bits == 16u;
+    // Share routed experts across rows once an 8-row MMA tile wins.
+    // The raw and LL12 paths use the same split and accumulator order.
+    if (pc.fast_bf16) {
+        pc.direct_moe_rows = 4u;
         constexpr const char* names[] = {"sf_lm_bf16_1", "sf_lm_bf16_2", "sf_lm_bf16_3",
                                          "sf_lm_bf16_4", "sf_lm_bf16_8", "sf_lm_bf16_12"};
         for (unsigned i = 0; i < 6; ++i) pc.lm_bf16[i] = fetch(names[i], true);
@@ -3751,6 +3873,7 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
         pc.ll12_packed[0] = fetch("sf_qmm_ll12_8", true);
         pc.ll12_packed[1] = fetch("sf_qmm_ll12_16", true);
         pc.ll12_packed[2] = fetch("sf_qmm_ll12_24", true);
+        pc.bf16_packed_prefill = fetch("sf_qmm_packed_prefill", true);
         pc.bf16_packed[0] = fetch("sf_qmm_packed8", true);
         pc.bf16_packed[1] = fetch("sf_qmm_packed16", true);
         pc.bf16_packed[2] = fetch("sf_qmm_packed24", true);
@@ -3786,6 +3909,12 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.hc_inject_norm_down_m1 = fetch("sf_rt_hc_inject_norm_down_m1", true);
     pc.hc_inject_down_bf16    = fetch("sf_hc_inject_down_bf16", true);
     pc.hc_inject_down_q4      = fetch("sf_hc_inject_down_q4", true);
+    if (pc.fast_bf16) {
+        pc.hc_split_4x2 = fetch("sf_hc_split_4x2", true);
+        pc.hc_down_16 = fetch("sf_hc_down_16", true);
+        pc.hc_up_16 = fetch("sf_hc_up_16", true);
+        pc.hc_up_64 = fetch("sf_hc_up_64", true);
+    }
     pc.hc_down_split   = fetch("sf_hc_down_split",      true);
     pc.hc_mix8        = fetch("sf_hc_mix8", true);
     pc.hc_mix16       = fetch("sf_hc_mix16", true);
@@ -3822,9 +3951,16 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.rt_moe_build_csr_fast    = fetch("sf_rt_moe_build_csr_fast",     true);
     pc.rt_moe_build_csr_tiled32 = fetch("sf_rt_moe_build_csr_tiled32",  true);
     pc.rt_moe_up_tiled8        = fetch("sf_rt_moe_up_tiled8",         true);
+    pc.rt_moe_up_tiled16        = fetch("sf_rt_moe_up_tiled16",         true);
     pc.rt_moe_up_tiled32        = fetch("sf_rt_moe_up_tiled32",         true);
     pc.rt_moe_down_tiled8      = fetch("sf_rt_moe_down_tiled8",       true);
+    pc.rt_moe_down_tiled16      = fetch("sf_rt_moe_down_tiled16",       true);
     pc.rt_moe_down_tiled32      = fetch("sf_rt_moe_down_tiled32",       true);
+    pc.small_route = fetch("sf_moe_tile_small", true);
+    pc.shared_up[0] = fetch("sf_rt_moe_up_shared_raw", true);
+    pc.shared_up[1] = fetch("sf_rt_moe_up_shared_ll12", true);
+    pc.shared_down[0] = fetch("sf_rt_moe_down_shared_raw", true);
+    pc.shared_down[1] = fetch("sf_rt_moe_down_shared_ll12", true);
     pc.moe_router_topk          = fetch("sf_moe_router_topk_softmax",   true);
     pc.moe_build_csr            = fetch("sf_moe_build_csr",             true);
     pc.moe_up_swiglu            = fetch("sf_rt_moe_up_swiglu_exact",    true);
@@ -3839,6 +3975,7 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.rt_gdn_verify_fast     = fetch("sf_rt_gdn_verify_fast",      true);
     pc.gdn_commit             = fetch("sf_gdn_commit",              true);
     pc.gdn_prefill_chunk      = fetch("sf_gdn_prefill_chunk",       true);
+    pc.gdn_verify_paths       = fetch("sf_gdn_verify_paths",        true);
     pc.gdn_verify_chains      = fetch("sf_gdn_verify_chains",       true);
     pc.gdn_prefill_norm       = fetch("sf_gdn_prefill_norm",        true);
     pc.rt_gdn_conv_contig     = fetch("sf_rt_gdn_conv_contig",      true);
@@ -3966,7 +4103,8 @@ std::shared_ptr<sf::state::SfRecurrentSnapshot> SfRuntime::capture_recurrent_sna
 
 void SfRuntime::restore_recurrent_snapshot(
     sf::state::SfSlotState& slot,
-    const std::shared_ptr<const sf::state::SfRecurrentSnapshot>& snap
+    const std::shared_ptr<const sf::state::SfRecurrentSnapshot>& snap,
+    Restore portion
 ) {
     if (!snap) return;
     auto& sb        = ctx_.state_buffers();
@@ -3974,37 +4112,40 @@ void SfRuntime::restore_recurrent_snapshot(
     if (slot.slot_id < 0 || static_cast<uint32_t>(slot.slot_id) >= lay.max_slots) return;
 
     const size_t sid = static_cast<size_t>(slot.slot_id);
-    ctx_.clear_slot_zero_pending(slot.slot_id);
-    slot.ple_hist    = snap->ple_hist;
+    if (portion != Restore::Draft) {
+        ctx_.clear_slot_zero_pending(slot.slot_id);
+        slot.ple_hist    = snap->ple_hist;
+        const size_t gdn_elems = static_cast<size_t>(lay.gdn_state_f32_bytes_per_slot() / sizeof(float));
+        float* gdn_dst = reinterpret_cast<float*>(
+            sb.gdn_state.as<uint8_t>() + sid * lay.gdn_state_f32_bytes_per_slot()
+        );
+        if (snap->gdn_is_bf16 && snap->gdn_state.size() == gdn_elems * sizeof(uint16_t)) {
+            neon_bf16_to_f32(reinterpret_cast<const uint16_t*>(snap->gdn_state.data()), gdn_dst, gdn_elems);
+        } else if (!snap->gdn_is_bf16 && snap->gdn_state.size() == gdn_elems * sizeof(float)) {
+            std::memcpy(gdn_dst, snap->gdn_state.data(), gdn_elems * sizeof(float));
+        }
+
+        if (snap->gdn_conv.size() * sizeof(uint16_t) == lay.gdn_conv_bytes_per_slot()) {
+            std::memcpy(
+                sb.gdn_conv.as<uint8_t>() + sid * lay.gdn_conv_bytes_per_slot(),
+                snap->gdn_conv.data(),
+                static_cast<size_t>(lay.gdn_conv_bytes_per_slot())
+            );
+        }
+        if (snap->ple_conv.size() * sizeof(uint16_t) == lay.ple_conv_bytes_per_slot()) {
+            std::memcpy(
+                sb.ple_conv.as<uint8_t>() + sid * lay.ple_conv_bytes_per_slot(),
+                snap->ple_conv.data(),
+                static_cast<size_t>(lay.ple_conv_bytes_per_slot())
+            );
+        }
+    }
+    if (portion == Restore::Target) return;
+
     slot.dflash_valid_from = snap->ctx_len == snap->seq_len
         ? std::max(0, snap->seq_len - kDFlashMaxContextRing) : snap->seq_len;
     slot.last_h8192  = snap->last_h8192;
     slot.hybrid_mtp_len = slot.hybrid_mtp_len >= 0 && snap->hybrid_mtp_ready ? snap->seq_len - 1 : -1;
-
-    const size_t gdn_elems = static_cast<size_t>(lay.gdn_state_f32_bytes_per_slot() / sizeof(float));
-    float* gdn_dst = reinterpret_cast<float*>(
-        sb.gdn_state.as<uint8_t>() + sid * lay.gdn_state_f32_bytes_per_slot()
-    );
-    if (snap->gdn_is_bf16 && snap->gdn_state.size() == gdn_elems * sizeof(uint16_t)) {
-        neon_bf16_to_f32(reinterpret_cast<const uint16_t*>(snap->gdn_state.data()), gdn_dst, gdn_elems);
-    } else if (!snap->gdn_is_bf16 && snap->gdn_state.size() == gdn_elems * sizeof(float)) {
-        std::memcpy(gdn_dst, snap->gdn_state.data(), gdn_elems * sizeof(float));
-    }
-
-    if (snap->gdn_conv.size() * sizeof(uint16_t) == lay.gdn_conv_bytes_per_slot()) {
-        std::memcpy(
-            sb.gdn_conv.as<uint8_t>() + sid * lay.gdn_conv_bytes_per_slot(),
-            snap->gdn_conv.data(),
-            static_cast<size_t>(lay.gdn_conv_bytes_per_slot())
-        );
-    }
-    if (snap->ple_conv.size() * sizeof(uint16_t) == lay.ple_conv_bytes_per_slot()) {
-        std::memcpy(
-            sb.ple_conv.as<uint8_t>() + sid * lay.ple_conv_bytes_per_slot(),
-            snap->ple_conv.data(),
-            static_cast<size_t>(lay.ple_conv_bytes_per_slot())
-        );
-    }
 
     if (weights_.dflash.loaded) {
         if (snap->ctx_len > 0) {
@@ -4096,15 +4237,42 @@ static void encode_qmm_impl(
         (ld_y != 0u) ? ld_y : N
     };
 
-    if (pc.single_bf16 && M >= 5u && M <= 48u && w.packed_bf16.valid()) {
-        const bool ll12 = M <= 24u && w.ll12_packed.valid();
-        [enc setComputePipelineState:ll12 ? pc.ll12_packed[(M - 1) / 8] : pc.bf16_packed[(M - 1) / 8]];
-        if (ll12) bind_buf(enc, w.ll12_packed, pc.dummy_buf, 2);
+    // Above the split-K crossover, reuse the same packed weights in a
+    // single K pass. The canonical tiled kernel covers unaligned shapes
+    // and devices without the optional packed projection buffers.
+    if (pc.fast_bf16 && M > 1024u && w.packed_bf16.valid() && N % 64u == 0u && p.ld_x % 8u == 0u) {
+        [enc setComputePipelineState:pc.bf16_packed_prefill];
         bind_buf(enc, x_slice, pc.dummy_buf, 0);
         bind_buf(enc, w.packed_bf16, pc.dummy_buf, 1);
         bind_buf(enc, y_slice, pc.dummy_buf, 3);
         [enc setBytes:&p length:sizeof(p) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(N / 64u, (M + 31u) / 32u, 1)
+             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+
+    // Keep a single K reduction for short prompt output projections.
+    // Splitting those changed downstream acceptance on short requests.
+    const bool short_output = !pc.wide_verify && K == 4096u && M > 16u && M <= 256u;
+    if (pc.fast_bf16 && !short_output && w.packed_bf16.valid() &&
+        M >= 5u && M <= (pc.wide_verify ? 48u : 1024u)) {
+        // Adjacent stripes write disjoint rows. Keep the short tail on its
+        // smallest packed kernel, including LL12 when the overlay is present.
+        constexpr uint32_t stripe = 48u;
+        for (uint32_t first = 0; first < M; first += stripe) {
+            p.M = std::min(M - first, stripe);
+            const unsigned index = (p.M - 1u) / 8u;
+            const bool ll12 = p.M <= 24u && w.ll12_packed.valid();
+            [enc setComputePipelineState:ll12 ? pc.ll12_packed[index] : pc.bf16_packed[index]];
+            if (ll12) bind_buf(enc, w.ll12_packed, pc.dummy_buf, 2);
+            const uint64_t xoff = uint64_t(first) * p.ld_x * sizeof(uint16_t);
+            const uint64_t yoff = uint64_t(first) * p.ld_y * ((flags & kQmmFlagOutF32) ? sizeof(float) : sizeof(uint16_t));
+            bind_buf(enc, x_slice.subslice(xoff, x_slice.nbytes - xoff), pc.dummy_buf, 0);
+            bind_buf(enc, w.packed_bf16, pc.dummy_buf, 1);
+            bind_buf(enc, y_slice.subslice(yoff, y_slice.nbytes - yoff), pc.dummy_buf, 3);
+            [enc setBytes:&p length:sizeof(p) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(N / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         return;
     }
 
@@ -4113,7 +4281,10 @@ static void encode_qmm_impl(
     const bool can_mma = (K % 32u) == 0u && (N % 8u) == 0u;
     // 64x64 tiles underfill the device when projecting down to 256 columns.
     const bool narrow = N == 256u && (M <= 768u || (K == 8192u && w.quant_bits == 4u));
-    const bool use_regdirect = M > kQmmRowMajorMaxDecodeM && (M <= kQmmRegDirectMaxM || narrow) &&
+    // BF16 prefill benefits from sharing both operands in a 64x64 tile
+    // above the packed split-K crossover, even for medium prompts.
+    const bool tiled_bf16 = pc.fast_bf16 && w.quant_bits == 16u && M > 48u;
+    const bool use_regdirect = !tiled_bf16 && M > kQmmRowMajorMaxDecodeM && (M <= kQmmRegDirectMaxM || narrow) &&
                                can_mma && (w.has_swizzle() || w.quant_bits == 16u);
     const bool aligned = (p.ld_x % 8u) == 0u;
     const bool q4 = w.quant_bits == 4u && w.group_size == 64u;
@@ -4126,8 +4297,7 @@ static void encode_qmm_impl(
     const bool split_k = (M >= 5u || (M == 4u && K == 256u)) && (M <= 16u || wide) && aligned && can_mma &&
         (w.quant_bits == 16u || (q4 && K % 64u == 0u && w.has_swizzle()));
     MTLSize grid;
-    // The 4096-wide output projections prefer raw BF16 at one row.
-    const bool ll12 = w.ll12.valid() && M <= 4u && (M > 1u || K == 2048u);
+    const bool ll12 = w.ll12.valid() && M <= 4u;
     if (router) {
         [enc setComputePipelineState:pc.qmm_router_2048];
         grid = MTLSizeMake(N, M, 1);
@@ -4141,7 +4311,7 @@ static void encode_qmm_impl(
     } else if (M == 1u && p.ld_x == K) {
         [enc setComputePipelineState:pc.qmm_rowmajor_m1];
         grid = MTLSizeMake((N + 7u) / 8u, 1, 1);
-    } else if (!use_regdirect && M > kQmmRegDirectMaxM && N >= 16u && (K % 32u) == 0u) {
+    } else if (!use_regdirect && (M > kQmmRegDirectMaxM || tiled_bf16) && N >= 16u && (K % 32u) == 0u) {
         [enc setComputePipelineState:q4 ? pc.qmm_tiled_prefill_q4 :
             (w.quant_bits == 16u ? pc.qmm_tiled_prefill_bf16 : pc.qmm_tiled_prefill)];
         grid = MTLSizeMake((N + 63u) / 64u, (M + 63u) / 64u, 1);
@@ -4192,6 +4362,8 @@ static void encode_hc_pre_impl(
 
     const bool split_down = ((wm.down_bits == 4u && wm.down_gs == 64u) || wm.down_bits == 16u) &&
                             M <= kQmmRegDirectMaxM;
+    const bool bf16_down = pc.fast_bf16 && wm.down_bits == 16u &&
+                           (!has_inject || hc_w.inj.quant_bits == 16u);
     const bool tiled_down = !split_down && M >= 48u;
     if (M == 1u) {
         // Single-token decode fast path: 2 dispatches total (fused `norm + down + inj`, then register-resident `K=256` `up + mix`)!
@@ -4223,7 +4395,21 @@ static void encode_hc_pre_impl(
         [enc dispatchThreadgroups:MTLSizeMake(4, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         buffer_barrier(enc);
 
-        if (tiled_down) {
+        if (tiled_down && bf16_down) {
+            // Narrow output grids need more SIMD groups to keep the GPU busy.
+            // The injection gates occupy disjoint groups at the end of the grid.
+            const uint32_t tiles = 16u * ((M + 15u) / 16u);
+            const uint32_t gates = has_inject ? M * 4u : 0u;
+            [enc setComputePipelineState:pc.hc_down_16];
+            bind_buf(enc, sc.H_alt,       pc.dummy_buf, 0);
+            bind_buf(enc, hc_w.down.data, pc.dummy_buf, 1);
+            bind_buf(enc, hc_w.inj.data,  pc.dummy_buf, 2);
+            bind_buf(enc, sc.attn_mid,    pc.dummy_buf, 3);
+            bind_buf(enc, inj_out,        pc.dummy_buf, 4);
+            [enc setBytes:&hp length:sizeof(hp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(tiles + gates, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        } else if (tiled_down) {
             // High-M (`M = 48..4096`) `simdgroup_matrix` QMM path for both `W_down` & `W_up`!
             encode_qmm_impl(enc, pc, sc.H_alt, hc_w.down, sc.hc_lowrank_tmp, M, kQmmFlagOutF32);
             if (has_inject) {
@@ -4239,7 +4425,12 @@ static void encode_hc_pre_impl(
             [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
             // Small batches use a fused down + injection, then the regular up dispatch.
-            [enc setComputePipelineState:split_down ? pc.hc_down_split : pc.hc_down_silu_inj];
+            const bool bf16_split = split_down && bf16_down && M >= 5u;
+            if (bf16_split) {
+                [enc setComputePipelineState:pc.hc_split_4x2];
+            } else {
+                [enc setComputePipelineState:split_down ? pc.hc_down_split : pc.hc_down_silu_inj];
+            }
             bind_buf(enc, sc.H_alt,          pc.dummy_buf, 0);
             bind_buf(enc, hc_w.down.data,    pc.dummy_buf, 1);
             bind_buf(enc, hc_w.down.sb,      pc.dummy_buf, 2);
@@ -4249,15 +4440,17 @@ static void encode_hc_pre_impl(
             bind_buf(enc, inj_out,           pc.dummy_buf, 6);
             [enc setBytes:&hp length:sizeof(hp) atIndex:7];
             [enc setBytes:&wm length:sizeof(wm) atIndex:8];
-            const MTLSize grid = split_down
-                ? MTLSizeMake(has_inject ? 260u : 256u, (M + 3u) / 4u, 1)
-                : MTLSizeMake(has_inject ? 65u : 64u, (M + 7u) / 8u, 1);
+            const uint32_t rows = split_down ? 4u : 8u;
+            const uint32_t cols = bf16_split ? 2u : (split_down ? 1u : 4u);
+            const MTLSize grid = MTLSizeMake((has_inject ? 260u : 256u) / cols, (M + rows - 1u) / rows, 1);
             [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
     }
 
     buffer_barrier(enc);
-    if (fuse_hc && M >= 4u && M <= 24u) {
+    // Wide verification uses the same four-way K reduction as mix24.
+    // A second independent row tile covers the remaining rows.
+    if (fuse_hc && M >= 4u && M <= (pc.wide_verify ? 48u : 24u)) {
         const uint32_t threads = M > 16u ? 512u : 128u;
         [enc setComputePipelineState:M <= 8u ? pc.hc_mix8 : (M <= 16u ? pc.hc_mix16 : pc.hc_mix24)];
         bind_buf(enc, sc.H_alt, pc.dummy_buf, 0);
@@ -4266,7 +4459,8 @@ static void encode_hc_pre_impl(
         bind_buf(enc, mixed_out, pc.dummy_buf, 4);
         bind_buf(enc, sc.dflash_taps, pc.dummy_buf, 5);
         [enc setBytes:&hp length:sizeof(hp) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(256, M > 24u ? 2 : 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     } else if (M <= 3u) {
         [enc setComputePipelineState:pc.hc_up_m1_to_3];
         bind_buf(enc, sc.H_alt,          pc.dummy_buf, 0);
@@ -4279,6 +4473,18 @@ static void encode_hc_pre_impl(
         bind_buf(enc, sc.dflash_taps,    pc.dummy_buf, 7);
         [enc dispatchThreadgroups:MTLSizeMake(256, M, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (pc.fast_bf16 && wm.up_bits == 16u && M >= 25u && !(pc.wide_verify && M <= 48u)) {
+        const bool shared = M >= 2048u;
+        const uint32_t tiles = shared ? 128u * ((M + 63u) / 64u) : 256u * ((M + 15u) / 16u);
+        [enc setComputePipelineState:shared ? pc.hc_up_64 : pc.hc_up_16];
+        bind_buf(enc, tiled_down ? sc.attn_mid : sc.hc_lowrank_tmp, pc.dummy_buf, 0);
+        bind_buf(enc, hc_w.up.data,   pc.dummy_buf, 1);
+        bind_buf(enc, sc.H_alt,       pc.dummy_buf, 2);
+        bind_buf(enc, mixed_out,      pc.dummy_buf, 3);
+        bind_buf(enc, sc.dflash_taps, pc.dummy_buf, 4);
+        [enc setBytes:&hp length:sizeof(hp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(tiles, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(shared ? 128 : 32, 1, 1)];
     } else {
         encode_qmm_impl(enc, pc, tiled_down ? sc.attn_mid : sc.hc_lowrank_tmp, hc_w.up, sc.moe_down_tmp, M, kQmmFlagOutF32);
         buffer_barrier(enc);
@@ -4486,7 +4692,8 @@ static void encode_gdn_layer_impl(
     int32_t prefill_slot_id,
     bool in_place_mode0,
     bool use_fast_gdn_24 = false,
-    bool verify_chains = false
+    bool verify_chains = false,
+    bool verify_paths = false
 ) {
     // Select per-GDN-layer verify buffers when `mode == 1` (speculative verify) so `sf_gdn_commit`
     // has all 30 layers' `k_norm`, `v_prep`, `g`, `beta`, `qkv_raw` preserved without recompute!
@@ -4586,9 +4793,9 @@ static void encode_gdn_layer_impl(
 
     }
 
-    // Linear proposals can reuse the tiled recurrence without overwriting
-    // persistent state. Branches need ancestor-specific deltas.
-    if (is_prefill_chunk || verify_chains) {
+    // Use the same recurrence for sparse branches and linear proposals.
+    // A branch restores its own ancestors before the next update.
+    if (is_prefill_chunk || verify_chains || verify_paths) {
         SfGdnParams gp_pf{
             M,
             num_seqs,
@@ -4599,7 +4806,9 @@ static void encode_gdn_layer_impl(
             ld_z,
             is_prefill_chunk ? static_cast<uint32_t>(prefill_slot_id) : 0u
         };
-        [enc setComputePipelineState:is_prefill_chunk ? pc.gdn_prefill_chunk : pc.gdn_verify_chains];
+        [enc setComputePipelineState:is_prefill_chunk ? pc.gdn_prefill_chunk :
+                                      verify_paths ? pc.gdn_verify_paths : pc.gdn_verify_chains];
+        if (verify_paths) bind_buf(enc, meta_slice, pc.dummy_buf, 6);
         if (!is_prefill_chunk) bind_buf(enc, sc.commit_local_rows, pc.dummy_buf, 5);
         bind_buf(enc, sc.gdn_q_norm,   pc.dummy_buf, 0);
         bind_buf(enc, k_buf,           pc.dummy_buf, 1);
@@ -4842,7 +5051,7 @@ static void encode_moe_layer_impl(
 
     // For small batches avoid both indirect launches and the 8-way
     // intermediate write by reducing the experts in registers.
-    if (M <= 12u) {
+    if (M <= pc.direct_moe_rows) {
         // One threadgroup per token underutilizes the GPU at M = 1.
         static const bool split_router = getenv("SF_FUSED_ROUTER") == nullptr;
         // Instead fold top-k into up, retaining the parallel router GEMV.
@@ -4852,10 +5061,9 @@ static void encode_moe_layer_impl(
             moe_w.shared_gate_up.quant_bits == 4u && moe_w.shared_gate_up.group_size == 64u &&
             moe_w.shared_down.quant_bits == 4u && moe_w.shared_down.group_size == 64u;
         // A short hybrid draft can use the fused BF16 router for its last MTP row.
-        const bool bf16_select = pc.single_bf16 && split_router &&
+        const bool bf16_select = pc.fast_bf16 && split_router &&
             moe_w.experts_gate_up.quant_bits == 16u && moe_w.shared_gate_up.quant_bits == 16u;
-        // Beyond six rows, repeated decoding costs more than the saved reads.
-        const bool ll12 = bf16_select && M <= 6u &&
+        const bool ll12 = bf16_select &&
             moe_w.experts_gate_up.ll12_moe.valid() && moe_w.experts_gate_up.ll12_moe_side.valid() &&
             moe_w.experts_down.ll12_moe.valid() && moe_w.experts_down.ll12_moe_side.valid() &&
             moe_w.shared_gate_up.ll12_moe.valid() && moe_w.shared_gate_up.ll12_moe_side.valid() &&
@@ -4937,14 +5145,15 @@ static void encode_moe_layer_impl(
                           up.has_swizzle() && down.has_swizzle();
     const bool bf16_tiles = up.quant_bits == 16u && down.quant_bits == 16u;
 
-    // Preserve the decode reductions through M=12. At M=13..15 BF16
-    // benefits from sharing register loads across short runs of rows.
-    // Q4 is faster on the existing swizzled eight-row tiles.
-    const bool grouped = bf16_tiles && M < 16u;
-    const bool use_tiled_moe = q4_tiles || (M >= 16u && bf16_tiles);
-    const bool multi_shared = grouped || use_tiled_moe || M >= 16u;
-    // At most 8*M descriptors plus a count. Gate + up are fused and leave
-    // their [8*M,1024] arena slice free for the compact tile list.
+    // A tile gathers rows by expert so siblings can reuse its weights.
+    // Keep grouped GEMV for mixed packs with a BF16 MoE and a quantized head.
+    const bool grouped = bf16_tiles && !pc.fast_bf16 && M < 16u;
+    const bool use_tiled_moe = q4_tiles || (bf16_tiles && !grouped);
+    const bool merged = pc.fast_bf16 && bf16_tiles && M <= 16u &&
+                        moe_w.shared_gate_up.quant_bits == 16u && moe_w.shared_down.quant_bits == 16u;
+    const bool multi_shared = (grouped && M > 12u) || use_tiled_moe || M >= 16u;
+    // At most 8*M routed descriptors and ceil(M/8) shared descriptors.
+    // Fusing gate + up leaves their [8*M,1024] slice free for the list.
     const auto& tile_ids = use_tiled_moe ? sc.moe_gate_up_mid : sc.moe_csr_active_ids;
     const auto& slot_weights = use_tiled_moe ? sc.moe_topk_weights : sc.moe_csr_row_weights;
 
@@ -4953,7 +5162,8 @@ static void encode_moe_layer_impl(
     // Overlap the independent shared path with routing. The barriers
     // cover the producer/consumer pairs of both branches.
     if (multi_shared) {
-        encode_qmm_impl(enc, pc, x_slice, moe_w.shared_gate_up,     sc.proj_qkv,           M, kQmmFlagOutF32);
+        if (!merged)
+            encode_qmm_impl(enc, pc, x_slice, moe_w.shared_gate_up, sc.proj_qkv, M, kQmmFlagOutF32);
         encode_qmm_impl(enc, pc, x_slice, moe_w.shared_gate_scalar, sc.shared_gate_scalar, M, kQmmFlagOutF32);
     } else {
         [enc setComputePipelineState:pc.moe_sh_up_swiglu];
@@ -4968,12 +5178,17 @@ static void encode_moe_layer_impl(
         [enc dispatchThreadgroups:MTLSizeMake(129, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     buffer_barrier(enc);
-    [enc setComputePipelineState:grouped ? pc.moe_group_small : pc.rt_moe_topk_parallel];
+    [enc setComputePipelineState:merged ? pc.small_route : grouped ? pc.moe_group_small : pc.rt_moe_topk_parallel];
     bind_buf(enc, sc.moe_router_logits, pc.dummy_buf, 0);
     bind_buf(enc, sc.moe_topk_ids,      pc.dummy_buf, 1);
     bind_buf(enc, sc.moe_topk_weights,  pc.dummy_buf, 2);
     [enc setBytes:&mp_router length:sizeof(mp_router) atIndex:3];
-    if (grouped) {
+    if (merged || grouped) {
+        if (merged) {
+            bind_buf(enc, sc.moe_csr_expert_ids, pc.dummy_buf, 6);
+            bind_buf(enc, sc.shared_gate_scalar, pc.dummy_buf, 7);
+            bind_buf(enc, sc.hc_lowrank_tmp, pc.dummy_buf, 8);
+        }
         bind_buf(enc, sc.moe_gate_up_mid, pc.dummy_buf, 4);
         bind_buf(enc, sc.moe_indirect_args, pc.dummy_buf, 5);
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
@@ -4981,7 +5196,7 @@ static void encode_moe_layer_impl(
         [enc dispatchThreadgroups:MTLSizeMake((M + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    if (multi_shared) {
+    if (multi_shared && !merged) {
         uint32_t sw_cfg[2] = {M, static_cast<uint32_t>(kSharedInterSize)};
         [enc setComputePipelineState:pc.rt_sh_swiglu_scale];
         bind_buf(enc, sc.proj_qkv,           pc.dummy_buf, 0);
@@ -4994,6 +5209,18 @@ static void encode_moe_layer_impl(
     }
     buffer_barrier(enc);
     auto combine = [&](const uint32_t* panel) {
+        if (!multi_shared) {
+            [enc setComputePipelineState:pc.moe_shared_expert];
+            bind_buf(enc, sc.shared_swiglu_mid,   pc.dummy_buf, 0);
+            bind_buf(enc, sc.shared_gate_scalar,  pc.dummy_buf, 1);
+            bind_buf(enc, moe_w.shared_down.data, pc.dummy_buf, 2);
+            bind_buf(enc, moe_w.shared_down.sb,   pc.dummy_buf, 3);
+            bind_buf(enc, sc.moe_down_tmp,        pc.dummy_buf, 4);
+            bind_buf(enc, out_slice,              pc.dummy_buf, 5);
+            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(512, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         [enc setComputePipelineState:pc.rt_sh_routed_combine];
         bind_buf(enc, sc.proj_qkv,       pc.dummy_buf, 0);
         bind_buf(enc, sc.hc_lowrank_tmp, pc.dummy_buf, 1);
@@ -5002,12 +5229,41 @@ static void encode_moe_layer_impl(
         [enc setBytes:panel length:2 * sizeof(uint32_t) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(panel[1] / 512u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     };
-    if (grouped) {
-        // For single-stream verification use the exact group count produced
-        // by the router. The two indirect grids occupy 16 bytes each.
+    if (merged) {
         auto project = [&](bool is_up) {
             const auto& w = is_up ? up : down;
-            const bool ll12 = pc.single_bf16 && w.ll12_moe.valid() && w.ll12_moe_side.valid();
+            const auto& shared = is_up ? moe_w.shared_gate_up : moe_w.shared_down;
+            const bool ll12 = w.ll12_moe_wide.valid() && w.ll12_moe_wide_side.valid() &&
+                shared.ll12_moe_wide.valid() && shared.ll12_moe_wide_side.valid();
+            [enc setComputePipelineState:is_up ? pc.shared_up[ll12] : pc.shared_down[ll12]];
+            bind_buf(enc, is_up ? x_slice : sc.moe_swiglu_mid, pc.dummy_buf, 0);
+            bind_buf(enc, ll12 ? w.ll12_moe_wide : w.data, pc.dummy_buf, 1);
+            bind_buf(enc, ll12 ? w.ll12_moe_wide_side : w.sb, pc.dummy_buf, 2);
+            bind_buf(enc, tile_ids, pc.dummy_buf, 3);
+            bind_buf(enc, sc.moe_csr_expert_ids, pc.dummy_buf, 4);
+            bind_buf(enc, sc.moe_topk_weights, pc.dummy_buf, 5);
+            bind_buf(enc, is_up ? sc.moe_swiglu_mid : sc.moe_down_tmp, pc.dummy_buf, 6);
+            bind_buf(enc, ll12 ? shared.ll12_moe_wide : shared.data, pc.dummy_buf, 7);
+            bind_buf(enc, ll12 ? shared.ll12_moe_wide_side : shared.sb, pc.dummy_buf, 8);
+            bind_buf(enc, sc.shared_swiglu_mid, pc.dummy_buf, 9);
+            bind_buf(enc, sc.proj_qkv, pc.dummy_buf, 10);
+            [enc dispatchThreadgroupsWithIndirectBuffer:sc.moe_indirect_args.buffer
+                indirectBufferOffset:sc.moe_indirect_args.offset + (is_up ? 0u : 16u)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+        project(true);
+        buffer_barrier(enc);
+        project(false);
+        buffer_barrier(enc);
+        const uint32_t panel[2] = {0u, 2048u};
+        combine(panel);
+        return;
+    }
+    if (grouped) {
+        // The router writes two 16-byte indirect grids with the exact group count.
+        auto project = [&](bool is_up) {
+            const auto& w = is_up ? up : down;
+            const bool ll12 = pc.fast_bf16 && w.ll12_moe.valid() && w.ll12_moe_side.valid();
             [enc setComputePipelineState:ll12 ? (is_up ? pc.moe_group_up_ll12 : pc.moe_group_down_ll12)
                                               : (is_up ? pc.moe_group_up_bf16 : pc.moe_group_down_bf16)];
             bind_buf(enc, is_up ? x_slice : sc.moe_swiglu_mid, pc.dummy_buf, 0);
@@ -5016,7 +5272,7 @@ static void encode_moe_layer_impl(
             bind_buf(enc, sc.moe_gate_up_mid, pc.dummy_buf, 2);
             bind_buf(enc, is_up ? sc.moe_swiglu_mid : sc.moe_down_tmp, pc.dummy_buf, 3);
             if (!is_up) bind_buf(enc, sc.moe_topk_weights, pc.dummy_buf, 4);
-            if (pc.single_bf16) {
+            if (pc.fast_bf16) {
                 [enc dispatchThreadgroupsWithIndirectBuffer:sc.moe_indirect_args.buffer
                     indirectBufferOffset:sc.moe_indirect_args.offset + (is_up ? 0u : 16u)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -5026,7 +5282,7 @@ static void encode_moe_layer_impl(
             }
         };
         project(true);
-        encode_qmm_impl(enc, pc, sc.shared_swiglu_mid, moe_w.shared_down, sc.proj_qkv, M);
+        if (multi_shared) encode_qmm_impl(enc, pc, sc.shared_swiglu_mid, moe_w.shared_down, sc.proj_qkv, M);
         buffer_barrier(enc);
         project(false);
         buffer_barrier(enc);
@@ -5048,17 +5304,21 @@ static void encode_moe_layer_impl(
     // Limit live routed output to 32 MiB at M=4096. Consume each panel
     // before recycling it, retaining deterministic FP32 summation order.
     const uint32_t panel_cols = (use_tiled_moe && M >= 2048u) ? 512u : 2048u;
-    if (use_tiled_moe) [enc setBytes:&panel_cols length:sizeof(panel_cols) atIndex:9];
+    // Use 16-row register gathers for medium BF16 prefill. Keep the
+    // original 8/32-row crossover for Q4 and mixed packs.
+    const bool reg16 = pc.fast_bf16 && bf16_tiles && M >= 512u && M <= 2048u;
+    const uint32_t shape[2] = {panel_cols, M < 512u ? 8u : reg16 ? 16u : 32u};
+    if (use_tiled_moe) [enc setBytes:shape length:sizeof(shape) atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     if (multi_shared) {
         encode_qmm_impl(enc, pc, sc.shared_swiglu_mid, moe_w.shared_down, sc.proj_qkv, M);
     }
 
     buffer_barrier(enc);
-    const bool ll12_wide = pc.single_bf16 && bf16_tiles && M >= 16u && M <= 48u &&
+    const bool ll12_wide = pc.fast_bf16 && bf16_tiles && M < 512u &&
         up.ll12_moe_wide.valid() && up.ll12_moe_wide_side.valid() &&
         down.ll12_moe_wide.valid() && down.ll12_moe_wide_side.valid();
-    [enc setComputePipelineState:ll12_wide ? pc.rt_moe_up_ll12 :
+    [enc setComputePipelineState:reg16 ? pc.rt_moe_up_tiled16 : ll12_wide ? pc.rt_moe_up_ll12 :
         use_tiled_moe ? (M < 512u ? pc.rt_moe_up_tiled8 : pc.rt_moe_up_tiled32) : pc.moe_up_swiglu];
     bind_buf(enc, x_slice, pc.dummy_buf, 0);
     bind_buf(enc, ll12_wide ? up.ll12_moe_wide : up.data, pc.dummy_buf, 1);
@@ -5076,7 +5336,7 @@ static void encode_moe_layer_impl(
 
     for (uint32_t base_col = 0; base_col < 2048u; base_col += panel_cols) {
         buffer_barrier(enc);
-        [enc setComputePipelineState:ll12_wide ? pc.rt_moe_down_ll12 :
+        [enc setComputePipelineState:reg16 ? pc.rt_moe_down_tiled16 : ll12_wide ? pc.rt_moe_down_ll12 :
             use_tiled_moe ? (M < 512u ? pc.rt_moe_down_tiled8 : pc.rt_moe_down_tiled32) : pc.moe_down_accum];
         bind_buf(enc, sc.moe_swiglu_mid,       pc.dummy_buf, 0);
         bind_buf(enc, ll12_wide ? down.ll12_moe_wide : down.data, pc.dummy_buf, 1);
@@ -5095,19 +5355,7 @@ static void encode_moe_layer_impl(
                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         buffer_barrier(enc);
-        if (multi_shared) {
-            combine(panel);
-        } else {
-            [enc setComputePipelineState:pc.moe_shared_expert];
-            bind_buf(enc, sc.shared_swiglu_mid,   pc.dummy_buf, 0);
-            bind_buf(enc, sc.shared_gate_scalar,  pc.dummy_buf, 1);
-            bind_buf(enc, moe_w.shared_down.data, pc.dummy_buf, 2);
-            bind_buf(enc, moe_w.shared_down.sb,   pc.dummy_buf, 3);
-            bind_buf(enc, sc.moe_down_tmp,        pc.dummy_buf, 4);
-            bind_buf(enc, out_slice,              pc.dummy_buf, 5);
-            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(512, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        }
+        combine(panel);
     }
 }
 
@@ -5171,7 +5419,7 @@ static void encode_lm_head_impl(
     uint32_t num_blocks;
     constexpr uint32_t blocks = kVocabSize / 64;
     static_assert(kVocabSize % 64 == 0);
-    if (pc.single_bf16 && M <= 12u && (M <= 4u || lm_w.packed_bf16.valid()) &&
+    if (pc.fast_bf16 && M <= 12u && (M <= 4u || lm_w.packed_bf16.valid()) &&
         uint64_t(blocks) * M * sizeof(float) <= sc.greedy_stage1_vals.nbytes) {
         num_blocks = blocks;
         const unsigned index = M <= 4u ? M - 1u : (M <= 8u ? 4u : 5u);
@@ -5517,7 +5765,10 @@ bool SfRuntime::run_prefill_chunk(
         const int32_t page = kKvPageTokens;
         const int32_t first_snapshot = cacheable && slot.prompt_len >= 128
             ? (slot.prompt_len - 32) / page * page : slot.prompt_len;
-        const int32_t df_tail_min_pos = std::max<int32_t>(0, first_snapshot - kDFlashMaxContextRing);
+        // A single chunk can span the nominal checkpoint when the scheduler
+        // skips a document split. Only append rows still visible at its end,
+        // otherwise two threadgroups can race on (seq_pos & 2047).
+        const int32_t df_tail_min_pos = std::max(0, std::max(first_snapshot, end_pos) - kDFlashMaxContextRing);
         int32_t df_keep_first = chunk_len;
         if (capture_df && end_pos > df_tail_min_pos) {
             df_keep_first = std::max<int32_t>(0, df_tail_min_pos - start_pos);
@@ -5563,6 +5814,8 @@ bool SfRuntime::run_prefill_chunk(
         encode_embed_lookup_impl(enc, pc, sc.token_ids, weights_.embed_tokens, sc.H_main, M, static_cast<uint32_t>(kHcHiddenSize));
 
         // 2. 40 Backbone Decoder Layers (`0 .. 39`)
+        // The PLE layer and the final-token readout consume the updated residual directly.
+        const bool fuse_hc = pc.fast_bf16 && M > 1u;
         const bool use_single_m1_fast = (M == 1u);
         for (int l = 0; l < kNumLayers; ++l) {
             const auto& lw = weights_.layers[static_cast<size_t>(l)];
@@ -5579,7 +5832,7 @@ bool SfRuntime::run_prefill_chunk(
             buffer_barrier(enc);
             const uint32_t attn_tap = df_n_ctx > 0u
                 ? static_cast<uint32_t>(dflash_tap_ordinal(l - 1)) : 0xFFFFFFFFu;
-            encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.attn_hc, sc.x_mixed, sc.hc_inj_w, M, true, attn_tap);
+            encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.attn_hc, sc.x_mixed, sc.hc_inj_w, M, true, attn_tap, fuse_hc, fuse_hc && l > kPleLayerIdx);
             if (lw.is_full_attn) {
                 buffer_barrier(enc);
                 encode_qsa_layer_impl(
@@ -5594,16 +5847,20 @@ bool SfRuntime::run_prefill_chunk(
                     /*in_place_mode0=*/use_single_m1_fast
                 );
             }
-            buffer_barrier(enc);
-            encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M, 0xFFFFFFFFu);
+            if (!fuse_hc) {
+                buffer_barrier(enc);
+                encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M, 0xFFFFFFFFu);
+            }
 
             // Sparse MoE + Shared Expert Sublayer
             buffer_barrier(enc);
-            encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.mlp_hc, sc.x_mixed, sc.hc_inj_w, M, true);
+            encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.mlp_hc, sc.x_mixed, sc.hc_inj_w, M, true, 0xFFFFFFFFu, fuse_hc, fuse_hc);
             buffer_barrier(enc);
             encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, lw.moe, sc.branch_out, M);
-            buffer_barrier(enc);
-            encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M);
+            if (!fuse_hc || l + 1 == kPleLayerIdx || l + 1 == kNumLayers) {
+                buffer_barrier(enc);
+                encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M);
+            }
         }
 
         // 3. Project & write DFlash2 sliding-2048 context KV for prompt tail tokens
@@ -5663,21 +5920,23 @@ bool SfRuntime::run_prefill_chunk(
             const bool has_bridge = (start_pos > 0 && prev_h8192.size() == kHcHiddenSize);
             const uint32_t mtp_m  = (has_bridge ? 1u : 0u) + ((M > 1u) ? (M - 1u) : 0u);
             if (mtp_m > 0u && mtp_m <= sc.max_m) {
-                // Stage `[prev_h8192, H_main[0..M-2]]` into `sc.ple_tmp2_8192` (free after prefill!)
-                uint16_t* h_mtp_in   = sc.ple_tmp2_8192.as<uint16_t>();
+                // MTP reads the final target residuals in place. Only the
+                // previous chunk's boundary row needs to be staged.
+                const bool direct = is_full_bf16();
+                const auto& h_mtp_in = direct ? (has_bridge ? sc.H_with_bridge : sc.H_main) : sc.ple_tmp2_8192;
                 int32_t*  nxt_ids    = sc.next_token_ids.as<int32_t>();
                 SfTokenRowMeta* mmeta = sc.row_meta.as<SfTokenRowMeta>();
 
                 uint32_t cursor = 0u;
                 if (has_bridge) {
-                    std::memcpy(h_mtp_in, prev_h8192.data(), kHcHiddenSize * sizeof(uint16_t));
+                    std::memcpy(h_mtp_in.host_ptr, prev_h8192.data(), kHcHiddenSize * sizeof(uint16_t));
                     nxt_ids[0] = chunk_tokens[0];
                     mmeta[0]   = SfTokenRowMeta{slot.slot_id, start_pos - 1, -1, 0, 0, 0u, 0u, 0x1u};
                     cursor     = 1u;
                 }
                 if (M > 1u) {
-                    std::memcpy(
-                        h_mtp_in + static_cast<size_t>(cursor) * kHcHiddenSize,
+                    if (!direct) std::memcpy(
+                        h_mtp_in.as<uint16_t>() + static_cast<size_t>(cursor) * kHcHiddenSize,
                         sc.H_main.as<uint16_t>(),
                         static_cast<size_t>(M - 1u) * kHcHiddenSize * sizeof(uint16_t)
                     );
@@ -5696,7 +5955,7 @@ bool SfRuntime::run_prefill_chunk(
                 id<MTLComputeCommandEncoder> menc = [mcb computeCommandEncoder];
                 encode_mtp_forward_impl(
                     menc, pc, sc, sb, weights_,
-                    sc.ple_tmp2_8192, sc.next_token_ids, sc.row_meta,
+                    h_mtp_in, sc.next_token_ids, sc.row_meta,
                     mtp_m, start_pos + static_cast<int32_t>(M) - 2,
                     /*is_prefill_chunk=*/(mtp_m >= 32u),
                     /*compute_last_row_greedy=*/false
@@ -5740,11 +5999,9 @@ bool SfRuntime::run_verify_forward(
 
         auto& sc = ctx_.scratch();
         auto& sb = ctx_.state_buffers();
-        // Scope the wider projections to target verification. Prefill tails,
-        // MTP and DFlash continue to use the original dispatch table.
+        // Verification and prefill have different split-K crossovers.
         auto pc = *pso_cache_;
         pc.wide_verify = true;
-        pc.single_bf16 = tasks.size() == 1 && is_full_bf16() && weights_.lm_head.quant_bits == 16u;
 
         int32_t*          tok_dst     = sc.token_ids.as<int32_t>();
         SfTokenRowMeta*   meta_dst    = sc.row_meta.as<SfTokenRowMeta>();
@@ -5843,9 +6100,14 @@ bool SfRuntime::run_verify_forward(
             }
         }
 
-        // Small batches have few independent dispatches. Above 12 rows the
-        // shared expert path can overlap routing on a concurrent encoder.
-        id<MTLComputeCommandEncoder> enc = total_M <= 12u
+        // Unrelated roots reuse fewer experts than siblings in a tree.
+        // Direct BF16 dispatch wins through eight rows for in-place batches.
+        // Keep the four-row crossover for speculative verification.
+        if (pc.fast_bf16 && all_inplace_mode0 && max_slot_m == 1u)
+            pc.direct_moe_rows = 8u;
+
+        // The tiled path overlaps independent shared and routed projections.
+        id<MTLComputeCommandEncoder> enc = total_M <= pc.direct_moe_rows
             ? [cb computeCommandEncoder]
             : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (enc == nil) {
@@ -5859,7 +6121,7 @@ bool SfRuntime::run_verify_forward(
         encode_embed_lookup_impl(enc, pc, sc.token_ids, weights_.embed_tokens, sc.H_main, total_M, static_cast<uint32_t>(kHcHiddenSize));
 
         // Carry the residual into the next norm except across PLE, which reads H_main.
-        const bool fuse_hc = pc.single_bf16 && total_M >= 2u && total_M <= 48u;
+        const bool fuse_hc = pc.fast_bf16 && total_M >= 2u && total_M <= 48u;
         // 2. 40 Backbone Layers (`0 .. 39`) in ONE Single ComputeCommandEncoder!
         if (total_M == 1u) {
             // Ultra-tight `M == 1` fused HC + 3-static-dispatch Zero-Indirect MoE loop (`-78` HC dispatches + `-80` indirect stalls!)
@@ -5970,7 +6232,8 @@ bool SfRuntime::run_verify_forward(
                         total_M, num_seqs, /*is_prefill_chunk=*/false, -1,
                         /*in_place_mode0=*/all_inplace_mode0,
                         /*use_fast_gdn_24=*/(max_slot_m <= 24u),
-                        all_chains && !all_inplace_mode0
+                        all_chains && !all_inplace_mode0,
+                        !all_chains && !all_inplace_mode0 && max_seq_pos >= kQsaDenseBypassMaxTokens
                     );
                 }
                 if (!fuse_hc) {
@@ -6133,11 +6396,72 @@ static uint32_t stage_mtp_rows(const SfSlotCommitTask& ct, const SfScratchArena&
     return mtp_m;
 }
 
+static void read_dflash_draft(const SfScratchArena& sc, uint32_t b, uint32_t D, uint32_t K,
+                              bool tree, SfSlotDraftProposal& draft) {
+    draft.clear();
+    draft.valid = true;
+    draft.source = spec::kDraftDFlash2;
+    const auto* ids = sc.dflash_top16_ids.as<int32_t>() + b * D * K;
+    const auto* prob = sc.dflash_sel_scores.as<float>() + b * D * K * K;
+    int rank = 0;
+    float survival = 1.f;
+    for (uint32_t p = 0; p < D; ++p) {
+        const float* q = prob + p * K * K + rank * K;
+        rank = int(std::max_element(q, q + K) - q);
+        draft.primary_chain.push_back(ids[p * K + rank]);
+        draft.survival_probs[p] = (survival *= q[rank]);
+    }
+    if (!tree) return;
+
+    // Expected accepted length is the sum of prefix masses. A child
+    // cannot exceed its parent, so best-first expansion is optimal
+    // for every node budget under the estimated conditionals.
+    struct Edge { int parent; uint32_t depth, rank; float mass; };
+    auto lower = [](const Edge& a, const Edge& b) { return a.mass < b.mass; };
+    std::vector<Edge> heap;
+    heap.reserve(K * 16);
+    Edge node{0, 0, 0, 1.f};
+    for (int i = 0; i < 15; ++i) {
+        if (node.depth < D) {
+            const auto* q = prob + node.depth * K * K + node.rank * K;
+            for (unsigned r = 0; r < K; ++r) {
+                heap.push_back({i, node.depth + 1, r, node.mass * q[r]});
+                std::push_heap(heap.begin(), heap.end(), lower);
+            }
+        }
+        std::pop_heap(heap.begin(), heap.end(), lower);
+        node = heap.back();
+        heap.pop_back();
+        draft.ranked.push_back({node.parent, ids[(node.depth - 1) * K + node.rank], node.mass});
+    }
+}
+
+bool SfRuntime::finish_draft(SfPendingDraft& pending, SfSlotDraftProposal* out_draft,
+                             double* out_gpu_ms, std::string* out_err) {
+    @autoreleasepool {
+        const auto ticket = std::exchange(pending.ticket, 0);
+        id<MTLCommandBuffer> cb = pending.command;
+        pending.command = nil;
+        if (!ctx_.wait_ticket(ticket, cb, nullptr, out_err)) return false;
+        if (out_gpu_ms) {
+            const double gpu = cb.GPUEndTime - cb.GPUStartTime;
+            // The event can signal before Metal publishes GPU timestamps.
+            // Include time spent outside the engine when measuring this fallback.
+            *out_gpu_ms = gpu > 0.0 ? gpu * 1000.0 : std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - pending.submitted).count();
+        }
+        if (pending.positions && out_draft)
+            read_dflash_draft(ctx_.scratch(), 0, pending.positions, pending.candidates, pending.tree, *out_draft);
+        return true;
+    }
+}
+
 bool SfRuntime::commit_and_draft_batch(
     const std::vector<SfSlotCommitTask>& commits,
     std::vector<SfSlotDraftProposal>* out_drafts,
     double* out_gpu_ms,
-    std::string* out_err
+    std::string* out_err,
+    SfPendingDraft* pending
 ) {
     @autoreleasepool {
         if (out_gpu_ms) *out_gpu_ms = 0.0;
@@ -6437,7 +6761,7 @@ bool SfRuntime::commit_and_draft_batch(
             // completed before interleaving independent scratch allocations.
             const bool parallel = mtp_rows > 0 && mtp_rows <= 3 && L == 8;
             auto mtp_pc = pc;
-            mtp_pc.single_bf16 = parallel;
+            mtp_pc.fast_bf16 = parallel || pc.fast_bf16;
             auto mtp_stage = [&](MtpStage stage) {
                 encode_mtp_forward_impl(enc, mtp_pc, sc, sb, weights_, sc.mtp_commit_h, sc.next_token_ids,
                                         sc.row_meta, mtp_rows, mtp_pos, false, false, &root, stage);
@@ -6627,9 +6951,8 @@ bool SfRuntime::commit_and_draft_batch(
 
             // Consecutive slots with equal vocabulary coverage share a projection.
             // The serial encoder permits reuse of logits after each extraction.
-            static const bool full_head = std::getenv("SF_DFLASH_FULL_HEAD") != nullptr;
             auto compact_slot = [&](uint32_t b) {
-                return !full_head && spec::draft_head_covers_recent(commits[dflash_draft_indices[b]].slot->tokens);
+                return spec::use_compact_draft_head(commits[dflash_draft_indices[b]].slot->tokens);
             };
             for (uint32_t b = 0; b < B_df;) {
                 const bool compact = compact_slot(b);
@@ -6702,49 +7025,29 @@ bool SfRuntime::commit_and_draft_batch(
 
         [enc endEncoding];
 
+        // Pure MTP mode uses another command buffer below. Only hand off
+        // single-stream work that has no remaining host-side dependencies.
+        if (pending && single && mtp_draft_indices.empty()) {
+            pending->command = cb;
+            pending->slot_id = commits.front().slot->slot_id;
+            pending->positions = B_df ? D : 0;
+            pending->candidates = K;
+            pending->tree = commits.front().draft_mode == SF_SPEC_DFLASH2_TREE;
+            pending->submitted = std::chrono::steady_clock::now();
+            pending->ticket = ctx_.commit_and_signal(cb);
+            return pending->ticket != 0;
+        }
+
         double total_ms = 0.0;
         if (!ctx_.submit_and_wait(cb, &total_ms, out_err)) {
             return false;
         }
 
-        if (B_df && out_drafts) {
+        if (out_drafts) {
             for (uint32_t b = 0; b < B_df; ++b) {
-                auto& draft = (*out_drafts)[dflash_draft_indices[b]];
-                draft.valid = true;
-                draft.source = spec::kDraftDFlash2;
-                const auto* ids = sc.dflash_top16_ids.as<int32_t>() + b * D * K;
-                const auto* prob = sc.dflash_sel_scores.as<float>() + b * D * K * K;
-                int rank = 0;
-                float survival = 1.f;
-                for (uint32_t p = 0; p < D; ++p) {
-                    const float* q = prob + p * K * K + rank * K;
-                    rank = int(std::max_element(q, q + K) - q);
-                    draft.primary_chain.push_back(ids[p * K + rank]);
-                    draft.survival_probs[p] = (survival *= q[rank]);
-                }
-                if (commits[dflash_draft_indices[b]].draft_mode != SF_SPEC_DFLASH2_TREE || B_df > 2) continue;
-
-                // Expected accepted length is the sum of prefix masses. A child
-                // cannot exceed its parent, so best-first expansion is optimal
-                // for every node budget under the estimated conditionals.
-                struct Edge { int parent; uint32_t depth, rank; float mass; };
-                auto lower = [](const Edge& a, const Edge& b) { return a.mass < b.mass; };
-                std::vector<Edge> heap;
-                heap.reserve(K * 16);
-                Edge node{0, 0, 0, 1.f};
-                for (int i = 0; i < 15; ++i) {
-                    if (node.depth < D) {
-                        const auto* q = prob + node.depth * K * K + node.rank * K;
-                        for (unsigned r = 0; r < K; ++r) {
-                            heap.push_back({i, node.depth + 1, r, node.mass * q[r]});
-                            std::push_heap(heap.begin(), heap.end(), lower);
-                        }
-                    }
-                    std::pop_heap(heap.begin(), heap.end(), lower);
-                    node = heap.back();
-                    heap.pop_back();
-                    draft.ranked.push_back({node.parent, ids[(node.depth - 1) * K + node.rank], node.mass});
-                }
+                const size_t i = dflash_draft_indices[b];
+                const bool tree = commits[i].draft_mode == SF_SPEC_DFLASH2_TREE && B_df <= 2;
+                read_dflash_draft(sc, b, D, K, tree, (*out_drafts)[i]);
             }
         }
 

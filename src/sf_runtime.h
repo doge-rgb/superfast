@@ -14,6 +14,7 @@
 #include "pack/sf_mmap_loader.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -218,6 +219,21 @@ struct SfSlotCommitTask {
     std::vector<std::pair<int32_t, int32_t>> anchor_cow;
 };
 
+// One outstanding single-stream commit may own the shared scratch arena.
+// Never retain verify plans or commit tasks beyond encoding.
+#ifdef __OBJC__
+struct SfPendingDraft {
+    id<MTLCommandBuffer> command = nil;
+    uint64_t ticket = 0;
+    int32_t slot_id = -1;
+    uint32_t positions = 0, candidates = 0;
+    bool tree = false;
+    std::chrono::steady_clock::time_point submitted;
+};
+#else
+struct SfPendingDraft;
+#endif
+
 class SfRuntime {
 public:
     SfRuntime();
@@ -285,7 +301,16 @@ public:
         const std::vector<SfSlotCommitTask>& commits,
         std::vector<SfSlotDraftProposal>* out_drafts,
         double* out_gpu_ms = nullptr,
-        std::string* out_err = nullptr
+        std::string* out_err = nullptr,
+        SfPendingDraft* pending = nullptr
+    );
+
+    // Call before reusing scratch, pages or slot state if pending.ticket != 0.
+    bool finish_draft(
+        SfPendingDraft& pending,
+        SfSlotDraftProposal* out_draft,
+        double* out_gpu_ms,
+        std::string* out_err
     );
 
     // Standalone DFlash2 / MTP draft pass right after prefill completion for a slot
@@ -307,9 +332,11 @@ public:
         const uint16_t* last_x_mixed = nullptr
     );
 
+    enum class Restore { All, Draft, Target };
     void restore_recurrent_snapshot(
         sf::state::SfSlotState& slot,
-        const std::shared_ptr<const sf::state::SfRecurrentSnapshot>& snap
+        const std::shared_ptr<const sf::state::SfRecurrentSnapshot>& snap,
+        Restore portion = Restore::All
     );
 
     bool sample_cached_prompt(

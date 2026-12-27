@@ -1571,7 +1571,7 @@ void run_qsa_tests(KernelPipelines& kp) {
         id<MTLBuffer> bt_meta = kp.alloc_buf(t_meta.size() * sizeof(SfTokenRowMeta), t_meta.data());
         id<MTLBuffer> bt_qo   = kp.alloc_buf(M_tree * 4096 * 2);
         id<MTLBuffer> bt_qgo  = kp.alloc_buf(M_tree * 4096 * 2);
-        id<MTLBuffer> bt_qio  = kp.alloc_buf(M_tree * 512 * 2);
+        id<MTLBuffer> bt_qio  = kp.alloc_buf(M_tree * 640 * 2);
         id<MTLBuffer> bt_out  = kp.alloc_buf(M_tree * 4096 * 2);
 
         qp.M = M_tree;

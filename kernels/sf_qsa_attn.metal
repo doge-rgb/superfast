@@ -53,7 +53,7 @@
 //      [[buffer(9)]]  const device int32_t*        page_table    [max_slots, page_table_stride]
 //      [[buffer(10)]] device bfloat*               q_out         [M, 16, 256]
 //      [[buffer(11)]] device bfloat*               q_gate_out    [M, 4096]
-//      [[buffer(12)]] device bfloat*               q_idx_out     [M, 4, 128]
+//      [[buffer(12)]] device bfloat*               q_idx_out     [M, 4, 128] + [M, 128] branch summaries
 //      [[buffer(13)]] device bfloat*               k_pool        [total_pages, qsa_layers, 64, 2, 256]
 //      [[buffer(14)]] device bfloat*               v_pool        [total_pages, qsa_layers, 64, 2, 256]
 //      [[buffer(15)]] device bfloat*               idx_raw_pool  [total_pages, qsa_layers, 64, 128]
@@ -68,7 +68,7 @@
 //    Selects exact top-512 blocks (ascending block_id tie-break) via streaming bitonic merge in
 //    SRAM (0 DRAM scratch!) and outputs ascending-sorted `selected_blocks [M, 512]`!
 //      Grid:        threadgroups = (M, 1, 1), threads_per_threadgroup = (512, 1, 1)
-//      [[buffer(0)]]  const device bfloat*         q_idx_in        [M, 4, 128]
+//      [[buffer(0)]]  const device bfloat*         q_idx_in        [M, 4, 128] + [M, 128] branch summaries
 //      [[buffer(1)]]  const device bfloat*         idx_blk_pool    [total_pages, qsa_layers, 16, 128]
 //      [[buffer(2)]]  const device SfTokenRowMeta* row_meta        [M]
 //      [[buffer(3)]]  const device int32_t*        page_table      [max_slots, page_table_stride]
@@ -172,9 +172,15 @@ SF_INLINE uint sf_qsa_highest_bit(uint lo, uint hi) {
     return (hi != 0u) ? (63u - clz(hi)) : (31u - clz(lo));
 }
 
-SF_INLINE bool sf_qsa_test_tree_bit(uint lo, uint hi, uint bit_idx) {
-    return (bit_idx < 32u) ? (((lo >> bit_idx) & 1u) != 0u)
-                           : (((hi >> (bit_idx - 32u)) & 1u) != 0u);
+// Parent rows precede children. The d-th set bit is the row at depth d
+// on this path, including the root at depth zero and the query itself.
+SF_INLINE uint sf_qsa_path_row(uint lo, uint hi, uint depth) {
+    const uint low_count = popcount(lo);
+    const bool high = depth >= low_count;
+    uint bits = high ? hi : lo;
+    const uint skip = high ? depth - low_count : depth;
+    for (uint i = 0; i < skip; ++i) bits &= bits - 1u;
+    return (high ? 32u : 0u) + ctz(bits);
 }
 
 SF_INLINE bool sf_qsa_is_linear_mask(uint lo, uint hi, uint local_idx) {
@@ -443,11 +449,16 @@ kernel void sf_qsa_prep_kv_idx(
     const bfloat k3_bf = idx_qk_raw[ulong(m) * ld_idx + 512ul + ulong(tid)];
     idx_raw_pool[sf_qsa_idx_raw_offset(uint(phys_pg), params.layer_ord, tok_in_page, num_layers, page_tokens) + tid] = k3_bf;
 
-    // Summarize completed 4-token block `[4*b .. 4*b+3]` when non-branching & `(seq_pos & 3) == 3`.
-    // Note: since `page_tokens = 64` is divisible by 4, all 4 tokens `4*b..4*b+3` reside in `phys_pg`!
-    // To avoid ANY cross-threadgroup write race within the current batch, tokens from the current
-    // batch are read directly from read-only `idx_qk_raw`, while prior-step tokens come from `idx_raw_pool`!
-    if (!is_branch && ((uint(meta.seq_pos) & 3u) == 3u)) {
+    // Siblings can close the same logical four-token block with different
+    // keys. Keep branch summaries private to the row that completed them.
+    // Read ancestors from the projection and pre-step keys from the logical
+    // page, which can differ from the physical page of this tree node.
+    if ((uint(meta.seq_pos) & 3u) == 3u) {
+        const uint tip = uint(meta.seq_pos) % page_tokens;
+        const int32_t pg = is_branch
+            ? page_table[ulong(uint(meta.slot_id)) * pt_stride + uint(meta.seq_pos) / page_tokens]
+            : phys_pg;
+        if (pg < 0) return;
         const uint blk_id      = uint(meta.seq_pos) >> 2;
         const uint blk_in_page = blk_id % blks_per_pg;
 
@@ -458,13 +469,13 @@ kernel void sf_qsa_prep_kv_idx(
         if (contig_prefill) {
             k2_bf = (m >= 1u && row_meta[m - 1u].slot_id == meta.slot_id)
                 ? idx_qk_raw[ulong(m - 1u) * ld_idx + 512ul + ulong(tid)]
-                : idx_raw_pool[sf_qsa_idx_raw_offset(uint(phys_pg), params.layer_ord, tok_in_page - 1u, num_layers, page_tokens) + tid];
+                : idx_raw_pool[sf_qsa_idx_raw_offset(uint(pg), params.layer_ord, tip - 1u, num_layers, page_tokens) + tid];
             k1_bf = (m >= 2u && row_meta[m - 2u].slot_id == meta.slot_id)
                 ? idx_qk_raw[ulong(m - 2u) * ld_idx + 512ul + ulong(tid)]
-                : idx_raw_pool[sf_qsa_idx_raw_offset(uint(phys_pg), params.layer_ord, tok_in_page - 2u, num_layers, page_tokens) + tid];
+                : idx_raw_pool[sf_qsa_idx_raw_offset(uint(pg), params.layer_ord, tip - 2u, num_layers, page_tokens) + tid];
             k0_bf = (m >= 3u && row_meta[m - 3u].slot_id == meta.slot_id)
                 ? idx_qk_raw[ulong(m - 3u) * ld_idx + 512ul + ulong(tid)]
-                : idx_raw_pool[sf_qsa_idx_raw_offset(uint(phys_pg), params.layer_ord, tok_in_page - 3u, num_layers, page_tokens) + tid];
+                : idx_raw_pool[sf_qsa_idx_raw_offset(uint(pg), params.layer_ord, tip - 3u, num_layers, page_tokens) + tid];
         } else {
             const int p1 = meta.parent_row;
             if (p1 >= 0) {
@@ -476,16 +487,16 @@ kernel void sf_qsa_prep_kv_idx(
                     if (p3 >= 0) {
                         k0_bf = idx_qk_raw[ulong(uint(p3)) * ld_idx + 512ul + ulong(tid)];
                     } else {
-                        k0_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(phys_pg), params.layer_ord, tok_in_page - 3u, num_layers, page_tokens) + tid];
+                        k0_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(pg), params.layer_ord, tip - 3u, num_layers, page_tokens) + tid];
                     }
                 } else {
-                    k1_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(phys_pg), params.layer_ord, tok_in_page - 2u, num_layers, page_tokens) + tid];
-                    k0_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(phys_pg), params.layer_ord, tok_in_page - 3u, num_layers, page_tokens) + tid];
+                    k1_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(pg), params.layer_ord, tip - 2u, num_layers, page_tokens) + tid];
+                    k0_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(pg), params.layer_ord, tip - 3u, num_layers, page_tokens) + tid];
                 }
             } else {
-                k2_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(phys_pg), params.layer_ord, tok_in_page - 1u, num_layers, page_tokens) + tid];
-                k1_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(phys_pg), params.layer_ord, tok_in_page - 2u, num_layers, page_tokens) + tid];
-                k0_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(phys_pg), params.layer_ord, tok_in_page - 3u, num_layers, page_tokens) + tid];
+                k2_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(pg), params.layer_ord, tip - 1u, num_layers, page_tokens) + tid];
+                k1_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(pg), params.layer_ord, tip - 2u, num_layers, page_tokens) + tid];
+                k0_bf = idx_raw_pool[sf_qsa_idx_raw_offset(uint(pg), params.layer_ord, tip - 3u, num_layers, page_tokens) + tid];
             }
         }
 
@@ -500,8 +511,10 @@ kernel void sf_qsa_prep_kv_idx(
         tg_buf[tid] = float(sf_apply_rmsnorm_zero_centered(mean_bf, idx_k_norm_w[tid], inv_rms));
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        device bfloat* blk_dst = idx_blk_pool + sf_qsa_idx_blk_offset(
-            uint(phys_pg), params.layer_ord, blk_in_page, num_layers, blks_per_pg);
+        device bfloat* blk_dst = is_branch
+            ? q_idx_out + params.M * 512u + m * 128u
+            : idx_blk_pool + sf_qsa_idx_blk_offset(uint(phys_pg), params.layer_ord,
+                                                   blk_in_page, num_layers, blks_per_pg);
         const int32_t blk_pos = int32_t(blk_id * 4u);
         if (tid < 32u) {
             float lo = tg_buf[tid];
@@ -591,7 +604,7 @@ kernel void sf_qsa_select_blocks(
     (void)cache_pos;
 
     const SfTokenRowMeta meta = row_meta[m];
-    const int32_t query_end   = is_branch ? base_pos : (meta.seq_pos + 1);
+    const int32_t query_end   = meta.seq_pos + 1;
     const uint completed_blks = (query_end > 0) ? (uint(query_end) >> 2) : 0u;
     const uint topk           = min(512u, max(1u, params.topk_blocks));
 
@@ -632,6 +645,16 @@ kernel void sf_qsa_select_blocks(
             if (phys_pg < 0) continue;
             const device bfloat* kp = idx_blk_pool + sf_qsa_idx_blk_offset(
                 uint(phys_pg), params.layer_ord, b % blks_per_pg, num_layers, blks_per_pg) + d0;
+            // The block's final token owns its summary. A linear ancestor
+            // used the paged pool, a fork wrote a row-local summary.
+            if (is_branch && b * 4u + 3u >= uint(base_pos)) {
+                const uint depth = b * 4u + 3u - uint(base_pos);
+                const uint local = sf_qsa_path_row(meta.tree_mask_lo, meta.tree_mask_hi, depth);
+                if (local != depth) {
+                    const uint owner = m - uint(cache_pos - base_pos) + local;
+                    kp = q_idx_in + params.M * 512u + owner * 128u + d0;
+                }
+            }
             const float4 kv = float4(*reinterpret_cast<const device bfloat4*>(kp));
             const float s0 = simd_sum(dot(q0, kv));
             const float s1 = simd_sum(dot(q1, kv));
@@ -731,8 +754,8 @@ kernel void sf_qsa_attn_decode_tree(
     sf_qsa_resolve_row_pos(row_meta, m, base_pos, cache_pos, is_branch);
     (void)cache_pos;
 
-    // Historical prefix length before branching tree (or full causal `seq_pos + 1` when linear)
-    const uint hist_end       = is_branch ? uint(max(0, base_pos)) : uint(max(0, meta.seq_pos + 1));
+    // Partition in causal order, exactly as for the equivalent linear path.
+    const uint hist_end       = uint(max(0, meta.seq_pos + 1));
     const uint completed_blks = hist_end >> 2;
     const uint topk_blks      = max(1u, params.topk_blocks);
     const bool use_sparse     = ((cfg_flags & 2u) != 0u) && (completed_blks > topk_blks);
@@ -767,6 +790,10 @@ kernel void sf_qsa_attn_decode_tree(
                 } else {
                     kpos = int32_t(tail_start + (logical_tok - topk_blks * 4u));
                 }
+            }
+            if (is_branch && kpos >= base_pos) {
+                kpos = base_pos + int32_t(sf_qsa_path_row(meta.tree_mask_lo, meta.tree_mask_hi,
+                                                           uint(kpos - base_pos)));
             }
             tg_kpos[tid] = kpos;
         }
@@ -815,59 +842,6 @@ kernel void sf_qsa_attn_decode_tree(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    // Intra-step branching tree ancestors (`is_branch == true`): handled by `split_idx == 0`
-    if (is_branch && split_idx == 0u) {
-        const uint lo = meta.tree_mask_lo;
-        const uint hi = meta.tree_mask_hi;
-        const uint max_local = sf_qsa_highest_bit(lo, hi);
-        for (uint t_base = 0u; t_base <= max_local; t_base += 16u) {
-            if (tid < 16u) {
-                const uint lj = t_base + tid;
-                tg_kpos[tid] = (lj <= max_local && sf_qsa_test_tree_bit(lo, hi, lj))
-                               ? (base_pos + int32_t(lj))
-                               : -1;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            const uint key_i = tid >> 4;
-            const uint dim_i = (tid & 15u) * 16u;
-            const int32_t kp = tg_kpos[key_i];
-            if (kp >= 0) {
-                const uint lpg = uint(kp) / page_toks;
-                const uint tip = uint(kp) % page_toks;
-                const int32_t ppg = slot_pt[lpg];
-                const ulong kv_off = sf_qsa_kv_offset(
-                    uint(max(0, ppg)), params.layer_ord, tip, kvh, num_layers, page_toks, 0u, cfg_flags) + dim_i;
-                for (uint u = 0u; u < 16u; ++u) {
-                    tg_k[key_i * 256u + dim_i + u] = (ppg >= 0) ? k_pool[kv_off + u] : bfloat(0.0f);
-                    tg_v[key_i * 256u + dim_i + u] = (ppg >= 0) ? v_pool[kv_off + u] : bfloat(0.0f);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            for (uint c = 0u; c < 16u; ++c) {
-                if (tg_kpos[c] < 0) continue;
-                const threadgroup bfloat* kc = tg_k + c * 256u + d_base;
-                float dot_part = 0.0f;
-                for (uint i = 0u; i < 8u; ++i) {
-                    dot_part = fma(q_reg[i], float(kc[i]), dot_part);
-                }
-                const float score   = simd_sum(dot_part);
-                const float new_max = max(m_max, score);
-                const float factor  = (m_max == -INFINITY) ? 0.0f : exp(m_max - new_max);
-                const float p_exp   = exp(score - new_max);
-                m_max = new_max;
-                l_sum = fma(l_sum, factor, p_exp);
-
-                const threadgroup bfloat* vc = tg_v + c * 256u + d_base;
-                for (uint i = 0u; i < 8u; ++i) {
-                    o_reg[i] = fma(o_reg[i], factor, p_exp * float(vc[i]));
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
     }
 
     if (num_splits == 1u) {

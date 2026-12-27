@@ -114,6 +114,7 @@ struct SfScratchArena {
     SfBufferSlice ple_offsets;         // [16] int64_t
 
     // 4-Stream Hyper-Connection & Sublayer Activations
+    SfBufferSlice H_with_bridge;       // One saved MTP row followed by H_main (aliased)
     SfBufferSlice H_main;              // [max_m, 8192] BF16 (4-stream residual state)
     SfBufferSlice H_alt;               // [max_m, 8192] BF16 (MTP input / PLE gated [max_m, 8192])
     SfBufferSlice ple_tmp_8192;        // [max_m, 8192] BF16 (PLE keys / norm_conv)
@@ -143,7 +144,7 @@ struct SfScratchArena {
     SfBufferSlice qsa_k_tmp;           // [max_m, 512] BF16
     SfBufferSlice qsa_v_tmp;           // [max_m, 512] BF16
     SfBufferSlice qsa_idx_tmp;         // [max_m, 640] BF16
-    SfBufferSlice qsa_q_idx;           // [max_m, 4, 128] BF16
+    SfBufferSlice qsa_q_idx;           // [M, 4, 128] queries + [M, 128] branch summaries, BF16
     SfBufferSlice qsa_sel_blocks;      // [max_m, kQsaTopKBlocks] int32_t ([max_m, 512])
     SfBufferSlice qsa_sel_counts;      // [max_m] int32_t
     SfBufferSlice qsa_block_scores;    // [max_verify_m, 4096] float
