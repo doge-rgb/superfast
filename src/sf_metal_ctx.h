@@ -5,6 +5,7 @@
 //                      and Zero-Allocation State + Scratch Arena Pools
 // ============================================================================
 
+#include "sf_abi.h"
 #include "sf_config.h"
 #include "sf_state.hpp"
 #include "sf_common.h"
@@ -66,7 +67,9 @@ struct SfContextConfig {
     bool        enable_mtp         = true;
     bool        enable_dflash2     = true;
     std::string kernels_dir;         // Empty = auto-locate `<repo>/kernels` via dladdr
-    std::string binary_archive_path; // Empty = skip disk cache or caller provides `<model_dir>/sf_kernels.binarch`
+    std::string binary_archive_path; // Empty on a standalone context skips the disk cache.
+    uint8_t     backend_mode       = SF_BACKEND_AUTO;
+    bool        enable_mpp         = true;
 };
 
 // Persistent GPU State Buffers (matches `sf::state::SfGpuStatePoolLayout`)
@@ -223,6 +226,9 @@ public:
     SfMetalContext(const SfMetalContext&) = delete;
     SfMetalContext& operator=(const SfMetalContext&) = delete;
 
+    // Resolve against the device used for compilation, before selecting a cache path.
+    sf_status_t select_backend(SfContextConfig& cfg, std::string* out_err = nullptr);
+
     // Initializes MTLDevice, MTLCommandQueue, MTLSharedEvent, MTLResidencySet,
     // compiles/loads MSL 4.1 kernels (with SHA-256 validated MTLBinaryArchive),
     // and allocates state + scratch pools.
@@ -327,7 +333,8 @@ private:
     // The runtime opens the pack between device creation and pool allocation
     // so both direct and auto-packed models use the actual optional heads.
     friend class SfRuntime;
-    bool init_device(const SfContextConfig& cfg, std::string* out_err, const char* helpers = nullptr);
+    bool init_device(const SfContextConfig& cfg, std::string* out_err, const char* helpers = nullptr,
+                     const std::string& model_path = {});
     bool compile_sources(const std::string& dir, const std::string& archive,
                          std::string* out_err, const char* helpers);
     bool init_pools(bool enable_mtp, bool enable_dflash2, std::string* out_err);

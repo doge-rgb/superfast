@@ -31,6 +31,10 @@ const MOCK_C_SOURCE: &str = r#"
 #include <string.h>
 #include <stdio.h>
 
+_Static_assert(sizeof(sf_init_cfg_t) == 72, "ABI v1 init size");
+_Static_assert(offsetof(sf_init_cfg_t, backend_mode) == 68, "ABI v1 backend offset");
+_Static_assert(sizeof(sf_engine_info_t) == 176, "ABI v1 engine info size");
+
 // Byte-level BPE mock: token 1000 + b represents raw byte `b` (0..255).
 // Allows testing exact arbitrary UTF-8 multi-byte boundaries split across steps!
 #define BYTE_TOK_BASE 1000
@@ -60,6 +64,7 @@ struct sf_engine_t {
 sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine) {
     if (!cfg || !out_engine) return SF_ERR_INVALID_ARG;
     if (cfg->abi_version != SF_ABI_VERSION) return SF_ERR_ABI_MISMATCH;
+    if (cfg->backend_mode > SF_BACKEND_METAL) return SF_ERR_INVALID_ARG;
     if (cfg->max_slots == 0 || cfg->max_slots > 64) return SF_ERR_INVALID_ARG;
 
     sf_engine_t* e = (sf_engine_t*)calloc(1, sizeof(sf_engine_t));
@@ -74,6 +79,7 @@ sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine)
     e->info.capabilities = SF_CAP_QUANT_AFFINE | SF_CAP_DFLASH2 | SF_CAP_MTP |
                            SF_CAP_SKELETON_SAM | SF_CAP_COPY_DRAFTER |
                            SF_CAP_RADIX_CACHE | SF_CAP_G15D_REG_DIRECT;
+    if (cfg->backend_mode != SF_BACKEND_METAL) e->info.capabilities |= SF_CAP_DIRECT_M5;
     e->info.model_bytes_mapped = 32645577730ULL;
     e->info.draft_bytes_mapped = 790326352ULL;
     snprintf(e->info.engine_name, sizeof(e->info.engine_name), "superfast-metal4-mock-v0.1");
@@ -104,7 +110,7 @@ sf_status_t sf_engine_metrics(const sf_engine_t* engine, sf_metrics_t* out_metri
 sf_status_t sf_engine_runtime_metrics(const sf_engine_t* engine, sf_runtime_metrics_t* out_metrics) {
     if (!engine || !out_metrics) return SF_ERR_INVALID_ARG;
     *out_metrics = (sf_runtime_metrics_t) {
-        .ll12_direct_dispatches = 11,
+        .ll12_direct_dispatches = (engine->info.capabilities & SF_CAP_DIRECT_M5) ? 11 : 0,
         .ll12_group_dispatches = 12,
         .ll12_tiled_dispatches = 13,
         .ple_host_gather_us = 15,
@@ -772,16 +778,33 @@ pub fn run_mock_self_test() -> Result<(), String> {
 fn test_smaller_kv_pool(mut opts: EngineInitOptions) -> Result<(), String> {
     opts.kv_pool_tokens = 524_288;
     opts.max_slots = 8;
+    opts.backend_mode = ffi::SF_BACKEND_METAL;
     let mut running = RunningEngine::start(Arc::new(LoadedEngine::load(&opts)?));
     let ctx = ServerContext::new(Arc::clone(&running.handle), None, &opts.model_path, 1.0);
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = listener.local_addr().unwrap().port();
-    let post = |path: &str, body: &str| {
+    let call = |method: &str, path: &str, body: Option<&str>| {
         thread::scope(|scope| {
             scope.spawn(|| handle_connection(&ctx, listener.accept().unwrap().0));
-            raw_http_call(port, "POST", path, Some(body))
+            raw_http_call(port, method, path, body)
         })
     };
+    for path in ["/health", "/metrics"] {
+        let (status, body) = call("GET", path, None);
+        assert_eq!(status, 200, "{path}: {body}");
+        let reply = JsonVal::parse(&body)?;
+        assert_eq!(
+            reply.get("backend").and_then(JsonVal::as_str),
+            Some("metal")
+        );
+        if path == "/health" {
+            assert!(!has_direct_m5(&reply));
+        } else {
+            let count = reply.get("ll12_direct_dispatches").and_then(JsonVal::as_i64);
+            assert_eq!(count, Some(0));
+        }
+    }
+    let post = |path: &str, body: &str| call("POST", path, Some(body));
     let messages = r#"[{"role":"user","content":"small pool"}]"#;
     let (status, body) = post(
         "/v1/messages/count_tokens",
@@ -806,9 +829,19 @@ fn test_smaller_kv_pool(mut opts: EngineInitOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn has_direct_m5(health: &JsonVal) -> bool {
+    health
+        .get("capabilities")
+        .and_then(JsonVal::as_arr)
+        .unwrap()
+        .iter()
+        .any(|cap| cap.as_str() == Some("direct_m5"))
+}
+
 fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
-    let opts = EngineInitOptions {
+    let mut opts = EngineInitOptions {
         lib_path: dylib_path.to_string_lossy().into_owned(),
+        backend_mode: ffi::SF_BACKEND_AUTO,
         model_path: "/tmp/mock.sfpack".to_string(),
         draft_model_path: Some("/tmp/mock_dflash2.sfpack".to_string()),
         tokenizer_path: None,
@@ -826,7 +859,10 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
         gdn_state_bf16_ckpt: true,
     };
 
+    let auto_caps = LoadedEngine::load(&opts)?.info().capabilities;
+    assert_ne!(auto_caps & ffi::SF_CAP_DIRECT_M5, 0);
     test_smaller_kv_pool(opts.clone())?;
+    opts.backend_mode = ffi::SF_BACKEND_DIRECT;
     let loaded = Arc::new(LoadedEngine::load(&opts)?);
     assert_eq!(loaded.info().abi_version, ffi::SF_ABI_VERSION);
     assert_eq!(loaded.info().vocab_size, 248_320);
@@ -858,6 +894,8 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     let hj = JsonVal::parse(&body_h)?;
     assert_eq!(hj.get("status").and_then(|v| v.as_str()), Some("ok"));
     assert_eq!(hj.get("loaded").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(hj.get("backend").and_then(JsonVal::as_str), Some("direct"));
+    assert!(has_direct_m5(&hj));
 
     let (code_p, _) = raw_http_call(port, "GET", "/props", None);
     assert_eq!(
@@ -1133,6 +1171,7 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     let (cm, bm) = raw_http_call(port, "GET", "/metrics", None);
     assert_eq!(cm, 200);
     let met = JsonVal::parse(&bm)?;
+    assert_eq!(met.get("backend").and_then(JsonVal::as_str), Some("direct"));
     for (key, value) in [
         ("ll12_direct_dispatches", 11),
         ("ll12_group_dispatches", 12),
@@ -1176,7 +1215,7 @@ fn run_suite_with_dylib(dylib_path: &Path) -> Result<(), String> {
     running.shutdown();
 
     println!(
-        "[mock-test] PASS: ABI layout, runtime metrics, KV admission, UTF-8 multi-step boundary, cached_tokens, ignore_eos, \
+        "[mock-test] PASS: ABI layout, direct and metal backends, runtime metrics, KV admission, UTF-8 multi-step boundary, cached_tokens, ignore_eos, \
          enable_thinking, prediction, OpenAI Chat/Responses, Anthropic Messages, native tool calls/results, \
          and C=64 streaming ({total_c64_toks} tokens)!"
     );

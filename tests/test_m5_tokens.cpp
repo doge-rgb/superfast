@@ -338,7 +338,9 @@ int main(int argc, char** argv) try {
     for (size_t len : {256u, 257u}) run.boundary(get("json_struct"), len);
     run.reset();
     const auto m = run.stats();
-    require(m.ple_rows && m.ll12_direct_dispatches && m.ll12_tiled_dispatches && !m.bf16_fallback_dispatches,
+    const bool direct = (info.capabilities & SF_CAP_DIRECT_M5) != 0;
+    require(bool(m.ll12_direct_dispatches) == direct, "unexpected LL12 direct dispatches for backend");
+    require(m.ple_rows && m.ll12_group_dispatches && m.ll12_tiled_dispatches && !m.bf16_fallback_dispatches,
             "expected host PLE and compact LL12 routed experts");
     std::printf("Same-engine parity %u/%u, MTP accepted/proposed=%" PRIu64 "/%" PRIu64
                 ", prefix resumes=%" PRIu64 " fallbacks=%" PRIu64 ", routed BF16 fallback=%" PRIu64 "\n",

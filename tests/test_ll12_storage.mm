@@ -116,9 +116,11 @@ struct SfMoETestAccess {
         check(ctx.init(cfg, &error), error);
         test_codec(ctx);
         auto& pc = *rt.pso_cache_;
-        const char* scalar = std::getenv("SF_SCALAR_ORDER");
-        pc.scalar_order = scalar && !std::strcmp(scalar, "1");
-        pc.m5 = !pc.scalar_order && [ctx.device() supportsFamily:MTLGPUFamilyApple10];
+        pc.m5 = ctx.config().enable_mpp;
+        pc.scalar_order = !pc.m5;
+        check(ctx.has_pso("sf_mpp_bf16_16") == pc.m5 &&
+              ctx.has_pso("sf_qsa_mpp_score") == pc.m5 &&
+              ctx.has_pso("sf_moe_m5_mat_up_ll12_16") == pc.m5, "backend shader isolation");
         pc.dummy_buf = ctx.alloc_buffer(256, true, "dummy");
         check(pc.dummy_buf.valid(), "dummy allocation failed");
         check(rt.compile_runtime_helper_kernels(&error), error);
@@ -191,9 +193,10 @@ struct SfMoETestAccess {
                 pc.stats = nullptr;
                 check(std::equal(ref_ids.begin(), ref_ids.end(), ids), "expert IDs differ");
                 check(std::equal(ref_weights.begin(), ref_weights.end(), weights), "routing weights differ");
+                const bool direct = pc.m5 && !vec && m <= 12;
                 check(stats.bf16_fallback_dispatches == 0 &&
-                      stats.ll12_direct_dispatches == (!vec && m <= 12 ? 2u : 0u) &&
-                      stats.ll12_group_dispatches == (vec || mpp || (m >= 13 && m <= 15) ? 2u : 0u) &&
+                      stats.ll12_direct_dispatches == (direct ? 2u : 0u) &&
+                      stats.ll12_group_dispatches == (vec || mpp || (!direct && m < 16) ? 2u : 0u) &&
                       stats.ll12_tiled_dispatches == (vec ? 0u : mpp ? 2u : m >= 2048 ? 5u : m >= 16 ? 2u : 0u),
                       "unexpected dispatch counts");
                 const auto* expected = reference.as<uint16_t>();

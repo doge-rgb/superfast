@@ -290,7 +290,7 @@ fn handle_health(
         body,
         "{{\"status\":\"ok\",\"loaded\":{},\"engine\":{},\"model\":{},\"abi_version\":{},\"vocab_size\":{},\
          \"max_slots\":{},\"active_slots\":{},\"waiting_queue\":{},\"max_model_len\":{},\
-         \"kv_pool_tokens\":{},\"spec_mode\":{},\"capabilities\":{}}}",
+         \"kv_pool_tokens\":{},\"spec_mode\":{},\"backend\":{},\"capabilities\":{}}}",
         info.model_bytes_mapped != 0,
         json_quote(&info.engine_name_str()),
         json_quote(&ctx.primary_model_id),
@@ -302,6 +302,7 @@ fn handle_health(
         info.max_model_len,
         info.kv_pool_tokens,
         json_quote(ffi::spec_mode_name(info.active_spec_mode)),
+        json_quote(ffi::active_backend_name(info.capabilities)),
         caps_json
     );
     write_json_response(stream, "200 OK", &body, req.keep_alive)?;
@@ -401,6 +402,7 @@ fn handle_metrics(
     let _ = write!(
         body,
         "\"engine\":{},\
+         \"backend\":{},\
          \"model\":{},\
          \"quant_affine\":{},\"model_bytes_mapped\":{},\
          \"spec_mode\":{},\
@@ -442,6 +444,7 @@ fn handle_metrics(
          }}\
          }}",
         json_quote(&info.engine_name_str()),
+        json_quote(ffi::active_backend_name(info.capabilities)),
         json_quote(&ctx.primary_model_id),
         info.capabilities & ffi::SF_CAP_QUANT_AFFINE != 0,
         info.model_bytes_mapped,

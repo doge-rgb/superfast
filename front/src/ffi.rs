@@ -7,6 +7,10 @@ use std::sync::Mutex;
 
 pub const SF_ABI_VERSION: u32 = 1;
 
+pub const SF_BACKEND_AUTO: u8 = 0;
+pub const SF_BACKEND_DIRECT: u8 = 1;
+pub const SF_BACKEND_METAL: u8 = 2;
+
 // Engine capability bitmask (`sf_engine_info_t::capabilities`)
 pub const SF_CAP_QUANT_AFFINE: u64 = 1u64 << 0;
 pub const SF_CAP_BF16_NATIVE: u64 = 1u64 << 1;
@@ -16,6 +20,7 @@ pub const SF_CAP_SKELETON_SAM: u64 = 1u64 << 4;
 pub const SF_CAP_COPY_DRAFTER: u64 = 1u64 << 5;
 pub const SF_CAP_RADIX_CACHE: u64 = 1u64 << 6;
 pub const SF_CAP_G15D_REG_DIRECT: u64 = 1u64 << 7;
+pub const SF_CAP_DIRECT_M5: u64 = 1u64 << 8;
 
 // Speculative decoding modes (`sf_init_cfg_t::spec_mode` & `sf_req_params_t::spec_mode_override`)
 pub const SF_SPEC_DEFAULT: u32 = 0;
@@ -98,6 +103,14 @@ pub fn parse_spec_mode(s: &str) -> Result<u32, String> {
     }
 }
 
+pub fn active_backend_name(capabilities: u64) -> &'static str {
+    if capabilities & SF_CAP_DIRECT_M5 != 0 {
+        "direct"
+    } else {
+        "metal"
+    }
+}
+
 pub fn capability_names(caps: u64) -> Vec<&'static str> {
     let mut out = Vec::new();
     if (caps & SF_CAP_QUANT_AFFINE) != 0 {
@@ -123,6 +136,9 @@ pub fn capability_names(caps: u64) -> Vec<&'static str> {
     }
     if (caps & SF_CAP_G15D_REG_DIRECT) != 0 {
         out.push("g15d_reg_direct");
+    }
+    if (caps & SF_CAP_DIRECT_M5) != 0 {
+        out.push("direct_m5");
     }
     out
 }
@@ -151,7 +167,8 @@ pub struct SfInitCfg {
     pub enable_sam_and_copy: u8,
     pub quantize_drafter_q4: u8,
     pub gdn_state_bf16_ckpt: u8,
-    pub reserved: [u8; 4],
+    pub backend_mode: u8,
+    pub reserved: [u8; 3],
 }
 
 #[repr(C)]
@@ -294,7 +311,8 @@ const _: () = {
     assert!(std::mem::offset_of!(SfInitCfg, enable_sam_and_copy) == 65);
     assert!(std::mem::offset_of!(SfInitCfg, quantize_drafter_q4) == 66);
     assert!(std::mem::offset_of!(SfInitCfg, gdn_state_bf16_ckpt) == 67);
-    assert!(std::mem::offset_of!(SfInitCfg, reserved) == 68);
+    assert!(std::mem::offset_of!(SfInitCfg, backend_mode) == 68);
+    assert!(std::mem::offset_of!(SfInitCfg, reserved) == 69);
 
     assert!(std::mem::size_of::<SfEngineInfo>() == 176);
     assert!(std::mem::align_of::<SfEngineInfo>() == 8);
@@ -441,6 +459,7 @@ type FnEngineStep =
 #[derive(Clone, Debug)]
 pub struct EngineInitOptions {
     pub lib_path: String,
+    pub backend_mode: u8,
     pub model_path: String,
     pub draft_model_path: Option<String>,
     pub tokenizer_path: Option<String>,
@@ -576,7 +595,8 @@ impl LoadedEngine {
                 enable_sam_and_copy: u8::from(opts.enable_sam_and_copy),
                 quantize_drafter_q4: u8::from(opts.quantize_drafter_q4),
                 gdn_state_bf16_ckpt: u8::from(opts.gdn_state_bf16_ckpt),
-                reserved: [0u8; 4],
+                backend_mode: opts.backend_mode,
+                reserved: [0u8; 3],
             };
 
             let mut engine: *mut SfEngineOpaque = ptr::null_mut();

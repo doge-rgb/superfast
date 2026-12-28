@@ -16,7 +16,7 @@ use crate::ffi::{EngineInitOptions, LoadedEngine, SF_SPEC_DFLASH2_TREE};
 use crate::http::{posix, serve_listener, SHUTDOWN_REQUESTED};
 use std::env;
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,7 +34,8 @@ fn print_usage(prog: &str) {
         "Usage: {prog} --model <PATH> [OPTIONS]\n\
          \n\
          Options:\n\
-           --lib <PATH>                  Path to libsuperfast.dylib (default: ./build/libsuperfast.dylib)\n\
+           --lib <PATH>                  Override the matching build's libsuperfast.dylib\n\
+           --backend auto|direct|metal   Select execution backend (default: SF_BACKEND or auto)\n\
            --model, --pack <PATH>        Path to Qwen4 .sfpack file or safetensors directory\n\
            --draft-model, --draft <PATH> Optional path to DFlash2 .sfpack or safetensors directory\n\
            --tokenizer <PATH>            Optional path to tokenizer.json / tiktoken.model\n\
@@ -48,7 +49,7 @@ fn print_usage(prog: &str) {
            --max-radix-checkpoints <N>   Max cached Radix GDN+conv snapshots (default: 128)\n\
            --prefill-chunk-size <TOKENS> Prefill chunk (auto: 16384 at 512 GiB or more, else 4096)\n\
            --spec-mode <MODE>            dflash2-tree | dflash2 | mtp | none (default: dflash2-tree)\n\
-           --max-verify-rows <N>         Max speculative/copy verify rows at C=1 (default: 64 on M5, 32 legacy)\n\
+           --max-verify-rows <N>         Max speculative/copy verify rows at C=1 (default: 64 direct, 32 metal)\n\
            --default-temperature <FLOAT> Default sampling temperature when omitted (default: 1.0)\n\
            --no-sam-copy                 Disable O(1) Baker Skeleton SAM & Copy drafters\n\
            --no-radix-cache              Disable Radix prefix cache (QSA + GDN S checkpoints)\n\
@@ -59,20 +60,35 @@ fn print_usage(prog: &str) {
     );
 }
 
+fn matching_lib_path(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let build = if dir.ends_with("metal-ref") {
+        dir.parent()?.parent()?.join("build/metal-ref")
+    } else {
+        dir.parent()?.join("build")
+    };
+    Some(build.join("libsuperfast.dylib"))
+}
+
 fn resolve_default_lib_path() -> String {
-    let default_rel = "./build/libsuperfast.dylib";
-    if Path::new(default_rel).exists() {
-        return default_rel.to_string();
+    env::current_exe()
+        .ok()
+        .and_then(|exe| matching_lib_path(&exe))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("./build/libsuperfast.dylib"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn parse_backend(value: &str, source: &str) -> Result<u8, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "auto" => Ok(ffi::SF_BACKEND_AUTO),
+        "direct" => Ok(ffi::SF_BACKEND_DIRECT),
+        "metal" => Ok(ffi::SF_BACKEND_METAL),
+        _ => Err(format!(
+            "invalid {source} '{value}' (expected auto|direct|metal)"
+        )),
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(root) = exe.parent().and_then(|p| p.parent()) {
-            let candidate = root.join("build").join("libsuperfast.dylib");
-            if candidate.exists() {
-                return candidate.to_string_lossy().into_owned();
-            }
-        }
-    }
-    default_rel.to_string()
 }
 
 fn parse_cli() -> Result<CliArgs, String> {
@@ -80,6 +96,7 @@ fn parse_cli() -> Result<CliArgs, String> {
     let prog = args.first().map_or("superfast-serve", |s| s.as_str());
 
     let mut lib_path: Option<String> = None;
+    let mut backend_mode = None;
     let mut model_path: Option<String> = None;
     let mut draft_model_path: Option<String> = None;
     let mut tokenizer_path: Option<String> = None;
@@ -118,6 +135,7 @@ fn parse_cli() -> Result<CliArgs, String> {
             }
             "--mock-test" => mock_test = true,
             "--lib" => lib_path = Some(next_val()?),
+            "--backend" => backend_mode = Some(parse_backend(&next_val()?, "--backend")?),
             "--model" | "--pack" | "-m" => model_path = Some(next_val()?),
             "--draft-model" | "--draft" | "--drafter" => draft_model_path = Some(next_val()?),
             "--tokenizer" => tokenizer_path = Some(next_val()?),
@@ -186,6 +204,14 @@ fn parse_cli() -> Result<CliArgs, String> {
         i += 1;
     }
 
+    let backend_mode = match backend_mode {
+        Some(mode) => mode,
+        None => match env::var_os("SF_BACKEND") {
+            Some(s) if !s.is_empty() => parse_backend(&s.to_string_lossy(), "SF_BACKEND")?,
+            _ => ffi::SF_BACKEND_AUTO,
+        },
+    };
+
     if !mock_test && model_path.is_none() {
         return Err("missing required --model <PATH> (or pass --mock-test)".to_string());
     }
@@ -193,6 +219,7 @@ fn parse_cli() -> Result<CliArgs, String> {
     Ok(CliArgs {
         opts: EngineInitOptions {
             lib_path: lib_path.unwrap_or_else(resolve_default_lib_path),
+            backend_mode,
             model_path: model_path.unwrap_or_default(),
             draft_model_path,
             tokenizer_path,
@@ -275,7 +302,7 @@ fn main() {
 
     eprintln!(
         "[superfast-serve] Ready in {:.2}s on http://{bind_addr}\n\
-         [superfast-serve]   engine      : {} (ABI v{})\n\
+         [superfast-serve]   engine      : {} (ABI v{}) | backend: {}\n\
          [superfast-serve]   model_id    : {} (aliases: {:?})\n\
          [superfast-serve]   mapped      : {:.2} GiB target + {:.2} GiB draft\n\
          [superfast-serve]   spec_mode   : {} | caps: {:?}\n\
@@ -283,6 +310,7 @@ fn main() {
         t0.elapsed().as_secs_f64(),
         info.engine_name_str(),
         info.abi_version,
+        ffi::active_backend_name(info.capabilities),
         ctx.primary_model_id,
         ctx.model_aliases,
         info.model_bytes_mapped as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -303,4 +331,34 @@ fn main() {
 
     eprintln!("[superfast-serve] Shutting down engine...");
     running.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_names() {
+        assert_eq!(parse_backend("AuTo", "--backend"), Ok(ffi::SF_BACKEND_AUTO));
+        assert_eq!(
+            parse_backend("DIRECT", "SF_BACKEND"),
+            Ok(ffi::SF_BACKEND_DIRECT)
+        );
+        assert_eq!(
+            parse_backend("metal", "--backend"),
+            Ok(ffi::SF_BACKEND_METAL)
+        );
+        assert!(parse_backend("unknown", "SF_BACKEND").is_err());
+    }
+
+    #[test]
+    fn matching_libraries() {
+        for subdir in ["", "metal-ref"] {
+            let exe = Path::new("/repo/bin").join(subdir).join("superfast-serve");
+            let lib = Path::new("/repo/build")
+                .join(subdir)
+                .join("libsuperfast.dylib");
+            assert_eq!(matching_lib_path(&exe), Some(lib));
+        }
+    }
 }

@@ -199,9 +199,11 @@ struct SfMoETestAccess {
         rt.weights_.dflash.loaded = true;
         test_no_mtp_cache(rt);
         auto& pc = *rt.pso_cache_;
-        const char* scalar = std::getenv("SF_SCALAR_ORDER");
-        pc.scalar_order = scalar && std::strcmp(scalar, "1") == 0;
-        pc.m5 = !pc.scalar_order && [ctx.device() supportsFamily:MTLGPUFamilyApple10];
+        pc.m5 = ctx.config().enable_mpp;
+        pc.scalar_order = !pc.m5;
+        check(ctx.has_pso("sf_mpp_q8_16") == pc.m5 &&
+              ctx.has_pso("sf_qsa_mpp_prefill") == pc.m5 &&
+              ctx.has_pso("sf_moe_m5_buckets") == pc.m5, "backend shader isolation");
         pc.dummy_buf = ctx.alloc_buffer(256, true, "dummy");
         check(pc.dummy_buf.valid(), "dummy allocation failed");
         check(rt.compile_runtime_helper_kernels(&error), error);

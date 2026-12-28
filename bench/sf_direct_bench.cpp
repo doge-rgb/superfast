@@ -38,6 +38,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <strings.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -914,7 +915,12 @@ std::vector<int> parse_csv_ints(const std::string& s) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string lib_path = "build/libsuperfast.dylib";
+#if defined(SF_DEFAULT_BACKEND) && SF_DEFAULT_BACKEND == SF_BACKEND_METAL
+    std::string lib_path = "@executable_path/../../build/metal-ref/libsuperfast.dylib";
+#else
+    std::string lib_path = "@executable_path/../build/libsuperfast.dylib";
+#endif
+    uint8_t backend_mode = SF_BACKEND_AUTO;
     std::string model_path = fs::exists("models/qwen4-unbound-4bit-dflash2.sfpack")
                                  ? "models/qwen4-unbound-4bit-dflash2.sfpack"
                                  : "models/Qwen4-35B-A3B-Unbound-MLX-4bit";
@@ -927,7 +933,7 @@ int main(int argc, char** argv) {
     std::string conc_csv = "1,2,4,8,16,32,64";
     std::string prefill_csv = "7500,29300,61300";
     uint32_t max_slots = 64;
-    uint32_t max_verify_rows = 32;
+    uint32_t max_verify_rows = 0;  // Use the active backend's default.
     int32_t decode_tokens = 400;
     float c1_temperature = 0.0f;
     bool enable_sam_copy = true;
@@ -940,6 +946,16 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--lib") lib_path = next();
+        else if (a == "--backend") {
+            const char* value = i + 1 < argc ? argv[++i] : "";
+            if (!strcasecmp(value, "auto")) backend_mode = SF_BACKEND_AUTO;
+            else if (!strcasecmp(value, "direct")) backend_mode = SF_BACKEND_DIRECT;
+            else if (!strcasecmp(value, "metal")) backend_mode = SF_BACKEND_METAL;
+            else {
+                std::cerr << "Invalid --backend '" << value << "' (expected auto, direct or metal)\n";
+                return 2;
+            }
+        }
         else if (a == "--model" || a == "-m") model_path = next();
         else if (a == "--draft-model" || a == "--drafter") draft_path = next();
         else if (a == "--no-drafter") draft_path.clear();
@@ -957,7 +973,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-sam-copy") enable_sam_copy = false;
         else if (a == "--no-radix-cache") enable_radix = false;
         else if (a == "-h" || a == "--help") {
-            std::cout << "Usage: sf-direct-bench [--lib build/libsuperfast.dylib] [--model PATH] "
+            std::cout << "Usage: sf-bench [--backend auto|direct|metal] [--lib PATH] [--model PATH] "
                          "[--draft-model PATH] [--spec-mode dflash2-tree|dflash2|mtp|none] "
                          "[--only all|golden|c1|batch|prefill|radix] [--json-out FILE]\n";
             return 0;
@@ -985,6 +1001,7 @@ int main(int argc, char** argv) {
 
         sf_init_cfg_t cfg{};
         cfg.abi_version = SF_ABI_VERSION;
+        cfg.backend_mode = backend_mode;
         cfg.max_slots = max_slots;
         cfg.max_model_len = 131072;
         cfg.kv_pool_tokens = 524288;
@@ -1011,11 +1028,16 @@ int main(int argc, char** argv) {
         const double init_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_init0).count();
 
         sf_engine_info_t info{};
-        api.info(engine, &info);
+        if (api.info(engine, &info) != SF_OK) {
+            api.destroy(engine);
+            throw std::runtime_error("sf_engine_info failed");
+        }
+        const char* backend = (info.capabilities & SF_CAP_DIRECT_M5) ? "direct" : "metal";
         std::cout << std::fixed << std::setprecision(2);
         std::cout << "============================================================================\n"
-                  << " superfast Direct C-ABI GPU Benchmark (`sf_direct_bench`)\n"
+                  << " superfast C-ABI GPU Benchmark (`sf-bench`)\n"
                   << "   engine     : " << info.engine_name << " (ABI v" << info.abi_version << ")\n"
+                  << "   backend    : " << backend << "\n"
                   << "   model      : " << info.model_name << " ("
                   << (static_cast<double>(info.model_bytes_mapped) / (1024.0 * 1024.0 * 1024.0))
                   << " GiB mapped, draft "
@@ -1035,6 +1057,7 @@ int main(int argc, char** argv) {
         std::ostringstream json_report;
         json_report << "{\n"
                     << "  \"engine\": " << json_escape(info.engine_name) << ",\n"
+                    << "  \"backend\": " << json_escape(backend) << ",\n"
                     << "  \"model\": " << json_escape(info.model_name) << ",\n"
                     << "  \"spec_mode\": " << json_escape(spec_str) << ",\n"
                     << "  \"load_ms\": " << init_ms;

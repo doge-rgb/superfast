@@ -11,14 +11,27 @@
 CXX          := clang++
 CPU          ?= native
 export CPU
+BACKEND      ?= direct
+ifeq ($(BACKEND),direct)
+BUILD        := build
+BIN          := bin
+CARGO_OUT    := front/target
+BACKEND_CPPFLAGS := -DSF_DEFAULT_BACKEND=1
+else ifeq ($(BACKEND),metal)
+BUILD        := build/metal-ref
+BIN          := bin/metal-ref
+CARGO_OUT    := $(BUILD)/cargo
+BACKEND_CPPFLAGS := -DSF_DEFAULT_BACKEND=2
+else
+$(error Unsupported BACKEND='$(BACKEND)'; expected 'direct' or 'metal')
+endif
+
 DEPFLAGS      = -MMD -MP -MT $@ -MF $@.d
 WARNFLAGS     = -Wall -Wextra -Werror -Wno-unused-parameter
-CXXFLAGS      = -std=c++20 -O3 -mcpu=$(CPU) $(WARNFLAGS) -I. -Iinclude -Ikernels $(DEPFLAGS)
+CXXFLAGS      = -std=c++20 -O3 -mcpu=$(CPU) $(BACKEND_CPPFLAGS) $(WARNFLAGS) -I. -Iinclude -Ikernels $(DEPFLAGS)
 OBJCXXFLAGS   = $(CXXFLAGS) -fobjc-arc
 FRAMEWORKS    = -framework Metal -framework Foundation -framework Accelerate
 
-BUILD        := build
-BIN          := bin
 SHLIB        := $(BUILD)/libsuperfast.dylib
 SERVE_BIN    := $(BIN)/superfast-serve
 CLI_BIN      := $(BIN)/sf-bench
@@ -43,7 +56,7 @@ $(BUILD) $(BIN):
 
 # Syntax & contract verification for shared C11 / C++20 headers
 check-headers: | $(BUILD)
-	$(CXX) -std=c++20 -O2 $(WARNFLAGS) -Iinclude -Ikernels -fsyntax-only -x c++-header \
+	$(CXX) -std=c++20 -O2 $(BACKEND_CPPFLAGS) $(WARNFLAGS) -Iinclude -Ikernels -fsyntax-only -x c++-header \
 		include/sf_abi.h \
 		include/sf_config.h \
 		include/sf_pack.h \
@@ -74,8 +87,8 @@ $(SHLIB): $(ALL_OBJS) | $(BUILD)
 # Replace the executable atomically so a running macOS server keeps its signed inode.
 front: | $(BIN)
 	@if [ -f front/Cargo.toml ]; then \
-		cargo build --release --locked --manifest-path front/Cargo.toml && \
-		cp front/target/release/superfast-serve $(SERVE_BIN).tmp.$$$$ && \
+		cargo build --release --locked --manifest-path front/Cargo.toml --target-dir $(CARGO_OUT) && \
+		cp $(CARGO_OUT)/release/superfast-serve $(SERVE_BIN).tmp.$$$$ && \
 		mv -f $(SERVE_BIN).tmp.$$$$ $(SERVE_BIN); \
 	else \
 		echo "[Makefile] front/Cargo.toml not created yet (Phase 1 skeleton ready)."; \
@@ -113,7 +126,7 @@ clean:
 -include $(BUILD)/test_verify.d $(CLI_BIN).d $(BUILD)/test_spec.d $(addsuffix .d,$(ENGINE_TESTS) $(KERNEL_TESTS))
 
 .PHONY: test-verify
-$(BUILD)/test_verify: tests/test_verify.mm $(SHLIB) | $(BUILD)
+$(BUILD)/test_verify $(BUILD)/test_backend: $(BUILD)/%: tests/%.mm $(SHLIB) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $< -L$(BUILD) -lsuperfast -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@
 
 test-verify: $(BUILD)/test_verify
@@ -148,15 +161,16 @@ $(BUILD)/test_ll12_storage $(BUILD)/test_q8_m5: $(BUILD)/%: tests/%.mm $(filter-
 	$(CXX) $(OBJCXXFLAGS) $< $(filter-out $(BUILD)/obj/src/sf_runtime.o,$(ALL_OBJS)) $(FRAMEWORKS) -o $@
 
 .PHONY: test-m5
-test-m5: $(addprefix $(BUILD)/test_,device_layout ple_host ll12_storage kv_admission q8_m5)
+test-m5: $(addprefix $(BUILD)/test_,backend device_layout ple_host ll12_storage kv_admission q8_m5)
 	python3 -B tests/test_q8_pack.py
+	$(BUILD)/test_backend
 	$(BUILD)/test_device_layout
 	$(BUILD)/test_ple_host
 	$(BUILD)/test_kv_admission
 	$(BUILD)/test_ll12_storage
 	$(BUILD)/test_q8_m5
 
--include $(addprefix $(BUILD)/test_,device_layout.d ple_host.d ll12_storage.d kv_admission.d q8_m5.d)
+-include $(addprefix $(BUILD)/test_,backend.d device_layout.d ple_host.d ll12_storage.d kv_admission.d q8_m5.d)
 
 M5_TARGET ?= models/qwen4-bf16-ll12.sfpack
 M5_DRAFT  ?= models/qwen4-dflash2-bf16.sfpack

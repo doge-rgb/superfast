@@ -17,6 +17,10 @@ extern "C" {
 
 #define SF_ABI_VERSION 1u
 
+#define SF_BACKEND_AUTO   0u
+#define SF_BACKEND_DIRECT 1u
+#define SF_BACKEND_METAL  2u
+
 // Engine capability bitmask (`sf_engine_info_t::capabilities`)
 #define SF_CAP_QUANT_AFFINE      (1ULL << 0) // 4-bit / 8-bit MLX affine kernels active
 #define SF_CAP_BF16_NATIVE       (1ULL << 1) // Native BF16 kernels active
@@ -26,6 +30,7 @@ extern "C" {
 #define SF_CAP_COPY_DRAFTER      (1ULL << 5) // Adaptive n-gram context/prompt CopyPredictionDrafter active
 #define SF_CAP_RADIX_CACHE       (1ULL << 6) // Radix prefix cache (QSA pages + GDN S checkpoints) active
 #define SF_CAP_G15D_REG_DIRECT   (1ULL << 7) // applegpu_g15d Register-Direct Q4/Q8 simdgroup_matrix active
+#define SF_CAP_DIRECT_M5         (1ULL << 8) // M5 Per-Core Neural Accelerator direct backend active
 
 // Speculative decoding modes (`sf_init_cfg_t::spec_mode` & `sf_req_params_t::spec_mode_override`)
 #define SF_SPEC_DEFAULT          0u // Inherit engine default
@@ -74,12 +79,13 @@ typedef struct sf_init_cfg_t {
     const char* model_path;             // offset 32: path to `.sfpack` file OR HF/MLX safetensors model directory
     const char* draft_model_path;       // offset 40: optional path to DFlash2 `.sfpack` or safetensors directory
     const char* tokenizer_path;         // offset 48: optional path to `tiktoken.model` / `tokenizer.json` (NULL = auto from model_path)
-    const char* binary_archive_path;    // offset 56: optional on-disk `MTLBinaryArchive` cache path (NULL = `<model_path>/sf_kernels.binarch`)
+    const char* binary_archive_path;    // offset 56: optional MTLBinaryArchive path (NULL = backend default beside model)
     uint8_t     enable_radix_cache;     // offset 64: 1 = ON (default), 0 = OFF
     uint8_t     enable_sam_and_copy;    // offset 65: 1 = ON (default), 0 = OFF
     uint8_t     quantize_drafter_q4;    // offset 66: 1 = Q4 draft head and DFlash2 linears on M5, target weights unchanged
     uint8_t     gdn_state_bf16_ckpt;    // offset 67: 1 = compress parked Radix GDN checkpoints to BF16 (30 MiB vs 60 MiB)
-    uint8_t     reserved[4];            // offset 68: must be 0
+    uint8_t     backend_mode;           // offset 68: SF_BACKEND_*, zero selects auto
+    uint8_t     reserved[3];            // offset 69: must be 0
 } sf_init_cfg_t;
 
 typedef struct sf_engine_info_t {
@@ -173,6 +179,7 @@ typedef struct sf_runtime_metrics_t {
 
 #ifdef __cplusplus
 static_assert(sizeof(void*) == 8, "sf_abi.h requires 64-bit pointers");
+static_assert(offsetof(sf_init_cfg_t, backend_mode) == 68, "sf_init_cfg_t backend offset");
 static_assert(sizeof(sf_init_cfg_t) == 72, "sf_init_cfg_t ABI size");
 static_assert(sizeof(sf_engine_info_t) == 176, "sf_engine_info_t ABI size");
 static_assert(sizeof(sf_req_params_t) == 64, "sf_req_params_t ABI size");

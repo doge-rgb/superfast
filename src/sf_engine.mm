@@ -126,20 +126,6 @@ std::unordered_set<int32_t> build_sam_fixed_literals(const sf::Qwen4Tokenizer& t
     return lits;
 }
 
-std::string derive_binary_archive_path(const char* explicit_path, const std::string& model_path) {
-    if (explicit_path && explicit_path[0] != '\0') {
-        return std::string(explicit_path);
-    }
-    std::error_code ec;
-    fs::path mp(model_path);
-    if (fs::is_directory(mp, ec)) {
-        return (mp / "sf_kernels.binarch").string();
-    }
-    fs::path parent = mp.parent_path();
-    if (parent.empty()) parent = ".";
-    return (parent / "sf_kernels.binarch").string();
-}
-
 std::string derive_model_display_name(const std::string& model_path) {
     fs::path mp(model_path);
     std::string fn = mp.filename().string();
@@ -526,7 +512,19 @@ sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine)
     if (!cfg->model_path || cfg->model_path[0] == '\0') return SF_ERR_INVALID_ARG;
 
     auto eng = std::make_unique<sf_engine_t>();
+    // Validate explicit requests before tokenizer or pack I/O. Pass the resolved
+    // mode through to compilation so later changes to the environment cannot
+    // change this engine's backend.
+    sf::SfContextConfig ctx_cfg{};
+    ctx_cfg.backend_mode = cfg->backend_mode;
+    std::string err;
+    const auto status = eng->runtime.ctx().select_backend(ctx_cfg, &err);
+    if (status != SF_OK) {
+        std::fprintf(stderr, "[superfast] %s\n", err.c_str());
+        return status;
+    }
     eng->cfg = *cfg;
+    eng->cfg.backend_mode = ctx_cfg.backend_mode;
     eng->cfg.max_slots = cfg->max_slots
                              ? std::clamp<uint32_t>(cfg->max_slots, 1u, sf::kMaxSlots)
                              : 32u;
@@ -557,7 +555,6 @@ sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine)
     const char* tokenizer = cfg->tokenizer_path;
     if (!tokenizer || !*tokenizer) tokenizer = std::getenv("SF_TOKENIZER_PATH");
     const std::string tok_path = tokenizer && *tokenizer ? tokenizer : eng->model_path_str;
-    std::string err;
     if (!eng->tokenizer.load(tok_path, &err)) {
         std::fprintf(stderr, "[superfast] Tokenizer load failed (%s): %s\n", tok_path.c_str(), err.c_str());
         return SF_ERR_IO_OR_PACK;
@@ -565,13 +562,12 @@ sf_status_t sf_engine_create(const sf_init_cfg_t* cfg, sf_engine_t** out_engine)
     eng->sam_literals = build_sam_fixed_literals(eng->tokenizer);
 
     // 2. Initialize Metal 4.1 Context + Zero-Copy `.sfpack` Weights + Runtime Pipelines
-    sf::SfContextConfig ctx_cfg{};
     ctx_cfg.max_slots          = eng->cfg.max_slots;
     ctx_cfg.max_model_len      = eng->cfg.max_model_len;
     ctx_cfg.kv_pool_tokens     = eng->cfg.kv_pool_tokens;
     ctx_cfg.prefill_chunk_size = eng->cfg.prefill_chunk_size;
     ctx_cfg.max_batch_verify_m = sf::kMaxBatchVerifyRows;
-    ctx_cfg.binary_archive_path = derive_binary_archive_path(cfg->binary_archive_path, eng->model_path_str);
+    if (cfg->binary_archive_path) ctx_cfg.binary_archive_path = cfg->binary_archive_path;
 
     if (!eng->runtime.init(
             ctx_cfg,
@@ -652,6 +648,7 @@ sf_status_t sf_engine_info(const sf_engine_t* engine, sf_engine_info_t* out_info
     if (engine->cfg.enable_sam_and_copy != 0u)    caps |= (SF_CAP_SKELETON_SAM | SF_CAP_COPY_DRAFTER);
     if (engine->cfg.enable_radix_cache != 0u)     caps |= SF_CAP_RADIX_CACHE;
     if (engine->runtime.has_g15d_swizzle())       caps |= SF_CAP_G15D_REG_DIRECT;
+    if (engine->runtime.m5_enabled())             caps |= SF_CAP_DIRECT_M5;
     out_info->capabilities = caps;
 
     out_info->model_bytes_mapped = engine->runtime.target_bytes_mapped();

@@ -10,17 +10,24 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 
 namespace fs = std::filesystem;
+
+#ifndef SF_DEFAULT_BACKEND
+#define SF_DEFAULT_BACKEND SF_BACKEND_DIRECT
+#endif
+static_assert(SF_DEFAULT_BACKEND == SF_BACKEND_DIRECT || SF_DEFAULT_BACKEND == SF_BACKEND_METAL);
 
 namespace sf {
 
@@ -144,10 +151,11 @@ std::string SfMetalContext::resolve_default_kernels_dir() {
         std::error_code ec;
         fs::path bin_path = fs::weakly_canonical(fs::path(info.dli_fname), ec);
         if (!ec) {
-            fs::path p1 = bin_path.parent_path().parent_path() / "kernels";
-            if (fs::exists(p1 / "sf_common.h", ec)) return p1.string();
-            fs::path p2 = bin_path.parent_path() / "kernels";
-            if (fs::exists(p2 / "sf_common.h", ec)) return p2.string();
+            auto dir = bin_path.parent_path();
+            for (int i = 0; i < 4 && !dir.empty(); ++i, dir = dir.parent_path()) {
+                const auto kernels = dir / "kernels";
+                if (fs::is_regular_file(kernels / "sf_common.h", ec)) return kernels.string();
+            }
         }
     }
     // 2. Check current working directory
@@ -176,7 +184,46 @@ bool SfMetalContext::init(const SfContextConfig& cfg, std::string* out_err) {
     return init_device(cfg, out_err) && init_pools(cfg.enable_mtp, cfg.enable_dflash2, out_err);
 }
 
-bool SfMetalContext::init_device(const SfContextConfig& cfg, std::string* out_err, const char* helpers) {
+sf_status_t SfMetalContext::select_backend(SfContextConfig& cfg, std::string* out_err) {
+    uint8_t mode = cfg.backend_mode;
+    if (mode > SF_BACKEND_METAL) {
+        if (out_err) *out_err = "Invalid backend_mode (expected 0, 1 or 2)";
+        return SF_ERR_INVALID_ARG;
+    }
+    if (mode == SF_BACKEND_AUTO) {
+        const char* env = std::getenv("SF_BACKEND");
+        if (env && *env && strcasecmp(env, "auto")) {
+            if (!strcasecmp(env, "direct")) mode = SF_BACKEND_DIRECT;
+            else if (!strcasecmp(env, "metal")) mode = SF_BACKEND_METAL;
+            else {
+                if (out_err) *out_err = std::string("Invalid SF_BACKEND='") + env + "' (expected auto, direct or metal)";
+                return SF_ERR_INVALID_ARG;
+            }
+        }
+    }
+    if (mode == SF_BACKEND_AUTO) {
+        const char* scalar = std::getenv("SF_SCALAR_ORDER");
+        if (!cfg.enable_mpp || (scalar && !std::strcmp(scalar, "1"))) mode = SF_BACKEND_METAL;
+    }
+    if (!device_) device_ = MTLCreateSystemDefaultDevice();
+    if (!device_) {
+        if (out_err) *out_err = "MTLCreateSystemDefaultDevice() returned nil";
+        return SF_ERR_METAL_INIT;
+    }
+    const bool apple10 = [device_ supportsFamily:MTLGPUFamilyApple10];
+    if (mode == SF_BACKEND_DIRECT && !apple10) {
+        if (out_err) *out_err = "Direct-M5 backend requires MTLGPUFamilyApple10 (Apple M5 Neural Accelerators)";
+        return SF_ERR_METAL_INIT;
+    }
+    if (mode == SF_BACKEND_AUTO)
+        mode = apple10 ? SF_DEFAULT_BACKEND : SF_BACKEND_METAL;
+    cfg.backend_mode = mode;
+    cfg.enable_mpp = mode == SF_BACKEND_DIRECT;
+    return SF_OK;
+}
+
+bool SfMetalContext::init_device(const SfContextConfig& cfg, std::string* out_err, const char* helpers,
+                                 const std::string& model_path) {
     @autoreleasepool {
         cfg_ = cfg;
         cfg_.max_slots = std::clamp<uint32_t>(cfg_.max_slots, 1u, kMaxSlots);
@@ -190,10 +237,13 @@ bool SfMetalContext::init_device(const SfContextConfig& cfg, std::string* out_er
             cfg_.kernels_dir = resolve_default_kernels_dir();
         }
 
-        device_ = MTLCreateSystemDefaultDevice();
-        if (device_ == nil) {
-            if (out_err) *out_err = "MTLCreateSystemDefaultDevice() returned nil";
-            return false;
+        if (select_backend(cfg_, out_err) != SF_OK) return false;
+        if (cfg_.binary_archive_path.empty() && !model_path.empty()) {
+            std::error_code ec;
+            fs::path dir(model_path);
+            if (!fs::is_directory(dir, ec)) dir = dir.parent_path();
+            cfg_.binary_archive_path = (dir / (cfg_.enable_mpp ? "sf_kernels.binarch" :
+                                                                "sf_kernels_metal.binarch")).string();
         }
         if (![device_ supportsFamily:MTLGPUFamilyApple9]) {
             if (out_err) *out_err = "GPU does not support MTLGPUFamilyApple9 (bfloat16 simdgroup_matrix required)";
@@ -274,11 +324,14 @@ bool SfMetalContext::compile_sources(
             return false;
         }
 
+        const bool compile_mpp = cfg_.enable_mpp && [device_ supportsFamily:MTLGPUFamilyApple10];
         std::vector<fs::path> metal_files;
         std::error_code ec;
         if (fs::exists(kdir, ec)) {
             for (const auto& entry : fs::directory_iterator(kdir, ec)) {
                 if (entry.is_regular_file(ec) && entry.path().extension() == ".metal") {
+                    const auto name = entry.path().filename();
+                    if (!compile_mpp && (name == "sf_mpp.metal" || name == "sf_moe_mpp.metal")) continue;
                     metal_files.push_back(entry.path());
                 }
             }
@@ -316,6 +369,7 @@ bool SfMetalContext::compile_sources(
         std::string dev_name = device_name();
         std::vector<std::string_view> hash_parts;
         hash_parts.push_back("SF_MSL41_FAST_ARCHIVE_V1");
+        hash_parts.push_back(compile_mpp ? "SF_ENABLE_MPP=1" : "SF_DISABLE_MPP=1");
         hash_parts.push_back(dev_name);
         hash_parts.push_back(sf_common_source_);
         for (const auto& u : units) {
@@ -338,6 +392,7 @@ bool SfMetalContext::compile_sources(
             MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
             opts.languageVersion = MTLLanguageVersion4_1;
             opts.mathMode = MTLMathModeFast;
+            if (!compile_mpp) opts.preprocessorMacros = @{ @"SF_DISABLE_MPP" : @1 };
             NSError* cerr = nil;
             NSString* src = [NSString stringWithUTF8String:units[i].preprocessed_src.c_str()];
             libs[i] = [device_ newLibraryWithSource:src options:opts error:&cerr];
@@ -482,6 +537,15 @@ bool SfMetalContext::compile_sources(
 
         for (auto& kv : built_psos) {
             psos_[kv.first] = kv.second;
+        }
+        if (std::getenv("SF_M5_DIAGNOSTICS")) {
+            size_t mpp = 0;
+            for (const auto& fe : all_fns) {
+                if (fe.name.starts_with("sf_mpp_") || fe.name.starts_with("sf_moe_m5_mat_") ||
+                    fe.name.starts_with("sf_qsa_mpp_")) ++mpp;
+            }
+            std::fprintf(stderr, "[superfast] backend=%s mpp_psos=%zu shader_sha256=%s\n",
+                         compile_mpp ? "direct" : "metal", mpp, shader_sha256_.c_str());
         }
         return true;
     }

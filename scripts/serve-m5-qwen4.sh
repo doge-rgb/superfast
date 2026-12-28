@@ -6,6 +6,9 @@ mode=
 pack=models/qwen4-bf16-ll12.sfpack
 draft=
 tokenizer=${SF_TOKENIZER_PATH:-}
+backend=${SF_BACKEND:-}
+verify_rows=${SF_MAX_VERIFY_ROWS:-0}
+unset archive  # An explicit empty path requests the runtime default.
 args=()
 if [[ ${1:-} && $1 != -* ]]; then mode=$1; shift; fi
 while (( $# )); do
@@ -14,6 +17,9 @@ while (( $# )); do
         --draft-model|--draft|--drafter) draft=${2:?missing draft path}; shift ;;
         --tokenizer) tokenizer=${2:?missing tokenizer path}; shift ;;
         --spec-mode) mode=${2:?missing spec mode}; shift ;;
+        --backend) backend=${2:?missing backend}; shift ;;
+        --binary-archive) archive=${2?missing archive path}; shift ;;
+        --max-verify-rows) verify_rows=${2:?missing verify row count}; shift ;;
         *) args+=("$1") ;;
     esac
     shift
@@ -25,7 +31,7 @@ case "$mode" in
     none|off) args+=(--no-sam-copy) ;;
     default|mtp) ;;
     dflash2-tree|dflash2_tree|tree|dflash2|dflash) draft=${draft:-models/qwen4-dflash2-bf16.sfpack} ;;
-    *) echo "Usage: $0 [none|mtp|dflash2-tree] [--pack PATH] [--draft PATH] [server options...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [none|mtp|dflash2-tree] [--backend auto|direct|metal] [--pack PATH] [--draft PATH] [server options...]" >&2; exit 2 ;;
 esac
 if [[ $draft ]]; then args+=(--draft-model "$draft"); fi
 
@@ -46,13 +52,24 @@ if [[ ! $tokenizer ]]; then
     done
 fi
 if [[ $tokenizer ]]; then args+=(--tokenizer "$tokenizer"); fi
-verify_rows=64
-if [[ ${SF_SCALAR_ORDER:-0} == 1 ]]; then
-    verify_rows=32
-    args+=(--no-drafter-q4)
-fi
-exec bin/superfast-serve --model "$pack" --binary-archive build/m5-kernels.binarch \
+# Explicit backend selection wins over the legacy scalar-order switch.
+if [[ ! $backend && ${SF_SCALAR_ORDER:-0} == 1 ]]; then backend=metal; fi
+backend=$(printf '%s' "${backend:-direct}" | tr '[:upper:]' '[:lower:]')
+server=bin/superfast-serve
+case "$backend" in
+    direct) archive=${archive-build/m5-kernels.binarch} ;;
+    metal)
+        if [[ -x bin/metal-ref/superfast-serve ]]; then server=bin/metal-ref/superfast-serve; fi
+        archive=${archive-build/m5-kernels-metal.binarch}
+        args+=(--no-drafter-q4)
+        ;;
+    auto) ;; # Let the runtime select its archive after hardware detection.
+    *) echo "Invalid backend '$backend' (expected auto, direct or metal)" >&2; exit 2 ;;
+esac
+if [[ ${archive:-} ]]; then args+=(--binary-archive "$archive"); fi
+args+=(--backend "$backend")
+exec "${BIN:-$server}" --model "$pack" \
     --model-name qwen4-35b-local --host 127.0.0.1 --port "${PORT:-18080}" \
     --max-slots 8 --max-model-len 1048576 --kv-pool-tokens "${KV_POOL_TOKENS:-524288}" \
-    --max-radix-checkpoints 16 --prefill-chunk-size 4096 --max-verify-rows "${SF_MAX_VERIFY_ROWS:-$verify_rows}" \
+    --max-radix-checkpoints 16 --prefill-chunk-size 4096 --max-verify-rows "$verify_rows" \
     --spec-mode "$mode" --no-bf16-ckpt "${args[@]}"

@@ -3732,13 +3732,12 @@ bool SfRuntime::init_impl(
 ) {
     stats_ = {};
     pso_cache_->stats = &stats_;
-    if (!ctx_.init_device(ctx_cfg, out_err, kRuntimeHelperMsl)) {
+    if (!ctx_.init_device(ctx_cfg, out_err, kRuntimeHelperMsl, model_path)) {
         return false;
     }
 
-    const char* scalar = std::getenv("SF_SCALAR_ORDER");
-    pso_cache_->scalar_order = scalar && !std::strcmp(scalar, "1");
-    pso_cache_->m5 = !pso_cache_->scalar_order && [ctx_.device() supportsFamily:MTLGPUFamilyApple10];
+    pso_cache_->m5 = ctx_.config().enable_mpp;
+    pso_cache_->scalar_order = !pso_cache_->m5;
 
     pso_cache_->dummy_buf = ctx_.alloc_buffer(256ULL, /*shared=*/true, "sf_dummy_zero_buf");
     if (!pso_cache_->dummy_buf.valid()) {
@@ -4803,7 +4802,10 @@ static void encode_qmm_impl(
     }
 
     // Keep the per-row reduction independent of small speculative widths.
-    const bool vector_batch = pc.vector_verify && w.quant_bits == 16u && K % 512u == 0u &&
+    // The grouped Metal path projects the shared LL12 expert separately.
+    // Match the fused short-row dot order even outside single-slot verify.
+    const bool scalar_shared = pc.scalar_order && M <= 12u && w.ll12_moe.valid();
+    const bool vector_batch = (pc.vector_verify || scalar_shared) && w.quant_bits == 16u && K % 512u == 0u &&
                               N % 4u == 0u && p.ld_x % 8u == 0u;
     if (!vector_batch && pc.single_bf16 && M >= 5u && M <= 48u && w.packed_bf16.valid()) {
         const bool ll12 = M <= 24u && w.ll12_packed.valid();
@@ -5843,7 +5845,10 @@ static void encode_moe_layer_impl(
                            row_ll12, q8_decode, stats);
         return;
     }
-    if (M <= 12u || (pc.vector_verify && (q8_decode || (pc.m5 && row_ll12 && M <= 16u)))) {
+    // Classic Metal uses the grouped LL12 kernels even for short batches.
+    // Reserve the compact direct route for the direct backend.
+    const bool short_direct = M <= 12u && (!row_ll12 || pc.m5);
+    if (short_direct || (pc.vector_verify && (q8_decode || (pc.m5 && row_ll12 && M <= 16u)))) {
         // One threadgroup per token underutilizes the GPU at M = 1.
         static const bool split_router = getenv("SF_FUSED_ROUTER") == nullptr;
         // Instead fold top-k into up, retaining the parallel router GEMV.

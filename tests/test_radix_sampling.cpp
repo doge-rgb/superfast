@@ -121,8 +121,12 @@ int main(int argc, char** argv) try {
     check(run(greedy, Cache::Miss) == initial, "reset did not discard old checkpoint");
 
     // A changed suffix must hit the document boundary, then reconstruct
-    // the same recurrent state as the uncached path. Exercise both ends
-    // of the 32..95 token final-chunk range, across multiple chunks.
+    // the same recurrent state as the uncached path. For 287 tokens the
+    // direct backend can keep page four. Metal reserves at least 32 tokens
+    // for the final chunk, leaving three complete pages.
+    sf_engine_info_t info{};
+    success(sf_engine_info(engine, &info), "info");
+    const bool direct = (info.capabilities & SF_CAP_DIRECT_M5) != 0;
     auto generate = [&](const std::vector<int32_t>& ids, uint32_t expected,
                         bool bypass, Sampling sampling) {
         sf_req_params_t req{};
@@ -158,7 +162,8 @@ int main(int argc, char** argv) try {
         check(ref == generate(ids, ids.size(), false, sampled_req), "resampled full continuation");
         ids.back() = ids.back() == 42 ? 43 : 42;
         ref = generate(ids, 0, true, sampled_req);
-        check(ref == generate(ids, 192, false, sampled_req), "resampled partial continuation");
+        const uint32_t boundary = direct && tail == 95u ? 256u : 192u;
+        check(ref == generate(ids, boundary, false, sampled_req), "resampled partial continuation");
     }
     success(sf_engine_reset_cache(engine), "final reset");
     check(metrics().kv_used_pages == 0, "leaked KV pages");

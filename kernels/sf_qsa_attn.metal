@@ -1230,6 +1230,7 @@ kernel void sf_qsa_commit_tree(
     }
 }
 
+#ifndef SF_DISABLE_MPP
 // A prefill tile belongs to one slot. Score eight query rows (four index
 // heads each) against two logical pages. Only completed blocks are ranked.
 #include <metal_tensor>
@@ -1414,3 +1415,4 @@ kernel void sf_qsa_mpp_prefill(
         output[dst] = bfloat(acc[i] * update[rc[1]] * sf_sigmoid(float(gate[dst])));
     }
 }
+#endif // SF_DISABLE_MPP
