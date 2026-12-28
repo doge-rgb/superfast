@@ -48,11 +48,11 @@ fn print_usage(prog: &str) {
            --max-radix-checkpoints <N>   Max cached Radix GDN+conv snapshots (default: 128)\n\
            --prefill-chunk-size <TOKENS> Prefill chunk (auto: 16384 at 512 GiB or more, else 4096)\n\
            --spec-mode <MODE>            dflash2-tree | dflash2 | mtp | none (default: dflash2-tree)\n\
-           --max-verify-rows <N>         Max speculative/copy verify rows at C=1 (default: 32)\n\
+           --max-verify-rows <N>         Max speculative/copy verify rows at C=1 (default: 64 on M5, 32 legacy)\n\
            --default-temperature <FLOAT> Default sampling temperature when omitted (default: 1.0)\n\
            --no-sam-copy                 Disable O(1) Baker Skeleton SAM & Copy drafters\n\
            --no-radix-cache              Disable Radix prefix cache (QSA + GDN S checkpoints)\n\
-           --no-drafter-q4               Keep DFlash2 linear weights in BF16 instead of Q4_G64\n\
+           --no-drafter-q4               Keep native draft head and DFlash2 precision\n\
            --no-bf16-ckpt                Keep parked Radix GDN state checkpoints in FP32\n\
            --mock-test                   Compile C11 mock dylib & run self-test suite (incl. C=64)\n\
            -h, --help                    Print this help message"
@@ -93,7 +93,7 @@ fn parse_cli() -> Result<CliArgs, String> {
     let mut max_radix_checkpoints: u32 = 128;
     let mut prefill_chunk_size: u32 = 0;
     let mut spec_mode: u32 = SF_SPEC_DFLASH2_TREE;
-    let mut max_verify_rows_c1: u32 = 32;
+    let mut max_verify_rows_c1: u32 = 0; // runtime chooses by GPU and scalar-order mode
     let mut enable_radix_cache = true;
     let mut enable_sam_and_copy = true;
     let mut quantize_drafter_q4 = true;

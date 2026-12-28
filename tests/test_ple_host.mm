@@ -116,6 +116,7 @@ NSData* manifest(const char* path) {
 void real(const char* path) {
     NSData* data = manifest(path);
     SfPleHost host;
+    check(!host.release_cold_pages(), "inactive PLE reported advice");
     std::string error;
     check(host.open(data.bytes, data.length, &error) && host.active(), error);
     NSDictionary* json = [NSJSONSerialization JSONObjectWithData:data
@@ -148,10 +149,31 @@ void real(const char* path) {
         work.finish();
         check(reference(t, m, n, read) == result, label);
     };
+    // Admit two requests before the first prefill and collect them out of order.
+    for (auto slot : {1u, 7u}) host.prefetch(ids.data(), 33, 137, 211, slot);
+    host.release_cold_pages(); // May skip in-flight snapshots. Both must remain usable.
+    for (auto slot : {7u, 1u}) {
+        std::vector<uint16_t> result(33 * kHiddenSize);
+        auto work = host.start(ids.data(), meta.data(), 33, result.data(), true, slot);
+        check(work.prefetched, "another slot evicted PLE prefetch");
+        work.finish();
+        check(reference(ids, meta, 33, read) == result, "wrong slot PLE gather");
+    }
     run(ids, meta, 1, false, "decode");
     run(ids, meta, 4, true, "shortened chunk prefetch");
     run(ids, meta, ids.size(), true, "full chunk prefetch");
     check(std::all_of(touched.begin(), touched.end(), [](bool b) { return b; }), "incomplete shard coverage");
+    check(host.release_cold_pages(), "PLE MADV_DONTNEED failed");
+    run(ids, meta, ids.size(), false, "direct gather after MADV_DONTNEED");
+    run(ids, meta, ids.size(), true, "prefetch after MADV_DONTNEED");
+    // A skipped prefetch must retire the prior occupant's snapshot.
+    host.prefetch(ids.data(), 33, 137, 211);
+    host.prefetch(ids.data(), 4, 137, 211);
+    std::vector<uint16_t> short_rows(4 * kHiddenSize);
+    auto fallback = host.start(ids.data(), meta.data(), 4, short_rows.data(), true);
+    fallback.finish();
+    check(!fallback.prefetched && short_rows == reference(ids, meta, 4, read), "stale prefetch after slot reuse");
+    std::puts("[PASS] PLE advice preserves all 128 shards and per-slot prefetch");
     auto other = ids;
     other[8] += 1;
     run(other, meta, 17, true, "stale token IDs");

@@ -116,6 +116,9 @@ struct SfMoETestAccess {
         check(ctx.init(cfg, &error), error);
         test_codec(ctx);
         auto& pc = *rt.pso_cache_;
+        const char* scalar = std::getenv("SF_SCALAR_ORDER");
+        pc.scalar_order = scalar && !std::strcmp(scalar, "1");
+        pc.m5 = !pc.scalar_order && [ctx.device() supportsFamily:MTLGPUFamilyApple10];
         pc.dummy_buf = ctx.alloc_buffer(256, true, "dummy");
         check(pc.dummy_buf.valid(), "dummy allocation failed");
         check(rt.compile_runtime_helper_kernels(&error), error);
@@ -166,7 +169,9 @@ struct SfMoETestAccess {
                 SfRuntimeStats raw_stats{};
                 pc.stats = &raw_stats;
                 run_layer(raw, reference);
-                check(raw_stats.bf16_fallback_dispatches == (m >= 2048 ? 5u : 2u),
+                const bool vec = m >= 2u && m <= 16u && pc.moe_m5_short;
+                const bool mpp = m > 16u && pc.moe_m5_wide;
+                check(raw_stats.bf16_fallback_dispatches == (mpp ? 4u : m >= 2048 ? 5u : 2u),
                       "unexpected BF16 dispatch count");
                 const auto* ids = sc.moe_topk_ids.as<uint32_t>();
                 const auto* weights = sc.moe_topk_weights.as<float>();
@@ -187,9 +192,9 @@ struct SfMoETestAccess {
                 check(std::equal(ref_ids.begin(), ref_ids.end(), ids), "expert IDs differ");
                 check(std::equal(ref_weights.begin(), ref_weights.end(), weights), "routing weights differ");
                 check(stats.bf16_fallback_dispatches == 0 &&
-                      stats.ll12_direct_dispatches == (m <= 12 ? 2u : 0u) &&
-                      stats.ll12_group_dispatches == (m >= 13 && m <= 15 ? 2u : 0u) &&
-                      stats.ll12_tiled_dispatches == (m >= 2048 ? 5u : m >= 16 ? 2u : 0u),
+                      stats.ll12_direct_dispatches == (!vec && m <= 12 ? 2u : 0u) &&
+                      stats.ll12_group_dispatches == (vec || mpp || (m >= 13 && m <= 15) ? 2u : 0u) &&
+                      stats.ll12_tiled_dispatches == (vec ? 0u : mpp ? 2u : m >= 2048 ? 5u : m >= 16 ? 2u : 0u),
                       "unexpected dispatch counts");
                 const auto* expected = reference.as<uint16_t>();
                 const auto* got = sc.branch_out.as<uint16_t>();

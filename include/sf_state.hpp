@@ -188,6 +188,7 @@ struct SfSlotState {
     uint64_t cache_salt_hash = 0ULL;
 
     int32_t  committed_len   = 0;   // total tokens committed into QSA KV + GDN S
+    int32_t  prompt_split    = 0;   // exact structural prefix length, or zero
     int32_t  prefill_cursor  = 0;   // < prompt_len while chunked prefill is in progress
     int32_t  prompt_len      = 0;
     int32_t  dflash_valid_from = 0; // first position of contiguous draft KV coverage
@@ -219,6 +220,7 @@ struct SfSlotState {
         request_id = 0ULL;
         cache_salt_hash = 0ULL;
         committed_len = 0;
+        prompt_split = 0;
         prefill_cursor = 0;
         prompt_len = 0;
         dflash_valid_from = 0;

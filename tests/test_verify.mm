@@ -9,7 +9,7 @@ static void check(bool ok, const std::string& why) {
     if (!ok) throw std::runtime_error(why);
 }
 int main(int argc, char** argv) try { @autoreleasepool {
-    check(argc == 2, "expected pack path");
+    check(argc == 2 || argc == 3, "expected target pack and optional DFlash2 pack");
     SfRuntime rt;
     SfContextConfig cfg;
     cfg.kernels_dir = "kernels";
@@ -19,7 +19,8 @@ int main(int argc, char** argv) try { @autoreleasepool {
     cfg.max_batch_verify_m = 96;
     cfg.prefill_chunk_size = 2048;
     std::string error;
-    check(rt.init(cfg, argv[1], "", true, &error), error);
+    check(rt.init(cfg, argv[1], argc == 3 ? argv[2] : "", true, &error), error);
+    check(rt.has_dflash2(), "verify needs a DFlash2 pack (embedded or second argument)");
     auto& sb = rt.ctx().state_buffers();
     SfSlotState slots[2];
     auto reset_slots = [&] {
@@ -114,6 +115,13 @@ int main(int argc, char** argv) try { @autoreleasepool {
         std::printf("T=%d root changes vs single row %d/%d\n",temp,changed,count);
         check(changed == 0, "root diverged from the single-row reference");
     }
+    for (int temp : {0, 1}) {
+        for (int rows : {49, 63, 64}) {
+            const auto a = run(1, rows, false, temp);
+            check(run(1, rows, false, temp) == a, "wide linear pass is not repeatable");
+        }
+    }
+    std::puts("PASS linear verification at 49, 63 and 64 rows");
     auto commit = [&](bool fork) {
         run(2,8,fork,1);
         std::vector<SfSlotCommitTask> commits(2);
@@ -137,6 +145,19 @@ int main(int argc, char** argv) try { @autoreleasepool {
         run(2,1,false,1);
     };
     commit(true); // crosses a KV page
+    if (rt.m5_enabled()) {
+        for (int pos : {510, 1534}) {
+            prefill(pos - slots[0].committed_len);
+            for (int temp : {0, 1}) {
+                auto root = run(1, 1, false, temp);
+                auto chain = run(1, 16, false, temp);
+                auto tree = run(1, 16, true, temp);
+                check(root[0] == chain[0] && root[0] == tree[0] && chain[1] == tree[1],
+                      "attention split threshold changed common winners");
+            }
+        }
+        std::puts("PASS per-row QSA split thresholds");
+    }
     prefill(2049-slots[0].committed_len);
     commit(false); // crosses the first sparse block
     run(2,24,false,0);

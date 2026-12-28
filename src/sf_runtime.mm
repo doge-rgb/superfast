@@ -5,6 +5,7 @@
 // ============================================================================
 
 #include "sf_runtime.h"
+#include "sf_mtp_companion.h"
 #ifdef SF_VERIFY_PROBE
 #include "bench/m5_verify_trace.hpp"
 #endif
@@ -14,8 +15,12 @@
 #include <dispatch/dispatch.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -3205,6 +3210,8 @@ inline void bind_buf(
 struct SfRuntime::PipelineCache {
     using PsoRef = __unsafe_unretained id<MTLComputePipelineState>;
     SfRuntimeStats* stats = nullptr;
+    bool scalar_order = false;
+    bool m5 = false;
 
     SfBufferSlice dummy_buf;
 
@@ -3221,6 +3228,10 @@ struct SfRuntime::PipelineCache {
     PsoRef qmm_router_2048         = nil;
     PsoRef qmm_rowmajor_m1        = nil;
     PsoRef qmm_rowmajor_q4_g64    = nil;
+    PsoRef mpp_q8[3] = {}, mpp_bf16[3] = {};
+    PsoRef qmm_pair_q8_g64        = nil;
+    PsoRef qmm_q8_rows16 = nil, qmm_router_rows = nil, lm_q8_rows = nil;
+    PsoRef hc_mix_q8[3] = {}, mpp_hc_up[2][2] = {};
     PsoRef qmm_decode_q8_g64      = nil;
     PsoRef qmm_rowmajor           = nil;
     PsoRef ple_value_q4          = nil;
@@ -3240,6 +3251,9 @@ struct SfRuntime::PipelineCache {
     PsoRef lm_top16_reduce        = nil;
 
     // `kernels/sf_hc_ple.metal` + runtime HC PSOs
+    PsoRef mpp_hc_split[2] = {}, mpp_hc_reduce = nil;
+    PsoRef hc_reg_down[2] = {}, hc_reg_up[2][2] = {};
+    bool hc_reg = false;
     PsoRef hc_norm_8192           = nil;
     PsoRef hc_norm_down_m1        = nil;
     PsoRef hc_inject_norm_down_m1 = nil;
@@ -3261,6 +3275,10 @@ struct SfRuntime::PipelineCache {
     PsoRef ple_commit             = nil;
 
     // `kernels/sf_moe.metal` + runtime MoE PSOs
+    bool moe_m5_short = false, moe_m5_wide = false;
+    PsoRef moe_m5_route_short = nil, moe_m5_buckets = nil, moe_m5_combine = nil;
+    PsoRef moe_m5_vec[3][2] = {};    // format, up/down
+    PsoRef moe_m5_mat[3][4][2] = {}; // format, tile rows, up/down
     PsoRef moe_router_topk_only   = nil;
     PsoRef moe_ll12_up_select       = nil;
     PsoRef moe_ll12_down_parallel9  = nil;
@@ -3324,6 +3342,9 @@ struct SfRuntime::PipelineCache {
 
     // `kernels/sf_qsa_attn.metal`
     PsoRef qsa_prep_kv_idx      = nil;
+    PsoRef qsa_mpp_score        = nil;
+    PsoRef qsa_rank_prefill     = nil;
+    PsoRef qsa_mpp_prefill      = nil;
     PsoRef qsa_select_blocks    = nil;
     PsoRef qsa_attn_decode      = nil;
     PsoRef qsa_attn_split_red   = nil;
@@ -3340,17 +3361,369 @@ struct SfRuntime::PipelineCache {
     PsoRef dflash_conv_fin      = nil;
     PsoRef dflash_attn_blk8     = nil;
     PsoRef dflash_swiglu        = nil;
+    PsoRef df_append5 = nil, df_gate8 = nil;
+    SfBufferSlice df_kv, df_norm;
     PsoRef dflash_extract_top16 = nil;
     PsoRef rt_dflash_top16_s1   = nil;
     PsoRef rt_dflash_top16_s2   = nil;
     PsoRef df_top32 = nil, df_edges32 = nil;
     PsoRef dflash_cand_sel      = nil;
+    PsoRef df_project_ids = nil, df_project_q4 = nil, df_restore_ids = nil;
 };
 
-SfRuntime::SfRuntime() : pso_cache_(std::make_unique<PipelineCache>()) {}
-SfRuntime::~SfRuntime() = default;
+bool SfRuntime::m5_enabled() const noexcept { return pso_cache_->m5; }
 
-bool SfRuntime::init(
+static void read_proposal(const SfScratchArena& sc, SfSlotDraftProposal& draft,
+                          uint32_t b, uint32_t D, uint32_t K, bool tree) {
+    draft.valid = true;
+    draft.source = spec::kDraftDFlash2;
+    const auto* ids = sc.dflash_top16_ids.as<int32_t>() + b * D * K;
+    const auto* prob = sc.dflash_sel_scores.as<float>() + b * D * K * K;
+    int rank = 0;
+    float survival = 1.f;
+    for (uint32_t p = 0; p < D; ++p) {
+        const float* q = prob + p * K * K + rank * K;
+        rank = int(std::max_element(q, q + K) - q);
+        draft.primary_chain.push_back(ids[p * K + rank]);
+        draft.survival_probs[p] = (survival *= q[rank]);
+    }
+    if (!tree) return;
+
+    // Expected accepted length is the sum of prefix masses. A child
+    // cannot exceed its parent, so best-first expansion is optimal
+    // for every node budget under the estimated conditionals.
+    struct Edge { int parent; uint32_t depth, rank; float mass; };
+    auto lower = [](const Edge& a, const Edge& b) { return a.mass < b.mass; };
+    std::vector<Edge> heap;
+    heap.reserve(K * 16);
+    Edge node{0, 0, 0, 1.f};
+    for (int i = 0; i < 15; ++i) {
+        if (node.depth < D) {
+            const auto* q = prob + node.depth * K * K + node.rank * K;
+            for (unsigned r = 0; r < K; ++r) {
+                heap.push_back({i, node.depth + 1, r, node.mass * q[r]});
+                std::push_heap(heap.begin(), heap.end(), lower);
+            }
+        }
+        std::pop_heap(heap.begin(), heap.end(), lower);
+        node = heap.back();
+        heap.pop_back();
+        draft.ranked.push_back({node.parent, ids[(node.depth - 1) * K + node.rank], node.mass});
+    }
+}
+
+struct SfRuntime::DraftPrefix {
+    id<MTLCommandBuffer> cb;
+};
+
+// Renew the residency request without submitting GPU work. A zero deadline
+// parks the worker indefinitely. Only a transition out of idle needs a lock.
+class ResidencyKeepAlive {
+    using Clock = std::chrono::steady_clock;
+    const int64_t grace_ms_;
+    std::atomic<int64_t> deadline_{0};
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    bool stop_ = false;
+    std::thread worker_;
+
+    static int64_t now_ms() noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+    }
+
+    static bool has_headroom() noexcept {
+        vm_statistics64_data_t vm{};
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        const auto host = mach_host_self();
+        const auto rc = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count);
+        mach_port_deallocate(mach_task_self(), host);
+        return rc == KERN_SUCCESS && (uint64_t(vm.free_count) + vm.inactive_count) * vm_page_size >= (2ULL << 30);
+    }
+
+public:
+    ResidencyKeepAlive(id<MTLResidencySet> set, int seconds) : grace_ms_(seconds * 1000), worker_([this, set] {
+        std::unique_lock lock(mutex_);
+        while (!stop_) {
+            wake_.wait(lock, [this] { return stop_ || deadline_.load() != 0; });
+            if (stop_ || wake_.wait_for(lock, std::chrono::milliseconds(850), [this] { return stop_; })) return;
+            auto expires = deadline_.load();
+            if (now_ms() >= expires) {
+                // A simultaneous touch must not be lost when we go to sleep.
+                deadline_.compare_exchange_strong(expires, 0);
+                continue;
+            }
+            lock.unlock();
+            if (has_headroom()) {
+                @autoreleasepool { [set requestResidency]; }
+            }
+            lock.lock();
+        }
+    }) {}
+
+    void touch() {
+        if (deadline_.exchange(now_ms() + grace_ms_) == 0) {
+            std::lock_guard lock(mutex_);
+            wake_.notify_one();
+        }
+    }
+
+    ~ResidencyKeepAlive() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_one();
+        worker_.join();
+    }
+};
+
+// The command buffer retains no resource references. Its inputs stay in the
+// runtime arena until the event is observed. Four control records rotate, but
+// the shared scratch permits only one outstanding producer on this queue.
+struct SfRuntime::Pending {
+    std::unique_ptr<ResidencyKeepAlive> residency;
+    void touch_residency() { if (residency) residency->touch(); }
+    SfBufferSlice prime_ids, prime_meta;
+    struct alignas(128) Control {
+        id<MTLCommandBuffer> cb = nil;
+        uint64_t ticket = 0;
+        uint32_t depth = 0, width = 0;
+        bool tree = false;
+        std::chrono::steady_clock::time_point submitted;
+    } banks[4];
+    unsigned current = 0;
+    Control& active() { return banks[current]; }
+    void launch(SfMetalContext& ctx, id<MTLCommandBuffer> cb,
+                uint32_t depth = 0, uint32_t width = 0, bool tree = false) {
+        current = (current + 1) % 4;
+        auto& c = active();
+        c.cb = cb;
+        c.depth = depth;
+        c.width = width;
+        c.tree = tree;
+        c.submitted = std::chrono::steady_clock::now();
+        c.ticket = ctx.commit_and_signal(cb);
+    }
+};
+
+bool SfRuntime::has_tail() const noexcept { return pending_->active().ticket != 0; }
+
+bool SfRuntime::finish_tail(SfSlotDraftProposal* draft, double* ms, std::string* error) {
+    auto& c = pending_->active();
+    if (!c.ticket) return true;
+    const bool ok = ctx_.wait_ticket(c.ticket, c.cb, nullptr, error);
+    if (ms) {
+        const double gpu = c.cb.GPUEndTime - c.cb.GPUStartTime;
+        *ms = gpu > 0 ? 1000. * gpu : std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - c.submitted).count();
+    }
+    c.ticket = 0;
+    c.cb = nil;
+    if (ok && c.depth && draft) read_proposal(ctx_.scratch(), *draft, 0, c.depth, c.width, c.tree);
+    return ok;
+}
+
+// Materialize proposal-only overlays on the same device as the target. Each
+// source remains valid in the mapped pack. In particular the head argument is
+// a copy of the target view and is never the verifier's own tensor.
+static bool prepare_m5_draft(SfMetalContext& ctx, const SfBufferSlice& dummy, SfDFlashWeights& df,
+                             SfWeightTensor& head, bool enabled, std::string* err) {
+    auto fail = [&](const char* text) {
+        if (err) *err = text;
+        return false;
+    };
+    const char* head_env = std::getenv("SF_DFLASH_HEAD_BITS");
+    const char* linear_env = std::getenv("SF_DFLASH_LINEAR_BITS");
+    if (head_env && std::strcmp(head_env, "0") && std::strcmp(head_env, "4"))
+        return fail("SF_DFLASH_HEAD_BITS must be 0 (native) or 4");
+    if (linear_env && std::strcmp(linear_env, "4") && std::strcmp(linear_env, "8") && std::strcmp(linear_env, "16"))
+        return fail("SF_DFLASH_LINEAR_BITS must be 4, 8 or 16");
+    const bool q4_head = head_env ? *head_env == '4' : enabled;
+    const uint32_t bits = linear_env ? std::atoi(linear_env) : (enabled ? 4 : 16);
+
+    struct Job {
+        SfBufferSlice src, src_sb;
+        SfWeightTensor* dst;
+        uint32_t input_bits;
+    };
+    std::vector<Job> jobs;
+    auto convert = [&](SfWeightTensor& t, uint32_t target_bits) {
+        if (!t.valid() || t.quant_bits <= target_bits) return true;
+        // Only BF16 or group-64 affine inputs have a supported converter.
+        if (t.quant_bits != 16 && !(t.quant_bits == 8 && t.group_size == 64 && t.sb.valid()))
+            return true;
+        const uint64_t elements = t.shape[0] * t.shape[1];
+        if (t.ndim != 2 || !elements || t.shape[0] % 8 || t.shape[1] % 64 ||
+            elements % 1024 || elements > UINT32_MAX || t.data.nbytes < elements * t.quant_bits / 8 ||
+            (t.quant_bits == 8 && t.sb.nbytes < elements / 16)) return false;
+        jobs.push_back({t.data, t.sb, &t, t.quant_bits});
+        t.data = ctx.alloc_buffer(elements * target_bits / 8, false, "draft codes");
+        t.sb = ctx.alloc_buffer(elements / 16, false, "draft scales");
+        t.bias = {};
+        t.swizzled = {};
+        t.group_size = 64;
+        t.flags = pack::SF_TENSOR_FLAG_INTERLEAVED_SB;
+        t.quant_bits = target_bits;
+        t.dtype = target_bits == 4 ? pack::SF_DTYPE_Q4_AFFINE : pack::SF_DTYPE_Q8_AFFINE;
+        if (target_bits == 4) {
+            t.swizzled = ctx.alloc_buffer(elements / 2, false, "draft split-K Q4");
+            t.flags |= pack::SF_TENSOR_FLAG_HAS_SWIZZLE;
+            if (!t.has_swizzle()) return false;
+        }
+        return t.data.valid() && t.sb.valid();
+    };
+    if (q4_head && !convert(head, 4)) return fail("Cannot allocate Q4 draft head");
+    // Context append keeps the original K/V aliases and its packed BF16
+    // fast path. Only the block's fused QKV view gets a new backing buffer.
+    if (!convert(df.fc, bits) || !convert(df.cand_hproj, bits))
+        return fail("Cannot allocate DFlash2 context or candidate projection");
+    for (auto& layer : df.layers) {
+        if (!convert(layer.o_proj, bits) || !convert(layer.mlp_down, bits) ||
+            !(layer.qkv_fused.valid() ? convert(layer.qkv_fused, bits) : convert(layer.q_proj, bits)) ||
+            !(layer.mlp_gate_up.valid() ? convert(layer.mlp_gate_up, bits)
+                : convert(layer.mlp_gate, bits) && convert(layer.mlp_up, bits)))
+            return fail("Cannot allocate DFlash2 block projections");
+    }
+    if (jobs.empty()) return ctx.commit_residency(err);
+    auto quant = ctx.get_pso("sf_df_quant_affine");
+    auto swizzle = ctx.get_pso("sf_df_swizzle");
+    if (!quant || !swizzle || quant.threadExecutionWidth != 32u)
+        return fail("Missing DFlash2 affine conversion pipeline");
+    if (!ctx.commit_residency(err)) return false;
+    auto cb = ctx.new_command_buffer();
+    auto enc = [cb computeCommandEncoder];
+    if (!enc) return fail("Cannot encode DFlash2 affine conversion");
+    for (const auto& j : jobs) {
+        const auto& t = *j.dst;
+        const uint32_t K = t.shape[1];
+        const uint64_t elements = t.shape[0] * K;
+        const uint32_t cfg[] = {j.input_bits, t.quant_bits};
+        [enc setComputePipelineState:quant];
+        bind_buf(enc, j.src, dummy, 0);
+        bind_buf(enc, j.src_sb, dummy, 1);
+        bind_buf(enc, t.data, dummy, 2);
+        bind_buf(enc, t.sb, dummy, 3);
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(elements / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (t.has_swizzle()) {
+            [enc setComputePipelineState:swizzle];
+            bind_buf(enc, t.data, dummy, 0);
+            bind_buf(enc, t.swizzled, dummy, 1);
+            [enc setBytes:&K length:sizeof(K) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(elements / 1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    }
+    [enc endEncoding];
+    if (!ctx.submit_and_wait(cb, nullptr, err)) return false;
+    // The shared event may signal before the command buffer finishes
+    // retiring its unretained source references. This is an init-only wait.
+    [cb waitUntilCompleted];
+    return cb.status == MTLCommandBufferStatusCompleted || fail("Draft conversion failed");
+}
+
+// Only the standalone pack can be retired. The block uses fused QKV and
+// gate/up when present, but long context appends still read the original
+// K/V subviews. The two BF16 candidate codebooks are live at every width.
+static bool compact_m5_draft(SfMetalContext& ctx, SfDFlashWeights& df, id<MTLBuffer> source) {
+    if (df.fc.data.buffer == source) return false; // native or already quantized
+    std::vector<SfBufferSlice*> live;
+    uint64_t bytes = 0;
+    auto collect = [&](SfWeightTensor& w) {
+        for (auto* s : {&w.data, &w.sb, &w.bias, &w.swizzled, &w.ll12_moe, &w.ll12_moe_side}) {
+            if (s->buffer != source) continue;
+            live.push_back(s);
+            bytes += pack::align_up_u64(s->nbytes, kTensorAlignBytes);
+        }
+    };
+    for (auto* w : {&df.fc, &df.hidden_norm, &df.final_norm, &df.cand_hproj,
+                    &df.cand_pred_cb, &df.cand_succ_cb}) collect(*w);
+    for (auto& l : df.layers) {
+        for (auto* w : {&l.in_norm, &l.attn_conv_base, &l.attn_conv_proj, &l.qkv_fused,
+                        &l.k_proj, &l.v_proj, &l.o_proj, &l.q_norm, &l.k_norm, &l.post_norm,
+                        &l.mlp_conv_base, &l.mlp_conv_proj, &l.mlp_gate_up, &l.mlp_down}) collect(*w);
+        if (!l.qkv_fused.valid()) collect(l.q_proj);
+        if (!l.mlp_gate_up.valid()) { collect(l.mlp_gate); collect(l.mlp_up); }
+    }
+    if (!bytes || bytes >= source.length) return false;
+    auto slab = ctx.alloc_buffer(bytes, true, "DFlash residual weights");
+    if (!slab.valid()) return false;
+    uint64_t offset = 0;
+    for (auto* s : live) {
+        auto dst = slab.subslice(offset, s->nbytes);
+        std::memcpy(dst.host_ptr, s->host_ptr, s->nbytes);
+        *s = dst;
+        offset += pack::align_up_u64(s->nbytes, kTensorAlignBytes);
+    }
+    for (auto& l : df.layers) {
+        if (l.qkv_fused.valid()) l.q_proj = {};
+        if (l.mlp_gate_up.valid()) l.mlp_gate = l.mlp_up = {};
+    }
+    if (std::getenv("SF_M5_DIAGNOSTICS"))
+        std::fprintf(stderr, "[superfast] draft_pack_bytes=%llu draft_retained_bytes=%llu\n",
+                     (unsigned long long)source.length, (unsigned long long)bytes);
+    return true;
+}
+
+SfRuntime::SfRuntime() : pending_(std::make_unique<Pending>()), pso_cache_(std::make_unique<PipelineCache>()) {}
+SfRuntime::~SfRuntime() { finish_tail(nullptr, nullptr, nullptr); }
+
+bool SfRuntime::init(const SfContextConfig& cfg, const std::string& model_path,
+                     const std::string& draft_model_path, bool quantize_drafter_q4,
+                     std::string* out_err) {
+    if (!init_impl(cfg, model_path, draft_model_path, quantize_drafter_q4, out_err)) return false;
+    if (!m5_enabled()) return true;
+
+    // Fault in the target and exercise the wide and narrow PSOs before the
+    // engine admits its first request. Pool page 0 is still unowned here.
+    @autoreleasepool {
+        const auto start = std::chrono::steady_clock::now();
+        const auto saved = stats_;
+        state::SfSlotState slot;
+        slot.active = true;
+        slot.slot_id = 0;
+        slot.spec_mode = weights_.dflash.loaded ? SF_SPEC_DFLASH2_TREE : SF_SPEC_NONE;
+        slot.prompt_len = std::min(32u, ctx_.scratch().max_m);
+        slot.tokens.assign(slot.prompt_len, 233);
+        slot.page_table.push_back(0);
+        ctx_.mark_slot_needs_zero(0);
+        SfPrefillResult p;
+        if (!run_prefill_chunk(slot, slot.tokens.data(), slot.prompt_len, {}, true, false, &p, out_err))
+            return false;
+        for (unsigned rows : {1u, 16u}) {
+            if (rows > ctx_.scratch().max_verify_m) continue;
+            SfSlotVerifyTask t;
+            t.slot = &slot;
+            t.plan.init_root(p.greedy_token, slot.committed_len, slot.ple_hist.prev1, slot.ple_hist.prev2);
+            for (unsigned i = 1; i < rows; ++i)
+                t.plan.add_child(i - 1, 400 + i, spec::kDraftDFlash2);
+            SfBatchVerifyOutput v;
+            if (!run_verify_forward({t}, &v, out_err)) return false;
+        }
+        ctx_.mark_slot_needs_zero(0);
+        auto reset = ctx_.new_command_buffer();
+        if (!ctx_.encode_pending_slot_zeros(reset, &slot.slot_id, 1) ||
+            !ctx_.submit_and_wait(reset, nullptr, out_err)) return false;
+        stats_ = saved;
+        const char* grace = std::getenv("SF_M5_STARTUP_RESIDENCY_SECONDS");
+        const int seconds = grace ? int(std::clamp(std::strtol(grace, nullptr, 10), 0L, 600L)) : 120;
+        if (seconds && ctx_.residency_set()) {
+            try {
+                pending_->residency = std::make_unique<ResidencyKeepAlive>(ctx_.residency_set(), seconds);
+                pending_->touch_residency();
+            } catch (const std::system_error&) {
+                // Renewal is optional. The queue still requests residency on use.
+            }
+        }
+        if (std::getenv("SF_M5_DIAGNOSTICS")) {
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            std::fprintf(stderr, "[superfast] archive_hit=%d prewarm_ms=%.2f\n",
+                         int(ctx_.binary_archive_hit()), std::chrono::duration<double, std::milli>(elapsed).count());
+        }
+        return true;
+    }
+}
+
+bool SfRuntime::init_impl(
     const SfContextConfig& ctx_cfg,
     const std::string& model_path,
     const std::string& draft_model_path,
@@ -3359,9 +3732,13 @@ bool SfRuntime::init(
 ) {
     stats_ = {};
     pso_cache_->stats = &stats_;
-    if (!ctx_.init_device(ctx_cfg, out_err)) {
+    if (!ctx_.init_device(ctx_cfg, out_err, kRuntimeHelperMsl)) {
         return false;
     }
+
+    const char* scalar = std::getenv("SF_SCALAR_ORDER");
+    pso_cache_->scalar_order = scalar && !std::strcmp(scalar, "1");
+    pso_cache_->m5 = !pso_cache_->scalar_order && [ctx_.device() supportsFamily:MTLGPUFamilyApple10];
 
     pso_cache_->dummy_buf = ctx_.alloc_buffer(256ULL, /*shared=*/true, "sf_dummy_zero_buf");
     if (!pso_cache_->dummy_buf.valid()) {
@@ -3390,11 +3767,20 @@ bool SfRuntime::init(
 
     // Optional heads determine the page stride, even when the initial request
     // mode is "none". Per-request mode overrides can use any loaded head.
-    if (!ctx_.init_pools(loader_.has_mtp(), ctx_cfg.enable_dflash2 || loader_.has_dflash2(), out_err))
+    const char* companion = std::getenv("SF_MTP_COMPANION");
+    if (pso_cache_->m5 && companion && *companion && std::strcmp(companion, "0") &&
+        !loader_.has_mtp() && loader_.header().default_quant_bits == 8u && loader_.has_dflash2()) {
+        if (!std::strcmp(companion, "1")) companion = "models/qwen4-bf16-ll12.sfpack";
+        companion_ = std::make_unique<SfMtpCompanion>();
+        const auto* q8 = std::getenv("SF_MTP_Q8");
+        if (!companion_->load(ctx_, companion, q8 && !std::strcmp(q8, "1"), out_err)) return false;
+    }
+    if (!ctx_.init_pools(loader_.has_mtp() || has_companion(), ctx_cfg.enable_dflash2 || loader_.has_dflash2(), out_err))
         return false;
 
     const bool compact = loader_.header().version == pack::kSfPackVersionV2;
     uint64_t mapped = loader_.metal_buffer().length;
+    if (companion_) mapped += companion_->buffer.length;
     if (loader_.draft_metal_buffer() != loader_.metal_buffer()) mapped += loader_.draft_metal_buffer().length;
     auto account = [&]() {
         const auto& sb = ctx_.state_buffers();
@@ -3415,7 +3801,9 @@ bool SfRuntime::init(
     if (loader_.metal_buffer() != nil) {
         if (!ctx_.register_external_buffer(loader_.metal_buffer(), out_err)) return false;
     }
-    if (loader_.draft_metal_buffer() != nil && loader_.draft_metal_buffer() != loader_.metal_buffer()) {
+    // M5 binds the pack directly for the one-time conversion. Only register
+    // it for the queue lifetime when conversion leaves live references.
+    if (!pso_cache_->m5 && loader_.draft_metal_buffer() != nil && loader_.draft_metal_buffer() != loader_.metal_buffer()) {
         if (!ctx_.register_external_buffer(loader_.draft_metal_buffer(), out_err)) return false;
     }
 
@@ -3427,6 +3815,17 @@ bool SfRuntime::init(
         return false;
     }
 
+    if (pso_cache_->m5 && weights_.mtp.loaded && weights_.dflash.loaded) {
+        // CPU staging for the anchor must not replace metadata still needed
+        // by the prompt's MTP encoder on the same unsubmitted command buffer.
+        auto& sc = ctx_.scratch();
+        pending_->prime_ids = ctx_.alloc_buffer(sc.max_m * sizeof(int32_t), true, "mtp prompt ids");
+        pending_->prime_meta = ctx_.alloc_buffer(sc.max_m * sizeof(SfTokenRowMeta), true, "mtp prompt rows");
+        if (!pending_->prime_ids.valid() || !pending_->prime_meta.valid()) {
+            if (out_err) *out_err = "Failed to allocate MTP prompt metadata";
+            return false;
+        }
+    }
     if (!prepare_bf16_projections(out_err)) return false;
     ll12_verify_ = false;
     if (!prepare_bf16_lossless(out_err)) return false;
@@ -3439,6 +3838,20 @@ bool SfRuntime::init(
     draft_head_.ll12 = {};
     draft_head_.ll12_packed = {};
     draft_head_.packed_bf16 = {};
+    if (pso_cache_->m5 && weights_.dflash.loaded) {
+        @autoreleasepool {
+            if (!prepare_m5_draft(ctx_, pso_cache_->dummy_buf, weights_.dflash, draft_head_,
+                                  quantize_drafter_q4, out_err)) return false;
+            id<MTLBuffer> draft = loader_.draft_metal_buffer();
+            if (draft && draft != loader_.metal_buffer()) {
+                if (compact_m5_draft(ctx_, weights_.dflash, draft)) {
+                    mapped -= draft.length;
+                    loader_.release_attached_draft_gpu();
+                } else if (!ctx_.register_external_buffer(draft, out_err)) return false;
+            }
+        }
+        return ctx_.commit_residency(out_err) && account();
+    }
     if (!quantize_drafter_q4 || !weights_.dflash.loaded || draft_head_.quant_bits != 16u)
         return ctx_.commit_residency(out_err);
 
@@ -3469,6 +3882,8 @@ bool SfRuntime::init(
     [enc setComputePipelineState:swizzle];
     bind_buf(enc, head.data, dummy, 0);
     bind_buf(enc, head.swizzled, dummy, 1);
+    constexpr uint32_t K = kDFlashHiddenSize;
+    [enc setBytes:&K length:sizeof(K) atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(elements / 8 / 128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc endEncoding];
     return ctx_.submit_and_wait(cb, nullptr, out_err);
@@ -3479,9 +3894,13 @@ bool SfRuntime::init(
 bool SfRuntime::prepare_bf16_projections(std::string* out_err) {
     if (!is_full_bf16() || weights_.lm_head.quant_bits != 16u) return true;
     std::vector<SfWeightTensor*> projections = {&weights_.lm_head};
-    for (auto& l : weights_.layers) {
-        projections.push_back(l.is_full_attn ? &l.qsa.fused_qkv_idx : &l.gdn.fused_in_proj);
-        projections.push_back(l.is_full_attn ? &l.qsa.o_proj : &l.gdn.out_proj);
+    // M5 dense projections read canonical tensors in both the vector and
+    // MPP paths. Only the head still uses the split-K packed layout.
+    if (!pso_cache_->m5) {
+        for (auto& l : weights_.layers) {
+            projections.push_back(l.is_full_attn ? &l.qsa.fused_qkv_idx : &l.gdn.fused_in_proj);
+            projections.push_back(l.is_full_attn ? &l.qsa.o_proj : &l.gdn.out_proj);
+        }
     }
     uint64_t bytes = 0;
     for (auto* w : projections) {
@@ -3649,7 +4068,7 @@ bool SfRuntime::prepare_bf16_lossless(std::string* out_err) {
     for (const auto& l : weights_.layers) {
         const auto& moe = l.moe;
         const auto& in = l.is_full_attn ? l.qsa.fused_qkv_idx : l.gdn.fused_in_proj;
-        ll12_verify_ &= in.ll12.valid() && in.ll12_packed.valid() &&
+        ll12_verify_ &= in.ll12.valid() && (pso_cache_->m5 || in.ll12_packed.valid()) &&
             moe.experts_gate_up.ll12_moe.valid() && moe.experts_down.ll12_moe.valid() &&
             moe.shared_gate_up.ll12_moe.valid() && moe.shared_down.ll12_moe.valid() &&
             moe.experts_gate_up.ll12_moe_side.valid() && moe.experts_down.ll12_moe_side.valid() &&
@@ -3662,8 +4081,13 @@ bool SfRuntime::prepare_bf16_lossless(std::string* out_err) {
 bool SfRuntime::bind_all_weights(std::string* out_err) {
     using namespace sf::pack;
 
+    auto lookup = [&](int32_t layer, SfTensorRole role) -> const SfTensorView& {
+        if (layer == 40 && companion_ && size_t(role) < companion_->views.size())
+            return companion_->views[role];
+        return loader_.get(layer, role);
+    };
     auto req = [&](int32_t layer_idx, SfTensorRole role, const char* desc_label, bool* ok) -> SfWeightTensor {
-        SfWeightTensor w = view_to_weight(loader_.get(layer_idx, role));
+        SfWeightTensor w = view_to_weight(lookup(layer_idx, role));
         if (!w.valid() && *ok) {
             *ok = false;
             if (out_err) {
@@ -3674,7 +4098,7 @@ bool SfRuntime::bind_all_weights(std::string* out_err) {
         return w;
     };
     auto opt = [&](int32_t layer_idx, SfTensorRole role) -> SfWeightTensor {
-        return view_to_weight(loader_.get(layer_idx, role));
+        return view_to_weight(lookup(layer_idx, role));
     };
 
     bool ok = true;
@@ -3785,7 +4209,7 @@ bool SfRuntime::bind_all_weights(std::string* out_err) {
         );
     }
 
-    if (loader_.has_mtp()) {
+    if (loader_.has_mtp() || has_companion()) {
         weights_.mtp.pre_norm_emb  = req(40, SF_ROLE_MTP_PRE_NORM_EMB,  "mtp.pre_norm_emb",  &ok);
         weights_.mtp.pre_norm_hid  = req(40, SF_ROLE_MTP_PRE_NORM_HID,  "mtp.pre_norm_hid",  &ok);
         weights_.mtp.fc_emb        = req(40, SF_ROLE_MTP_FC_EMB,        "mtp.fc_emb",        &ok);
@@ -3844,10 +4268,9 @@ bool SfRuntime::bind_all_weights(std::string* out_err) {
 }
 
 bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
-    if (!ctx_.compile_kernels_dir(ctx_.config().kernels_dir, ctx_.config().binary_archive_path, out_err)) {
-        return false;
-    }
-    if (!ctx_.compile_inline_msl("sf_runtime_helpers.metal", kRuntimeHelperMsl, /*prepend_sf_common=*/true, out_err)) {
+    // Standalone kernel fixtures may initialize the context without the runtime.
+    if (!ctx_.get_pso("sf_rt_moe_topk_parallel") &&
+        !ctx_.compile_inline_msl("sf_runtime_helpers.metal", kRuntimeHelperMsl, /*prepend_sf_common=*/true, out_err)) {
         return false;
     }
 
@@ -3885,6 +4308,25 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.qmm_router_2048         = fetch("sf_qmm_router_2048", true);
     pc.qmm_rowmajor_m1        = fetch("sf_rt_qmm_rowmajor_m1",        true);
     pc.qmm_rowmajor_q4_g64    = fetch("sf_qmm_rowmajor_gemv_q4_g64", true);
+    if (pc.m5) {
+        constexpr const char* q8[] = {"sf_mpp_q8_16", "sf_mpp_q8_32", "sf_mpp_q8_64"};
+        constexpr const char* bf[] = {"sf_mpp_bf16_16", "sf_mpp_bf16_32", "sf_mpp_bf16_64"};
+        for (unsigned i = 0; i < 3; ++i) {
+            pc.mpp_q8[i] = fetch(q8[i], true);
+            pc.mpp_bf16[i] = fetch(bf[i], true);
+        }
+        pc.qmm_pair_q8_g64 = fetch("sf_qmm_pair_q8_g64", true);
+        pc.qmm_q8_rows16 = fetch("sf_qmm_q8_rows16", true);
+        pc.qmm_router_rows = fetch("sf_qmm_router_rows", true);
+        pc.lm_q8_rows = fetch("sf_lm_head_q8_rows", true);
+        pc.hc_mix_q8[0] = fetch("sf_hc_mix_q8_4", true);
+        pc.hc_mix_q8[1] = fetch("sf_hc_mix_q8_8", true);
+        pc.hc_mix_q8[2] = fetch("sf_hc_mix_q8_16", true);
+        pc.mpp_hc_up[0][0] = fetch("sf_mpp_hc_up_bf16_16", true);
+        pc.mpp_hc_up[0][1] = fetch("sf_mpp_hc_up_bf16_64", true);
+        pc.mpp_hc_up[1][0] = fetch("sf_mpp_hc_up_q8_16", true);
+        pc.mpp_hc_up[1][1] = fetch("sf_mpp_hc_up_q8_64", true);
+    }
     pc.qmm_decode_q8_g64      = fetch("sf_qmm_decode_q8_g64", true);
     pc.qmm_rowmajor           = fetch("sf_qmm_rowmajor_gemv",         true);
     pc.ple_value_q4           = fetch("sf_rt_ple_value_q4",           true);
@@ -3903,6 +4345,21 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.lm_top16_gumbel_stage1 = fetch("sf_lm_head_top16_gumbel_stage1", true);
     pc.lm_top16_reduce        = fetch("sf_lm_head_top16_reduce",      true);
 
+    if (pc.m5) {
+        pc.hc_reg_down[0] = fetch("sf_hc_reg_down_bf16", true);
+        pc.hc_reg_down[1] = fetch("sf_hc_reg_down_q8", true);
+        pc.hc_reg_up[0][0] = fetch("sf_hc_reg_up_bf16_1", true);
+        pc.hc_reg_up[0][1] = fetch("sf_hc_reg_up_bf16_4", true);
+        pc.hc_reg_up[1][0] = fetch("sf_hc_reg_up_q8_1", true);
+        pc.hc_reg_up[1][1] = fetch("sf_hc_reg_up_q8_4", true);
+        const char* hc_reg = std::getenv("SF_HC_REG");
+        // Retain the two-dispatch variant for A/B tests. Repeated RMS work
+        // was slower than the three-dispatch path on the 40-core M5 Max.
+        pc.hc_reg = hc_reg && !std::strcmp(hc_reg, "1");
+        pc.mpp_hc_split[0] = fetch("sf_mpp_hc_split_bf16", true);
+        pc.mpp_hc_split[1] = fetch("sf_mpp_hc_split_q8", true);
+        pc.mpp_hc_reduce = fetch("sf_mpp_hc_reduce", true);
+    }
     pc.hc_norm_8192           = fetch("sf_hc_norm_8192",              true);
     pc.hc_norm_down_m1        = fetch("sf_rt_hc_norm_down_m1",        true);
     pc.hc_inject_norm_down_m1 = fetch("sf_rt_hc_inject_norm_down_m1", true);
@@ -3925,6 +4382,28 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.ple_dilated_conv       = fetch("sf_ple_dilated_conv_add",      true);
     pc.ple_commit             = fetch("sf_ple_commit",                true);
 
+    if (pc.m5) {
+        auto enabled = [](const char* key) {
+            const char* v = std::getenv(key);
+            return v && !std::strcmp(v, "1");
+        };
+        pc.moe_m5_short = !enabled("SF_M5_MOE_DIRECT");
+        pc.moe_m5_wide = !enabled("SF_M5_MOE_LEGACY_WIDE");
+        pc.moe_m5_route_short = fetch("sf_moe_m5_route_short", true);
+        pc.moe_m5_buckets = fetch("sf_moe_m5_buckets", true);
+        pc.moe_m5_combine = fetch("sf_moe_m5_combine", true);
+        constexpr const char* formats[] = {"q8", "ll12", "bf16"};
+        for (unsigned kind = 0; kind < 3; ++kind) {
+            for (unsigned stage = 0; stage < 2; ++stage) {
+                const auto name = std::string(stage ? "down_" : "up_") + formats[kind];
+                pc.moe_m5_vec[kind][stage] = fetch(("sf_moe_m5_vec_" + name).c_str(), true);
+                for (unsigned i = 0; i < 4; ++i) {
+                    const auto key = "sf_moe_m5_mat_" + name + "_" + std::to_string(8u << i);
+                    pc.moe_m5_mat[kind][i][stage] = fetch(key.c_str(), true);
+                }
+            }
+        }
+    }
     pc.moe_router_topk_only   = fetch("sf_moe_router_topk_only",      true);
     pc.moe_ll12_up_select       = fetch("sf_moe_ll12_up_select", true);
     pc.moe_ll12_down_parallel9  = fetch("sf_moe_ll12_down_parallel9", true);
@@ -3990,6 +4469,15 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.rt_logits_argmax_gumbel = fetch("sf_rt_logits_argmax_gumbel",true);
 
     pc.qsa_prep_kv_idx      = fetch("sf_qsa_prep_kv_idx",         true);
+    if (pc.m5) {
+        pc.qsa_mpp_score = fetch("sf_qsa_mpp_score", true);
+        pc.qsa_rank_prefill = fetch("sf_qsa_rank_prefill", true);
+        // Eight heads share one KV slice. The narrow QK/PV matrices can
+        // underfill MPP, independently of the much larger index projection.
+        const char* mpp_attn = std::getenv("SF_MPP_ATTN");
+        if (mpp_attn && !std::strcmp(mpp_attn, "1"))
+            pc.qsa_mpp_prefill = fetch("sf_qsa_mpp_prefill", true);
+    }
     pc.qsa_select_blocks    = fetch("sf_qsa_select_blocks",       true);
     pc.qsa_attn_decode      = fetch("sf_qsa_attn_decode_tree",    true);
     pc.qsa_attn_split_red   = fetch("sf_qsa_attn_split_reduce",   true);
@@ -4005,14 +4493,51 @@ bool SfRuntime::compile_runtime_helper_kernels(std::string* out_err) {
     pc.dflash_conv_fin      = fetch("sf_dflash_dyn_conv_finish",  weights_.dflash.loaded);
     pc.dflash_attn_blk8     = fetch("sf_dflash_attn_block8",      weights_.dflash.loaded);
     pc.dflash_swiglu        = fetch("sf_dflash_swiglu",           weights_.dflash.loaded);
+    if (pc.m5 && weights_.dflash.loaded && !std::getenv("SF_DF_UNFUSED")) {
+        pc.df_gate8 = fetch("sf_df_gate8", true);
+        const auto& layers = weights_.dflash.layers;
+        const bool packable = std::all_of(layers.begin(), layers.end(), [](const auto& w) {
+            return w.k_proj.quant_bits == 16 && w.v_proj.quant_bits == 16 &&
+                   w.k_proj.data.nbytes == 256*2048*2 && w.v_proj.data.nbytes == 256*2048*2 &&
+                   w.k_norm.data.nbytes == 128*2 && w.k_proj.data.host_ptr &&
+                   w.v_proj.data.host_ptr && w.k_norm.data.host_ptr;
+        });
+        if (packable) {
+            constexpr size_t plane = 256 * 2048 * 2;
+            pc.df_kv = ctx_.alloc_buffer(2 * plane * layers.size(), true, "DFlash layer KV");
+            pc.df_norm = ctx_.alloc_buffer(256 * layers.size(), true, "DFlash layer K norm");
+            if (pc.df_kv.valid() && pc.df_norm.valid()) {
+                for (size_t i = 0; i < layers.size(); ++i) {
+                    auto* dst = pc.df_kv.as<uint8_t>() + i * 2 * plane;
+                    std::memcpy(dst, layers[i].k_proj.data.host_ptr, plane);
+                    std::memcpy(dst + plane, layers[i].v_proj.data.host_ptr, plane);
+                    std::memcpy(pc.df_norm.as<uint8_t>() + i * 256, layers[i].k_norm.data.host_ptr, 256);
+                }
+                pc.df_append5 = fetch("sf_df_append5", true);
+            }
+        }
+    }
     pc.dflash_extract_top16 = fetch("sf_dflash_extract_top16",    weights_.dflash.loaded);
     pc.rt_dflash_top16_s1   = fetch("sf_rt_dflash_top16_s1",      weights_.dflash.loaded);
     pc.rt_dflash_top16_s2   = fetch("sf_rt_dflash_top16_s2",      weights_.dflash.loaded);
-    if (weights_.dflash.loaded && is_full_bf16() && weights_.lm_head.quant_bits == 16u) {
+    if (weights_.dflash.loaded && (has_companion() || (is_full_bf16() && weights_.lm_head.quant_bits == 16u))) {
         pc.df_top32 = fetch("sf_df_top32", true);
         pc.df_edges32 = fetch("sf_df_edges32", true);
     }
     pc.dflash_cand_sel      = fetch("sf_df_edges",              weights_.dflash.loaded);
+    if (pc.m5 && weights_.dflash.loaded && !std::getenv("SF_DFLASH_FULL_HEAD")) {
+        const char* cfg = std::getenv("SF_DFLASH_BPE_ROWS");
+        if (!cfg || !*cfg || !std::strcmp(cfg, "81920") || !std::strcmp(cfg, "65536")) {
+            draft_static_rows_ = cfg && !std::strcmp(cfg, "65536") ? 65536 : spec::DraftVocabulary::kDefaultRows;
+            pc.df_project_ids = fetch("sf_df_project_ids", true);
+            pc.df_project_q4 = fetch("sf_df_project_q4", true);
+            pc.df_restore_ids = fetch("sf_df_restore_ids", true);
+            if (!pc.df_project_ids || !pc.df_project_q4 || !pc.df_restore_ids) return false;
+            const uint64_t capacity = draft_static_rows_ + spec::DraftVocabulary::kDynamicRows;
+            draft_ids_ = ctx_.alloc_buffer(2 * capacity * sizeof(int32_t), true, "draft_vocab_ids");
+            // A failed optional allocation leaves the ordinary head active.
+        }
+    }
 
     auto fits = [](id<MTLComputePipelineState> pso, NSUInteger n) {
         return pso && pso.threadExecutionWidth == 32 && pso.maxTotalThreadsPerThreadgroup >= n;
@@ -4257,6 +4782,26 @@ static void encode_qmm_impl(
         (ld_y != 0u) ? ld_y : N
     };
 
+    // Dense LL12 overlays retain the original BF16 tensor as their escape
+    // source. Use it directly for bulk products. Keep the verifier's anchor
+    // order through 16 rows, even for a long prefix with a short final tile.
+    const bool mpp_q8 = w.quant_bits == 8u && w.group_size == 64u;
+    if (pc.m5 && M > 16u && (mpp_q8 || w.quant_bits == 16u) &&
+        K == p.ld_x && K % 64u == 0u && N % 32u == 0u && (flags & ~kQmmFlagOutF32) == 0u) {
+        const bool large = M >= 64u && N % 64u == 0u && (N >= 4096u || M >= 256u);
+        const unsigned shape = large ? 2u : (M >= 32u ? 1u : 0u);
+        const uint32_t tm = 16u << shape, tn = large ? 64u : 32u;
+        [enc setComputePipelineState:mpp_q8 ? pc.mpp_q8[shape] : pc.mpp_bf16[shape]];
+        bind_buf(enc, x_slice, pc.dummy_buf, 0);
+        bind_buf(enc, w.data, pc.dummy_buf, 1);
+        bind_buf(enc, w.sb, pc.dummy_buf, 2);
+        bind_buf(enc, y_slice, pc.dummy_buf, 3);
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(N / tn, (M + tm - 1u) / tm, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+
     // Keep the per-row reduction independent of small speculative widths.
     const bool vector_batch = pc.vector_verify && w.quant_bits == 16u && K % 512u == 0u &&
                               N % 4u == 0u && p.ld_x % 8u == 0u;
@@ -4300,17 +4845,23 @@ static void encode_qmm_impl(
     MTLSize grid;
     // The 4096-wide output projections prefer raw BF16 at one row.
     const bool ll12 = w.ll12.valid() && (M <= 4u || vector_batch) && (M > 1u || K == 2048u);
-    if (router) {
+    const bool rows_router = router && pc.m5 && q8 && N == 256u && M >= 2u && M <= 16u;
+    if (rows_router) {
+        [enc setComputePipelineState:pc.qmm_router_rows];
+        grid = MTLSizeMake(N, 1, 1);
+    } else if (router) {
         [enc setComputePipelineState:pc.qmm_router_2048];
         grid = MTLSizeMake(N, M, 1);
     } else if (q8_vector) {
-        // On M5 Max one column per SIMD group wins at both N=2048 and 8192.
-        [enc setComputePipelineState:pc.qmm_decode_q8_g64];
-        grid = MTLSizeMake(N / 4u, (M + 7u) / 8u, 1);
+        const bool pair = pc.m5 && M >= 2u && M <= 16u && N >= 2048u && N % 8u == 0u;
+        const bool rows16 = pair && M > 8u;
+        [enc setComputePipelineState:rows16 ? pc.qmm_q8_rows16 :
+            (pair ? pc.qmm_pair_q8_g64 : pc.qmm_decode_q8_g64)];
+        grid = MTLSizeMake(N / (pair ? 8u : 4u), rows16 ? 1u : (M + 7u) / 8u, 1);
     } else if ((M <= 4u || vector_batch) && aligned && K % 512u == 0u && N % 4u == 0u &&
                ((q4 && M <= 2u) || w.quant_bits == 16u)) {
         [enc setComputePipelineState:ll12 ? pc.ll12_gemv : pc.qmm_decode_gemv];
-        grid = MTLSizeMake(N / 4u, 1, 1);
+        grid = MTLSizeMake(N / 4u, (M + 7u) / 8u, 1);
     } else if (split_k) {
         [enc setComputePipelineState:wide ? pc.qmm_verify_wide : pc.qmm_verify_splitk];
         grid = MTLSizeMake(N / 8u, 1, 1);
@@ -4371,9 +4922,44 @@ static void encode_hc_pre_impl(
     };
 
     const bool q8 = wm.down_bits == 8u && wm.down_gs == 64u;
+    if (pc.hc_reg && fuse_hc && M <= 16u && wm.up_bits == wm.down_bits &&
+        ((q8 && wm.up_gs == 64u) || wm.down_bits == 16u)) {
+        // The same injection buffer is both input and output. Do not modify
+        // either it or the residual until all down projections have finished.
+        hp.has_inject |= fuse_prev ? 2u : 0u;
+        [enc setComputePipelineState:pc.hc_reg_down[q8]];
+        bind_buf(enc, H_slice,           pc.dummy_buf, 0);
+        bind_buf(enc, sc.branch_out,    pc.dummy_buf, 1);
+        bind_buf(enc, sc.hc_inj_w,      pc.dummy_buf, 2);
+        bind_buf(enc, hc_w.norm.data,   pc.dummy_buf, 3);
+        bind_buf(enc, hc_w.down.data,   pc.dummy_buf, 4);
+        bind_buf(enc, hc_w.down.sb,     pc.dummy_buf, 5);
+        bind_buf(enc, hc_w.inj.data,    pc.dummy_buf, 6);
+        bind_buf(enc, hc_w.inj.sb,      pc.dummy_buf, 7);
+        bind_buf(enc, sc.hc_lowrank_tmp, pc.dummy_buf, 8);
+        [enc setBytes:&hp length:sizeof(hp) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(has_inject ? 65u : 64u, M, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        buffer_barrier(enc);
+        [enc setComputePipelineState:pc.hc_reg_up[q8][M > 1u]];
+        bind_buf(enc, H_slice,           pc.dummy_buf, 0);
+        bind_buf(enc, sc.branch_out,    pc.dummy_buf, 1);
+        bind_buf(enc, inj_out,          pc.dummy_buf, 2);
+        bind_buf(enc, hc_w.norm.data,   pc.dummy_buf, 3);
+        bind_buf(enc, hc_w.up.data,     pc.dummy_buf, 4);
+        bind_buf(enc, hc_w.up.sb,       pc.dummy_buf, 5);
+        bind_buf(enc, sc.hc_lowrank_tmp, pc.dummy_buf, 6);
+        bind_buf(enc, mixed_out,        pc.dummy_buf, 7);
+        bind_buf(enc, sc.dflash_taps,   pc.dummy_buf, 8);
+        [enc setBytes:&hp length:sizeof(hp) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(512u, (M + 3u)/4u, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     const bool split_down = q8 ? (M <= Q8SplitMax || pc.vector_verify) :
         ((wm.down_bits == 4u && wm.down_gs == 64u) || wm.down_bits == 16u) && M <= kQmmRegDirectMaxM;
-    const bool tiled_down = !split_down && (q8 || M >= 48u);
+    const bool wide_mpp = pc.m5 && M > 16u && (q8 || wm.down_bits == 16u);
+    const bool tiled_down = wide_mpp || (!split_down && (q8 || M >= 48u));
     if (M == 1u && !fuse_hc && !q8) {
         // Single-token decode fast path: 2 dispatches total (fused `norm + down + inj`, then register-resident `K=256` `up + mix`)!
         [enc setComputePipelineState:pc.hc_norm_down_m1];
@@ -4404,7 +4990,30 @@ static void encode_hc_pre_impl(
         [enc dispatchThreadgroups:MTLSizeMake(4, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         buffer_barrier(enc);
 
-        if (tiled_down) {
+        if (wide_mpp && has_inject && M <= 256u &&
+            hc_w.inj.quant_bits == wm.down_bits && (!q8 || hc_w.inj.group_size == 64u)) {
+            // At most 16*260 floats per token in idle MoE scratch (capacity
+            // 8192). Both projections are fully reduced before activation.
+            const uint32_t parts = M <= 64u ? 16u : (M <= 128u ? 8u : 4u);
+            const uint32_t cfg[2] = {M, parts};
+            [enc setComputePipelineState:pc.mpp_hc_split[q8]];
+            bind_buf(enc, sc.H_alt,        pc.dummy_buf, 0);
+            bind_buf(enc, hc_w.down.data,  pc.dummy_buf, 1);
+            bind_buf(enc, hc_w.down.sb,    pc.dummy_buf, 2);
+            bind_buf(enc, hc_w.inj.data,   pc.dummy_buf, 3);
+            bind_buf(enc, hc_w.inj.sb,     pc.dummy_buf, 4);
+            bind_buf(enc, sc.moe_down_tmp, pc.dummy_buf, 5);
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(17, (M + 15u) / 16u, parts)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            buffer_barrier(enc);
+            [enc setComputePipelineState:pc.mpp_hc_reduce];
+            bind_buf(enc, sc.moe_down_tmp, pc.dummy_buf, 0);
+            bind_buf(enc, sc.attn_mid,     pc.dummy_buf, 1);
+            bind_buf(enc, inj_out,         pc.dummy_buf, 2);
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(1, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (tiled_down) {
             // Large batches use tiled QMM for both W_down and W_up.
             encode_qmm_impl(enc, pc, sc.H_alt, hc_w.down, sc.hc_lowrank_tmp, M, kQmmFlagOutF32);
             if (has_inject) {
@@ -4439,7 +5048,22 @@ static void encode_hc_pre_impl(
     }
 
     buffer_barrier(enc);
-    if (fuse_hc && !pc.vector_verify && M >= 4u && M <= 24u) {
+    const bool up_q8 = wm.up_bits == 8u && wm.up_gs == 64u;
+    const bool narrow_mix = pc.m5 && up_q8 && !tiled_down && M >= 2u && M <= 16u;
+    if (narrow_mix || (wide_mpp && (up_q8 || wm.up_bits == 16u))) {
+        const uint32_t tm = M >= 64u ? 64u : 16u;
+        [enc setComputePipelineState:narrow_mix ? pc.hc_mix_q8[M <= 4u ? 0 : (M <= 8u ? 1 : 2)] :
+            pc.mpp_hc_up[up_q8][tm == 64u]];
+        bind_buf(enc, sc.H_alt, pc.dummy_buf, 0);
+        bind_buf(enc, narrow_mix ? sc.hc_lowrank_tmp : sc.attn_mid, pc.dummy_buf, 1);
+        bind_buf(enc, hc_w.up.data, pc.dummy_buf, 2);
+        bind_buf(enc, hc_w.up.sb, pc.dummy_buf, 3);
+        bind_buf(enc, mixed_out, pc.dummy_buf, 4);
+        bind_buf(enc, sc.dflash_taps, pc.dummy_buf, 5);
+        [enc setBytes:&hp length:sizeof(hp) atIndex:6];
+        const auto grid = narrow_mix ? MTLSizeMake(2048u, 1, 1) : MTLSizeMake(256u, (M + tm - 1u)/tm, 1);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (fuse_hc && wm.up_bits == 16u && !tiled_down && !pc.vector_verify && M >= 4u && M <= 24u) {
         const uint32_t threads = M > 16u ? 512u : 128u;
         [enc setComputePipelineState:M <= 8u ? pc.hc_mix8 : (M <= 16u ? pc.hc_mix16 : pc.hc_mix24)];
         bind_buf(enc, sc.H_alt, pc.dummy_buf, 0);
@@ -4449,7 +5073,7 @@ static void encode_hc_pre_impl(
         bind_buf(enc, sc.dflash_taps, pc.dummy_buf, 5);
         [enc setBytes:&hp length:sizeof(hp) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
-    } else if (M <= 3u || pc.vector_verify) {
+    } else if (M <= 3u || (pc.vector_verify && !wide_mpp)) {
         [enc setComputePipelineState:pc.hc_up_m1_to_3];
         bind_buf(enc, sc.H_alt,          pc.dummy_buf, 0);
         bind_buf(enc, sc.hc_lowrank_tmp, pc.dummy_buf, 1);
@@ -4780,9 +5404,10 @@ static void encode_gdn_layer_impl(
     // A single-row verify also has a valid span. Commit its state directly
     // using the same key partitions and RMS reduction as speculative chains.
     const bool write_chain = pc.vector_verify && in_place_mode0;
-    // The path kernel uses a slot-local 32-bit mask. Wider linear Copy
-    // proposals use spans in the chain kernel instead.
-    const bool paths = pc.vector_verify && !verify_chains && !in_place_mode0;
+    // Replay each ancestor path in the same order as a contiguous chain,
+    // including branches belonging to a later slot in a packed batch.
+    const bool paths = (pc.vector_verify || (pc.m5 && pc.wide_verify)) &&
+                       !is_prefill_chunk && !verify_chains && !in_place_mode0;
     if (is_prefill_chunk || verify_chains || write_chain || paths) {
         SfGdnParams gp_pf{
             M,
@@ -4929,7 +5554,36 @@ static void encode_qsa_layer_impl(
     // `query_end = seq_pos + 1`: when `seq_pos >= 2051`, `completed_blks = (seq_pos + 1) / 4 >= 513 > 512`!
     buffer_barrier(enc);
     const bool need_sparse = (max_seq_pos >= static_cast<int32_t>(kQsaDenseBypassMaxTokens));
-    if (need_sparse) {
+    const uint32_t blocks = (static_cast<uint32_t>(max_seq_pos) + 1u) / 4u;
+    if (need_sparse && pc.m5 && is_prefill_chunk && M > 16u &&
+        sc.qsa_block_scores.nbytes >= 8ull * blocks * sizeof(float)) {
+        // Reuse the existing index scratch in row strips. Its capacity is
+        // max_verify_m × max_idx_blocks, independent of the prefill chunk.
+        const uint32_t strip = static_cast<uint32_t>(std::min<uint64_t>(
+            M, (sc.qsa_block_scores.nbytes / (sizeof(float) * uint64_t(blocks))) & ~uint64_t{7}));
+        for (uint32_t first = 0; first < M; first += strip) {
+            const uint32_t rows = std::min(strip, M - first);
+            const uint32_t cfg[4] = {sb.layout.qsa_layers, sb.layout.max_pages_per_slot, blocks, first};
+            [enc setComputePipelineState:pc.qsa_mpp_score];
+            bind_buf(enc, sc.qsa_q_idx, pc.dummy_buf, 0);
+            bind_buf(enc, sb.qsa_idx_blk, pc.dummy_buf, 1);
+            bind_buf(enc, meta_slice, pc.dummy_buf, 2);
+            bind_buf(enc, sb.page_table, pc.dummy_buf, 3);
+            bind_buf(enc, sc.qsa_block_scores, pc.dummy_buf, 4);
+            [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((blocks + 31u)/32u, (rows + 7u)/8u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            buffer_barrier(enc);
+            [enc setComputePipelineState:pc.qsa_rank_prefill];
+            bind_buf(enc, sc.qsa_block_scores, pc.dummy_buf, 0);
+            bind_buf(enc, meta_slice, pc.dummy_buf, 1);
+            bind_buf(enc, sc.qsa_sel_blocks, pc.dummy_buf, 2);
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            buffer_barrier(enc);
+        }
+    } else if (need_sparse) {
         uint32_t pool_cfg_sel[4] = {sb.layout.qsa_layers, sb.layout.max_pages_per_slot, 0u, 2u};
         [enc setComputePipelineState:pc.qsa_select_blocks];
         bind_buf(enc, sc.qsa_q_idx,      pc.dummy_buf, 0);
@@ -4949,7 +5603,8 @@ static void encode_qsa_layer_impl(
     // Keep the decode path and its FP32 probabilities for short dense prefixes.
     if (is_prefill_chunk && M >= 32u && max_seq_pos >= 128) {
         uint32_t pool_cfg_pf[4] = {sb.layout.qsa_layers, sb.layout.max_pages_per_slot, 1u, need_sparse ? 2u : 0u};
-        [enc setComputePipelineState:pc.qsa_attn_prefill];
+        const bool mpp_attn = pc.qsa_mpp_prefill != nil;
+        [enc setComputePipelineState:mpp_attn ? pc.qsa_mpp_prefill : pc.qsa_attn_prefill];
         bind_buf(enc, q_out_s,           pc.dummy_buf, 0);
         bind_buf(enc, qg_out_s,          pc.dummy_buf, 1);
         bind_buf(enc, sb.qsa_k,          pc.dummy_buf, 2);
@@ -4960,7 +5615,7 @@ static void encode_qsa_layer_impl(
         bind_buf(enc, sdpa_out,          pc.dummy_buf, 7);
         [enc setBytes:&qp length:sizeof(qp) atIndex:8];
         [enc setBytes:pool_cfg_pf length:sizeof(pool_cfg_pf) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(2, (M + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(2, mpp_attn ? M : (M + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         const uint32_t eff_attended = static_cast<uint32_t>(std::min<int32_t>(max_seq_pos + 1, 2052));
         uint32_t num_splits = 1u;
@@ -4968,6 +5623,7 @@ static void encode_qsa_layer_impl(
             num_splits = (eff_attended >= 1536u) ? 8u : 4u;
         }
         uint32_t pool_cfg_dec[4] = {sb.layout.qsa_layers, sb.layout.max_pages_per_slot, num_splits, need_sparse ? 2u : 0u};
+        if (pc.m5 && !is_prefill_chunk && M <= 16u) pool_cfg_dec[3] |= 4u;
         [enc setComputePipelineState:pc.qsa_attn_decode];
         bind_buf(enc, q_out_s,           pc.dummy_buf, 0);
         bind_buf(enc, qg_out_s,          pc.dummy_buf, 1);
@@ -4992,12 +5648,132 @@ static void encode_qsa_layer_impl(
             bind_buf(enc, sdpa_out,         pc.dummy_buf, 3);
             [enc setBytes:&qp length:sizeof(qp) atIndex:4];
             [enc setBytes:pool_cfg_dec length:sizeof(pool_cfg_dec) atIndex:5];
+            bind_buf(enc, meta_slice, pc.dummy_buf, 6);
             [enc dispatchThreadgroups:MTLSizeMake(16, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
     }
 
     buffer_barrier(enc);
     encode_qmm_impl(enc, pc, sdpa_out, qsa_w.o_proj, out_2048, M);
+}
+
+// The short path has five fixed dispatches. The router and both projections
+// can use different expert counts each step without rebuilding command grids.
+// Wide prefill shares the vector kernels for cold experts, with a second CSR
+// worklist of larger groups for BF16 MPP. Both paths scatter to rank slots.
+template <typename PC>
+static void encode_moe_m5_impl(
+    id<MTLComputeCommandEncoder> enc, const PC& pc, const SfScratchArena& sc,
+    const SfBufferSlice& x, const SfMoeWeights& w, const SfBufferSlice& out,
+    const SfMoeParams& router, const SfSharedExpertParamsHost& sp,
+    bool ll12, bool q8, SfRuntimeStats* stats
+) {
+    const uint32_t M = sp.M;
+    const bool wide = M > 16u;
+    const uint32_t kind = q8 ? 0u : ll12 ? 1u : 2u;
+    // The short router owns 512 slots (8 per row). Fuse shared projections
+    // into the vector grid for verification and the tensor grid for prefill.
+    const bool fused = M <= 64u;
+    const uint32_t shape = M <= 24u ? 0u : M < 512u ? 1u : M < 1536u ? 2u : 3u;
+    // An expert should fill more than half a small tensor tile. Moving
+    // 5..8-row experts to a 16-row MPP tile caused sampled root drift on
+    // both packs even with shared fusion disabled. Keep the vector order
+    // through eight rows on those tiles and the larger prefill tiles.
+    const uint32_t threshold = !wide ? 17u : shape == 0u ? 5u : 9u;
+    const uint32_t cfg[] = {M, 8u << shape, threshold, 0u};
+    // Gate and up are fused. Their unused intermediate holds two worklists.
+    const auto& groups = sc.moe_gate_up_mid;
+    const auto& slots = sc.moe_csr_expert_ids;
+    const auto& args = sc.moe_indirect_args;
+    const auto& scale = sc.hc_lowrank_tmp;
+    if (stats && !q8) {
+        if (ll12) {
+            stats->ll12_group_dispatches += 2u;
+            if (wide) stats->ll12_tiled_dispatches += 2u;
+        } else stats->bf16_fallback_dispatches += wide ? 4u : 2u;
+    }
+
+    encode_qmm_impl(enc, pc, x, w.router_gate, sc.moe_router_logits, M, kQmmFlagOutF32);
+    if (!fused) {
+        encode_qmm_impl(enc, pc, x, w.shared_gate_up, sc.proj_qkv, M, kQmmFlagOutF32);
+        encode_qmm_impl(enc, pc, x, w.shared_gate_scalar, sc.shared_gate_scalar, M, kQmmFlagOutF32);
+    }
+    buffer_barrier(enc);
+
+    [enc setComputePipelineState:fused ? pc.moe_m5_route_short : pc.rt_moe_topk_parallel];
+    bind_buf(enc, sc.moe_router_logits, pc.dummy_buf, 0);
+    bind_buf(enc, sc.moe_topk_ids, pc.dummy_buf, 1);
+    bind_buf(enc, sc.moe_topk_weights, pc.dummy_buf, 2);
+    [enc setBytes:&router length:sizeof(router) atIndex:3];
+    if (fused) {
+        bind_buf(enc, groups, pc.dummy_buf, 4);
+        bind_buf(enc, slots, pc.dummy_buf, 5);
+        bind_buf(enc, args, pc.dummy_buf, 6);
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+    } else {
+        [enc dispatchThreadgroups:MTLSizeMake((M + 7u) / 8u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        const uint32_t shared_cfg[] = {M, static_cast<uint32_t>(kSharedInterSize)};
+        [enc setComputePipelineState:pc.rt_sh_swiglu_scale];
+        bind_buf(enc, sc.proj_qkv, pc.dummy_buf, 0);
+        bind_buf(enc, sc.shared_gate_scalar, pc.dummy_buf, 1);
+        bind_buf(enc, sc.shared_swiglu_mid, pc.dummy_buf, 2);
+        bind_buf(enc, scale, pc.dummy_buf, 3);
+        [enc setBytes:shared_cfg length:sizeof(shared_cfg) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(2, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        buffer_barrier(enc);
+
+        [enc setComputePipelineState:pc.moe_m5_buckets];
+        bind_buf(enc, sc.moe_topk_ids, pc.dummy_buf, 0);
+        bind_buf(enc, groups, pc.dummy_buf, 1);
+        bind_buf(enc, slots, pc.dummy_buf, 2);
+        bind_buf(enc, args, pc.dummy_buf, 3);
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        encode_qmm_impl(enc, pc, sc.shared_swiglu_mid, w.shared_down, sc.proj_qkv, M);
+    }
+
+    auto project = [&](bool up) {
+        buffer_barrier(enc);
+        const auto& routed_w = up ? w.experts_gate_up : w.experts_down;
+        const auto& shared_w = up ? w.shared_gate_up : w.shared_down;
+        const uint32_t stage = up ? 0u : 1u;
+        const MTLSize threads = MTLSizeMake(128, 1, 1);
+        [enc setComputePipelineState:pc.moe_m5_vec[kind][stage]];
+        bind_buf(enc, up ? x : sc.moe_swiglu_mid, pc.dummy_buf, 0);
+        bind_buf(enc, ll12 ? routed_w.ll12_moe : routed_w.data, pc.dummy_buf, 1);
+        bind_buf(enc, ll12 ? routed_w.ll12_moe_side : routed_w.sb, pc.dummy_buf, 2);
+        bind_buf(enc, groups, pc.dummy_buf, 3);
+        bind_buf(enc, slots, pc.dummy_buf, 4);
+        bind_buf(enc, sc.moe_topk_weights, pc.dummy_buf, 5);
+        bind_buf(enc, up ? sc.moe_swiglu_mid : sc.moe_down_tmp, pc.dummy_buf, 6);
+        bind_buf(enc, up ? x : sc.shared_swiglu_mid, pc.dummy_buf, 7);
+        bind_buf(enc, ll12 ? shared_w.ll12_moe : shared_w.data, pc.dummy_buf, 8);
+        bind_buf(enc, ll12 ? shared_w.ll12_moe_side : shared_w.sb, pc.dummy_buf, 9);
+        bind_buf(enc, up ? sc.shared_swiglu_mid : sc.proj_qkv, pc.dummy_buf, 10);
+        bind_buf(enc, w.shared_gate_scalar.data, pc.dummy_buf, 11);
+        bind_buf(enc, w.shared_gate_scalar.sb, pc.dummy_buf, 12);
+        bind_buf(enc, scale, pc.dummy_buf, 13);
+        [enc setBytes:&sp length:sizeof(sp) atIndex:14];
+        [enc dispatchThreadgroupsWithIndirectBuffer:args.buffer
+            indirectBufferOffset:args.offset + stage * 16u threadsPerThreadgroup:threads];
+        if (!wide) return;
+        // Sparse and dense experts own disjoint slots. Preserve bindings
+        // 0..10 across this PSO change and synchronize only at the next stage.
+        [enc setComputePipelineState:pc.moe_m5_mat[kind][shape][stage]];
+        [enc dispatchThreadgroupsWithIndirectBuffer:args.buffer
+            indirectBufferOffset:args.offset + (stage + 2u) * 16u threadsPerThreadgroup:threads];
+    };
+    project(true);
+    project(false);
+    buffer_barrier(enc);
+    [enc setComputePipelineState:pc.moe_m5_combine];
+    bind_buf(enc, sc.proj_qkv, pc.dummy_buf, 0);
+    bind_buf(enc, scale, pc.dummy_buf, 1);
+    bind_buf(enc, sc.moe_down_tmp, pc.dummy_buf, 2);
+    bind_buf(enc, out, pc.dummy_buf, 3);
+    [enc dispatchThreadgroups:MTLSizeMake(4, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 template <typename PC, uint32_t Q8GroupMax = kQ8GroupMax>
@@ -5057,7 +5833,17 @@ static void encode_moe_layer_impl(
     // For small batches avoid both indirect launches and the 8-way
     // intermediate write by reducing the experts in registers.
     const bool q8_decode = q8_experts && q8_g64(moe_w.shared_gate_up) && q8_g64(moe_w.shared_down);
-    if (M <= 12u || (pc.vector_verify && q8_decode)) {
+    const bool bf16 = up.quant_bits == 16u && down.quant_bits == 16u &&
+        moe_w.shared_gate_up.quant_bits == 16u && moe_w.shared_down.quant_bits == 16u;
+    // Fused direct Q8 avoids the CSR launch cost for the narrowest trees.
+    const uint32_t grouped_min = q8_decode ? 8u : 2u;
+    if (target_layer && M >= grouped_min && (M <= 16u ? pc.moe_m5_short : pc.moe_m5_wide) &&
+        (q8_decode || bf16)) {
+        encode_moe_m5_impl(enc, pc, sc, x_slice, moe_w, out_slice, mp_router, sp,
+                           row_ll12, q8_decode, stats);
+        return;
+    }
+    if (M <= 12u || (pc.vector_verify && (q8_decode || (pc.m5 && row_ll12 && M <= 16u)))) {
         // One threadgroup per token underutilizes the GPU at M = 1.
         static const bool split_router = getenv("SF_FUSED_ROUTER") == nullptr;
         // Instead fold top-k into up, retaining the parallel router GEMV.
@@ -5416,7 +6202,21 @@ static void encode_lm_head_impl(
     uint32_t num_blocks;
     constexpr uint32_t blocks = kVocabSize / 64;
     static_assert(kVocabSize % 64 == 0);
-    if (pc.single_bf16 && M <= 12u && (M <= 4u || lm_w.packed_bf16.valid()) &&
+    if (pc.m5 && M <= 16u && lm_w.quant_bits == 8u && lm_w.group_size == 64u &&
+        uint64_t(blocks) * M * sizeof(float) <= sc.greedy_stage1_vals.nbytes) {
+        num_blocks = blocks;
+        const auto K = static_cast<uint32_t>(lm_w.shape[1]);
+        const SfQmmParams lp{M, K, kVocabSize, 64u, 8u, use_gpu_gumbel ? 1u : 0u, K, kVocabSize};
+        [enc setComputePipelineState:pc.lm_q8_rows];
+        bind_buf(enc, x_slice, pc.dummy_buf, 0);
+        bind_buf(enc, lm_w.data, pc.dummy_buf, 1);
+        bind_buf(enc, lm_w.sb, pc.dummy_buf, 2);
+        bind_buf(enc, sc.greedy_stage1_vals, pc.dummy_buf, 3);
+        bind_buf(enc, sc.greedy_Stage1_ids, pc.dummy_buf, 4);
+        [enc setBytes:&lp length:sizeof(lp) atIndex:5];
+        bind_buf(enc, sc.lm_gumbel_rows, pc.dummy_buf, 6);
+        [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (pc.single_bf16 && M <= 12u && (M <= 4u || lm_w.packed_bf16.valid()) &&
         uint64_t(blocks) * M * sizeof(float) <= sc.greedy_stage1_vals.nbytes) {
         num_blocks = blocks;
         const unsigned index = M <= 4u ? M - 1u : (M <= 8u ? 4u : 5u);
@@ -5456,8 +6256,8 @@ static void encode_lm_head_impl(
         [enc dispatchThreadgroups:MTLSizeMake(num_blocks, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
-        // Q8_G64 also takes this path at M=1..3. Reuse the same vector
-        // dot as full logits and M=4..8, then reduce 256 blocks per row.
+        // Wider batches and legacy formats use the materialized projection
+        // followed by a separate block reduction.
         encode_qmm_impl(enc, pc, x_slice, lm_w, sc.logits_f32, M, kQmmFlagOutF32);
         buffer_barrier(enc);
         uint32_t ag_cfg[2] = {static_cast<uint32_t>(kVocabSize), use_gpu_gumbel ? 1u : 0u};
@@ -5511,6 +6311,23 @@ static void encode_dflash_ctx_append_impl(
     [enc setBytes:ctx_cfg length:sizeof(ctx_cfg) atIndex:6];
     [enc setBytes:&eps length:sizeof(eps) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(N_ctx, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    if (pc.df_append5 && N_ctx <= 16u) {
+        buffer_barrier(enc);
+        [enc setComputePipelineState:pc.df_append5];
+        bind_buf(enc, sc.dflash_h_ctx_new, pc.dummy_buf, 0);
+        bind_buf(enc, pc.df_kv, pc.dummy_buf, 1);
+        bind_buf(enc, pc.df_norm, pc.dummy_buf, 2);
+        bind_buf(enc, slot_ids_in, pc.dummy_buf, 3);
+        bind_buf(enc, seq_pos_in, pc.dummy_buf, 4);
+        bind_buf(enc, sb.dflash_ctx_k, pc.dummy_buf, 5);
+        bind_buf(enc, sb.dflash_ctx_v, pc.dummy_buf, 6);
+        const float cfg[] = {kRmsNormEps, kRopeTheta};
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(2, N_ctx, kDFlashNumLayers)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return;
+    }
 
     // 3. Project & cache 5-layer context K, V `[N_ctx, 2, 128]` into `ctx_k_pool / ctx_v_pool`
     constexpr float kDFlashAttnScale = 0.08838834764831845f; // 1 / sqrt(128)
@@ -5682,6 +6499,7 @@ bool SfRuntime::sample_cached_prompt(
 ) {
     @autoreleasepool {
         if (snap.seq_len <= 0 || snap.last_x_mixed_2048.size() != kHiddenSize) return false;
+        pending_->touch_residency();
         auto& sc = ctx_.scratch();
         std::memcpy(sc.x_mixed.host_ptr, snap.last_x_mixed_2048.data(), kHiddenSize * sizeof(uint16_t));
         const bool gumbel = prepare_prompt_sampling(sc, params, snap.seq_len);
@@ -5700,6 +6518,14 @@ bool SfRuntime::sample_cached_prompt(
     }
 }
 
+void SfRuntime::prefetch_prompt(const state::SfSlotState& slot) {
+    pending_->touch_residency();
+    if (!ple_host_.active() || slot.prefill_cursor >= slot.prompt_len) return;
+    const int end = slot.prompt_split > slot.prefill_cursor ? slot.prompt_split : slot.prompt_len;
+    const auto count = std::min<uint32_t>(end - slot.prefill_cursor, ctx_.config().prefill_chunk_size);
+    ple_host_.prefetch(slot.tokens.data() + slot.prefill_cursor, count, slot.ple_hist.prev1, slot.ple_hist.prev2, slot.slot_id);
+}
+
 bool SfRuntime::run_prefill_chunk(
     sf::state::SfSlotState& slot,
     const int32_t* chunk_tokens,
@@ -5708,9 +6534,12 @@ bool SfRuntime::run_prefill_chunk(
     bool compute_last_logits,
     bool need_full_logits,
     SfPrefillResult* out_res,
-    std::string* out_err
+    std::string* out_err,
+    bool queue_tail,
+    bool initial_draft
 ) {
     @autoreleasepool {
+        pending_->touch_residency();
         if (!chunk_tokens || chunk_len <= 0) {
             if (out_err) *out_err = "Invalid prefill chunk length";
             return false;
@@ -5750,7 +6579,7 @@ bool SfRuntime::run_prefill_chunk(
             cur_ple.push(t);
         }
         sc.commit_slot_ids.as<int32_t>()[0] = slot.slot_id;
-        auto ple_work = ple_host_.start(tok_dst, meta_dst, M, sc.ple_input_bf16.as<uint16_t>(), true);
+        auto ple_work = ple_host_.start(tok_dst, meta_dst, M, sc.ple_input_bf16.as<uint16_t>(), true, slot.slot_id);
 
         // Determine if any tokens in this chunk fall inside DFlash2's sliding-2048 tail of the prompt
         const bool capture_df = weights_.dflash.loaded &&
@@ -5760,9 +6589,8 @@ bool SfRuntime::run_prefill_chunk(
         // Keep enough history for both the final prompt and the preceding
         // document checkpoint. Earlier chunks may have no draft KV at all.
         const bool cacheable = !(slot.req_flags & SF_REQ_FLAG_NO_PREFIX_CACHE);
-        const int32_t page = kKvPageTokens;
-        const int32_t first_snapshot = cacheable && slot.prompt_len >= 128
-            ? (slot.prompt_len - 32) / page * page : slot.prompt_len;
+        const int32_t first_snapshot = cacheable && slot.prompt_split > 0
+            ? slot.prompt_split : slot.prompt_len;
         const int32_t df_tail_min_pos = std::max<int32_t>(0, first_snapshot - kDFlashMaxContextRing);
         int32_t df_keep_first = chunk_len;
         if (capture_df && end_pos > df_tail_min_pos) {
@@ -5809,11 +6637,26 @@ bool SfRuntime::run_prefill_chunk(
         encode_embed_lookup_impl(enc, pc, sc.token_ids, weights_.embed_tokens, sc.H_main, M, static_cast<uint32_t>(kHcHiddenSize));
 
         // 2. 40 Backbone Decoder Layers (`0 .. 39`)
+        id<MTLCommandBuffer> first_layer = nil;
         const bool use_single_m1_fast = (M == 1u);
         for (int l = 0; l < kNumLayers; ++l) {
             const auto& lw = weights_.layers[static_cast<size_t>(l)];
 
             if (l == kPleLayerIdx) {
+                // Start independent GPU work while cold external PLE pages fault
+                // in. The rest of the model is encoded during the same interval.
+                if (pc.m5 && ple_work.task.valid() &&
+                    ple_work.task.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                    [enc endEncoding];
+                    first_layer = cb;
+                    cb = ctx_.new_command_buffer();
+                    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    if (!enc) {
+                        if (out_err) *out_err = "Could not encode PLE continuation";
+                        return false;
+                    }
+                    [first_layer commit];
+                }
                 buffer_barrier(enc);
                 encode_ple_layer1_impl(
                     enc, pc, sc, sb, weights_.ple, sc.H_main, sc.token_ids, sc.row_meta,
@@ -5821,11 +6664,14 @@ bool SfRuntime::run_prefill_chunk(
                 );
             }
 
-            // Attention Sublayer
+            // Fold injection into the next HC norm except at the PLE
+            // boundary and final readout, which consume materialized H.
+            const bool fuse_hc = pc.m5;
             buffer_barrier(enc);
             const uint32_t attn_tap = df_n_ctx > 0u
                 ? static_cast<uint32_t>(dflash_tap_ordinal(l - 1)) : 0xFFFFFFFFu;
-            encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.attn_hc, sc.x_mixed, sc.hc_inj_w, M, true, attn_tap);
+            encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.attn_hc, sc.x_mixed, sc.hc_inj_w, M, true, attn_tap,
+                               fuse_hc, fuse_hc && l > kPleLayerIdx);
             if (lw.is_full_attn) {
                 buffer_barrier(enc);
                 encode_qsa_layer_impl(
@@ -5840,29 +6686,45 @@ bool SfRuntime::run_prefill_chunk(
                     /*in_place_mode0=*/use_single_m1_fast
                 );
             }
-            buffer_barrier(enc);
-            encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M, 0xFFFFFFFFu);
+            if (!fuse_hc) {
+                buffer_barrier(enc);
+                encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M, 0xFFFFFFFFu);
+            }
 
             // Sparse MoE + Shared Expert Sublayer
             buffer_barrier(enc);
-            encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.mlp_hc, sc.x_mixed, sc.hc_inj_w, M, true);
+            encode_hc_pre_impl(enc, pc, sc, sc.H_main, lw.mlp_hc, sc.x_mixed, sc.hc_inj_w, M, true,
+                               0xFFFFFFFFu, fuse_hc, fuse_hc);
             buffer_barrier(enc);
             encode_moe_layer_impl(enc, pc, sc, sc.x_mixed, lw.moe, sc.branch_out, M);
-            buffer_barrier(enc);
-            encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M);
+            if (!fuse_hc || l + 1 == kPleLayerIdx || l + 1 == kNumLayers) {
+                buffer_barrier(enc);
+                encode_hc_post_impl(enc, pc, sc.H_main, sc.branch_out, sc.hc_inj_w, pc.dummy_buf, M);
+            }
         }
 
         // 3. Project & write DFlash2 sliding-2048 context KV for prompt tail tokens
+        const bool defer = queue_tail && compute_last_logits && pc.m5;
+        id<MTLCommandBuffer> tail = nil;
         if (df_n_ctx > 0u) {
             SfBufferSlice taps_tail = sc.dflash_taps.subslice(
                 static_cast<uint64_t>(df_keep_first) * kDFlashTapConcatDim * 2ULL,
                 static_cast<uint64_t>(df_n_ctx) * kDFlashTapConcatDim * 2ULL
             );
-            buffer_barrier(enc);
+            if (defer) tail = ctx_.new_command_buffer();
+            auto append = defer ? [tail computeCommandEncoder] : enc;
+            if (!append) {
+                if (out_err) *out_err = "Cannot allocate context append encoder";
+                [enc endEncoding];
+                [first_layer waitUntilCompleted];
+                return false;
+            }
+            buffer_barrier(append);
             encode_dflash_ctx_append_impl(
-                enc, pc, sc, sb, weights_.dflash,
+                append, pc, sc, sb, weights_.dflash,
                 taps_tail, sc.dflash_ctx_slots, sc.dflash_ctx_pos, df_n_ctx
             );
+            if (defer) [append endEncoding];
         }
 
         // 4. Final Readout Mixer + LM Head on ONLY the final token `M - 1` (`M_out = 1`)
@@ -5880,6 +6742,7 @@ bool SfRuntime::run_prefill_chunk(
 
         [enc endEncoding];
 
+        uint64_t ple_ticket = 0;
         if (ple_host_.active()) {
             const auto before = std::chrono::steady_clock::now();
             stats_.ple_host_gather_us += ple_work.finish();
@@ -5887,22 +6750,32 @@ bool SfRuntime::run_prefill_chunk(
                 std::chrono::steady_clock::now() - before).count();
             stats_.ple_rows += M;
             if (ple_work.prefetched) stats_.ple_prefetched_rows += M;
+            if (pc.m5 && M >= 256u) {
+                // The GPU reads the gathered rows, never the file mappings.
+                // Overlap the VM walk with compute before faulting in the next chunk.
+                ple_ticket = ctx_.commit_and_signal(cb);
+                ple_host_.release_cold_pages();
+            }
             // Snapshot the next chunk, overlapping random file reads with this GPU pass.
             if (end_pos < slot.prompt_len && size_t(slot.prompt_len) <= slot.tokens.size()) {
                 // Match the engine's document-checkpoint split. Reading past
                 // that split would fetch the final suffix twice.
-                int32_t next_end = slot.prompt_len;
-                if (next_end >= 128) {
-                    const int32_t split = (next_end - 32) / kKvPageTokens * kKvPageTokens;
-                    if (split > end_pos) next_end = split;
-                }
+                const int32_t next_end = slot.prompt_split > end_pos ? slot.prompt_split : slot.prompt_len;
                 const auto next = std::min<uint32_t>(next_end - end_pos, ctx_.config().prefill_chunk_size);
-                ple_host_.prefetch(slot.tokens.data() + end_pos, next, cur_ple.prev1, cur_ple.prev2);
+                ple_host_.prefetch(slot.tokens.data() + end_pos, next, cur_ple.prev1, cur_ple.prev2, slot.slot_id);
             }
         }
         double gpu_ms = 0.0;
-        if (!ctx_.submit_and_wait(cb, &gpu_ms, out_err)) {
-            return false;
+        const bool complete = ple_ticket ? ctx_.wait_ticket(ple_ticket, cb, &gpu_ms, out_err)
+                                         : ctx_.submit_and_wait(cb, &gpu_ms, out_err);
+        if (!complete) return false;
+
+        if (first_layer) {
+            if (first_layer.status == MTLCommandBufferStatusError) {
+                if (out_err) *out_err = "Layer zero command failed before PLE";
+                return false;
+            }
+            gpu_ms += std::max(0., first_layer.GPUEndTime - first_layer.GPUStartTime) * 1000.;
         }
 
         // MTP priming reuses x_mixed and logits scratch.
@@ -5931,8 +6804,10 @@ bool SfRuntime::run_prefill_chunk(
             if (mtp_m > 0u && mtp_m <= sc.max_m) {
                 // Stage `[prev_h8192, H_main[0..M-2]]` into `sc.ple_tmp2_8192` (free after prefill!)
                 uint16_t* h_mtp_in   = sc.ple_tmp2_8192.as<uint16_t>();
-                int32_t*  nxt_ids    = sc.next_token_ids.as<int32_t>();
-                SfTokenRowMeta* mmeta = sc.row_meta.as<SfTokenRowMeta>();
+                const auto& prime_ids = tail && initial_draft ? pending_->prime_ids : sc.next_token_ids;
+                const auto& prime_meta = tail && initial_draft ? pending_->prime_meta : sc.row_meta;
+                int32_t* nxt_ids = prime_ids.as<int32_t>();
+                SfTokenRowMeta* mmeta = prime_meta.as<SfTokenRowMeta>();
 
                 uint32_t cursor = 0u;
                 if (has_bridge) {
@@ -5958,22 +6833,30 @@ bool SfRuntime::run_prefill_chunk(
                     }
                 }
 
-                id<MTLCommandBuffer> mcb = ctx_.new_command_buffer();
+                id<MTLCommandBuffer> mcb = tail ?: ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> menc = [mcb computeCommandEncoder];
+                if (!menc) {
+                    if (out_err) *out_err = "Cannot allocate MTP prefill encoder";
+                    return false;
+                }
                 encode_mtp_forward_impl(
                     menc, pc, sc, sb, weights_,
-                    sc.ple_tmp2_8192, sc.next_token_ids, sc.row_meta,
+                    sc.ple_tmp2_8192, prime_ids, prime_meta,
                     mtp_m, start_pos + static_cast<int32_t>(M) - 2,
                     /*is_prefill_chunk=*/(mtp_m >= 32u),
                     /*compute_last_row_greedy=*/false
                 );
                 [menc endEncoding];
                 double mtp_ms = 0.0;
-                if (!ctx_.submit_and_wait(mcb, &mtp_ms, out_err)) return false;
+                if (defer) tail = mcb;
+                else if (!ctx_.submit_and_wait(mcb, &mtp_ms, out_err)) return false;
                 gpu_ms += mtp_ms;
                 if (slot.hybrid_mtp_len >= 0) slot.hybrid_mtp_len = end_pos - 1;
             }
         }
+
+        // No subsequent operation may reuse taps, metadata or the arena
+        // until finish_tail(). A snapshot is published only after retirement.
 
         // Advance committed sequence state
         slot.committed_len = end_pos;
@@ -5984,6 +6867,20 @@ bool SfRuntime::run_prefill_chunk(
             sb.dflash_ctx_len.as<int32_t>()[static_cast<size_t>(slot.slot_id)] = ready ? end_pos : 0;
         }
 
+        if (tail && initial_draft && out_res && uint32_t(out_res->greedy_token) < kVocabSize &&
+            ((slot.req_flags & SF_REQ_FLAG_IGNORE_EOS) || !is_eos_token(out_res->greedy_token)) &&
+            (slot.spec_mode == SF_SPEC_DFLASH2 || slot.spec_mode == SF_SPEC_DFLASH2_TREE)) {
+            SfSlotCommitTask ct;
+            ct.slot = &slot;
+            ct.next_anchor = out_res->greedy_token;
+            ct.already_committed_in_verify = true;
+            ct.run_drafter = true;
+            ct.draft_mode = slot.spec_mode;
+            const DraftPrefix prefix{tail};
+            if (!commit_and_draft_impl({ct}, nullptr, nullptr, out_err, true, &prefix)) return false;
+        } else if (tail) {
+            pending_->launch(ctx_, tail);
+        }
         if (out_res) out_res->gpu_ms = gpu_ms;
         return true;
     }
@@ -6003,6 +6900,7 @@ bool SfRuntime::run_verify_forward(
             if (out_err) *out_err = "Empty verify task batch";
             return false;
         }
+        pending_->touch_residency();
 
         auto& sc = ctx_.scratch();
         auto& sb = ctx_.state_buffers();
@@ -6010,7 +6908,6 @@ bool SfRuntime::run_verify_forward(
         // MTP and DFlash continue to use the original dispatch table.
         auto pc = *pso_cache_;
         pc.wide_verify = true;
-        pc.single_bf16 = tasks.size() == 1 && is_full_bf16() && weights_.lm_head.quant_bits == 16u;
 
         int32_t*          tok_dst     = sc.token_ids.as<int32_t>();
         SfTokenRowMeta*   meta_dst    = sc.row_meta.as<SfTokenRowMeta>();
@@ -6132,14 +7029,17 @@ bool SfRuntime::run_verify_forward(
         // The compact target uses the same HC reductions on the root of a
         // proposal as on an isolated token, including the first layer.
         const bool compact = stats_.ll12_routed_bytes != 0;
-        // Q8 trees and longer Copy chains must use the same affine FP32
-        // products, HC norm and GDN recurrence as an isolated root. Only
-        // prefill and multi-slot batches may switch to rounded BF16 tiles.
+        // M5 keeps the anchor reduction through M=16. Longer linear chains
+        // use the wide target pass for all winners, including the root.
         const auto& experts = weights_.layers[0].moe.experts_gate_up;
-        const bool q8_verify = tasks.size() == 1 && (total_M <= 32u || all_chains) &&
+        const bool narrow_batch = pc.m5 && total_M <= 16u;
+        pc.single_bf16 = (tasks.size() == 1 || narrow_batch) && is_full_bf16() &&
+                         weights_.lm_head.quant_bits == 16u;
+        const bool q8_verify = (tasks.size() == 1 || narrow_batch) &&
+            (pc.m5 ? total_M <= 16u : (total_M <= 32u || all_chains)) &&
             weights_.lm_head.quant_bits == 8u && weights_.lm_head.group_size == 64u &&
             experts.quant_bits == 8u && experts.group_size == 64u;
-        pc.vector_verify = q8_verify || (compact && pc.single_bf16 && total_M <= 8u);
+        pc.vector_verify = q8_verify || (compact && pc.single_bf16 && total_M <= (pc.m5 ? 16u : 8u));
         const bool fuse_hc = q8_verify || (pc.single_bf16 && (compact || total_M >= 2u) && total_M <= 48u);
         // 2. 40 Backbone Layers (`0 .. 39`) in ONE Single ComputeCommandEncoder!
         if (total_M == 1u && !fuse_hc) {
@@ -6460,12 +7360,21 @@ bool SfRuntime::commit_and_draft_batch(
     const std::vector<SfSlotCommitTask>& commits,
     std::vector<SfSlotDraftProposal>* out_drafts,
     double* out_gpu_ms,
-    std::string* out_err
+    std::string* out_err,
+    bool queue_tail
+) {
+    return commit_and_draft_impl(commits, out_drafts, out_gpu_ms, out_err, queue_tail, nullptr);
+}
+
+bool SfRuntime::commit_and_draft_impl(
+    const std::vector<SfSlotCommitTask>& commits, std::vector<SfSlotDraftProposal>* out_drafts,
+    double* out_gpu_ms, std::string* out_err, bool queue_tail, const DraftPrefix* prefix
 ) {
     @autoreleasepool {
         if (out_gpu_ms) *out_gpu_ms = 0.0;
         if (out_drafts) out_drafts->assign(commits.size(), SfSlotDraftProposal{});
         if (commits.empty()) return true;
+        pending_->touch_residency();
 
         auto& sc = ctx_.scratch();
         auto& sb = ctx_.state_buffers();
@@ -6546,7 +7455,7 @@ bool SfRuntime::commit_and_draft_batch(
             }
         }
 
-        id<MTLCommandBuffer> cb = ctx_.new_command_buffer();
+        id<MTLCommandBuffer> cb = prefix ? prefix->cb : ctx_.new_command_buffer();
         if (cb == nil) {
             if (out_err) *out_err = "Failed to allocate Commit/Draft CommandBuffer";
             return false;
@@ -6813,6 +7722,10 @@ bool SfRuntime::commit_and_draft_batch(
                 if (pair) {
                     [enc endEncoding];
                     enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    if (!enc) {
+                        if (out_err) *out_err = "Cannot allocate hybrid draft encoder";
+                        return false;
+                    }
                     mtp_stage(MtpStage::Embed);
                 }
                 auto next_pair = [&](MtpStage stage) {
@@ -6891,31 +7804,40 @@ bool SfRuntime::commit_and_draft_batch(
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 next_pair(MtpStage::ExpertsIn);
-                SfBufferSlice gate_s, up_s;
-                uint32_t gu_stride = 0u;
-                if (df.mlp_gate_up.valid()) {
-                    encode_qmm_impl(enc, pc, sc.dflash_blk_prep, df.mlp_gate_up, sc.dflash_blk_mlp_gu, BL);
-                    gu_stride = 12288u;
-                    gate_s = sc.dflash_blk_mlp_gu;
-                    up_s   = sc.dflash_blk_mlp_gu.subslice(6144ULL * 2ULL, sc.dflash_blk_mlp_gu.nbytes - 6144ULL * 2ULL);
+                if (pc.df_gate8 && df.mlp_gate_up.valid() && df.mlp_gate_up.quant_bits == 16u && BL <= 16u) {
+                    [enc setComputePipelineState:pc.df_gate8];
+                    bind_buf(enc, sc.dflash_blk_prep, pc.dummy_buf, 0);
+                    bind_buf(enc, df.mlp_gate_up.data, pc.dummy_buf, 1);
+                    bind_buf(enc, sc.dflash_blk_mlp_mid, pc.dummy_buf, 2);
+                    [enc dispatchThreadgroups:MTLSizeMake(1536, BL / 8, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    next_pair(MtpStage::Experts);
                 } else {
-                    const uint64_t half_nb = uint64_t(BL) * 6144ULL * 2ULL;
-                    gate_s = sc.dflash_blk_mlp_gu.subslice(0ULL, half_nb);
-                    up_s   = sc.dflash_blk_mlp_gu.subslice(half_nb, half_nb);
-                    encode_qmm_impl(enc, pc, sc.dflash_blk_prep, df.mlp_gate, gate_s, BL);
-                    encode_qmm_impl(enc, pc, sc.dflash_blk_prep, df.mlp_up,   up_s,   BL);
+                    SfBufferSlice gate_s, up_s;
+                    uint32_t gu_stride = 0u;
+                    if (df.mlp_gate_up.valid()) {
+                        encode_qmm_impl(enc, pc, sc.dflash_blk_prep, df.mlp_gate_up, sc.dflash_blk_mlp_gu, BL);
+                        gu_stride = 12288u;
+                        gate_s = sc.dflash_blk_mlp_gu;
+                        up_s   = sc.dflash_blk_mlp_gu.subslice(6144ULL * 2ULL, sc.dflash_blk_mlp_gu.nbytes - 6144ULL * 2ULL);
+                    } else {
+                        const uint64_t half_nb = uint64_t(BL) * 6144ULL * 2ULL;
+                        gate_s = sc.dflash_blk_mlp_gu.subslice(0ULL, half_nb);
+                        up_s   = sc.dflash_blk_mlp_gu.subslice(half_nb, half_nb);
+                        encode_qmm_impl(enc, pc, sc.dflash_blk_prep, df.mlp_gate, gate_s, BL);
+                        encode_qmm_impl(enc, pc, sc.dflash_blk_prep, df.mlp_up,   up_s,   BL);
+                    }
+
+                    next_pair(MtpStage::Experts);
+                    uint32_t gu_cfg[2] = {BL, gu_stride};
+                    [enc setComputePipelineState:pc.dflash_swiglu];
+                    bind_buf(enc, gate_s,                pc.dummy_buf, 0);
+                    bind_buf(enc, up_s,                  pc.dummy_buf, 1);
+                    bind_buf(enc, sc.dflash_blk_mlp_mid, pc.dummy_buf, 2);
+                    [enc setBytes:gu_cfg length:sizeof(gu_cfg) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((BL * 6144u + 255u) / 256u, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
-
-                next_pair(MtpStage::Experts);
-                uint32_t gu_cfg[2] = {BL, gu_stride};
-                [enc setComputePipelineState:pc.dflash_swiglu];
-                bind_buf(enc, gate_s,                pc.dummy_buf, 0);
-                bind_buf(enc, up_s,                  pc.dummy_buf, 1);
-                bind_buf(enc, sc.dflash_blk_mlp_mid, pc.dummy_buf, 2);
-                [enc setBytes:gu_cfg length:sizeof(gu_cfg) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((BL * 6144u + 255u) / 256u, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
                 next_pair(MtpStage::ExpertsOut);
                 encode_qmm_impl(enc, pc, sc.dflash_blk_mlp_mid, df.mlp_down, sc.dflash_blk_sub, BL);
 
@@ -6932,6 +7854,10 @@ bool SfRuntime::commit_and_draft_batch(
                 if (pair) {
                     [enc endEncoding];
                     enc = [cb computeCommandEncoder];
+                    if (!enc) {
+                        if (out_err) *out_err = "Cannot allocate draft head encoder";
+                        return false;
+                    }
                 }
             }
 
@@ -6950,16 +7876,38 @@ bool SfRuntime::commit_and_draft_batch(
 
             // Consecutive slots with equal vocabulary coverage share a projection.
             // The serial encoder permits reuse of logits after each extraction.
-            static const bool full_head = std::getenv("SF_DFLASH_FULL_HEAD") != nullptr;
+            const bool full_head = std::getenv("SF_DFLASH_FULL_HEAD") != nullptr;
+            // One active draft owns both dynamic tails until the command
+            // completes. Multi-stream batches retain their contiguous ranges.
+            const bool tiered = single && !full_head && draft_vocab_.enabled() &&
+                (draft_head_.quant_bits == 16u || (draft_head_.group_size == 64u &&
+                    (draft_head_.quant_bits == 8u || draft_head_.quant_bits == 4u)));
+            spec::DraftVocabulary::Selection selection{};
+            SfBufferSlice mapping{};
+            if (tiered) {
+                const auto& sl = *commits[dflash_draft_indices.front()].slot;
+                if (prefix) {
+                    // The engine publishes token one after this call. Include
+                    // it in the dynamic vocabulary without mutating the slot.
+                    const auto n = std::min<size_t>(8191, sl.tokens.size());
+                    std::vector<int32_t> history(sl.tokens.end() - n, sl.tokens.end());
+                    history.push_back(commits.front().next_anchor);
+                    selection = draft_vocab_.project(history, 1, draft_ids_.as<int32_t>());
+                } else {
+                    selection = draft_vocab_.project(sl.tokens, sl.emitted_count, draft_ids_.as<int32_t>());
+                }
+                mapping = draft_ids_.subslice(selection.offset * sizeof(int32_t), selection.count * sizeof(int32_t));
+            }
             auto compact_slot = [&](uint32_t b) {
-                return !full_head && spec::draft_head_covers_recent(commits[dflash_draft_indices[b]].slot->tokens);
+                return !full_head && !tiered && spec::draft_head_covers_recent(commits[dflash_draft_indices[b]].slot->tokens);
             };
             for (uint32_t b = 0; b < B_df;) {
                 const bool compact = compact_slot(b);
                 const uint32_t first_row = b * D;
                 do { ++b; } while (b < B_df && compact_slot(b) == compact);
                 const uint32_t count = b * D - first_row;
-                const uint32_t scored = compact ? spec::kDraftHeadRows : uint32_t(kVocabSize);
+                const uint32_t scored = selection.count ? selection.count :
+                    compact ? spec::kDraftHeadRows : uint32_t(kVocabSize);
                 constexpr uint64_t bytes = kDFlashHiddenSize * 2;
                 const auto input = sc.dflash_blk_norm.subslice(first_row * bytes, (count + blend) * bytes);
                 auto project_range = [&](uint32_t first, uint32_t rows, uint32_t col) {
@@ -6974,7 +7922,23 @@ bool SfRuntime::commit_and_draft_batch(
                     const auto out = sc.logits_f32.subslice(offset, sc.logits_f32.nbytes - offset);
                     encode_qmm_impl(enc, pc, input, head, out, count + blend, kQmmFlagOutF32, 0, scored);
                 };
-                if (compact) {
+                if (selection.count) {
+                    const uint32_t rows = count + blend;
+                    SfQmmParams params{rows, kDFlashHiddenSize, scored, draft_head_.group_size,
+                        draft_head_.quant_bits, kQmmFlagOutF32, kDFlashHiddenSize, scored};
+                    const bool pair = params.quant_bits == 4u && (rows == 7 || rows == 8 || rows == 15 || rows == 16);
+                    [enc setComputePipelineState:pair ? pc.df_project_q4 : pc.df_project_ids];
+                    bind_buf(enc, input, pc.dummy_buf, 0);
+                    bind_buf(enc, draft_head_.data, pc.dummy_buf, 1);
+                    bind_buf(enc, draft_head_.sb, pc.dummy_buf, 2);
+                    bind_buf(enc, sc.logits_f32, pc.dummy_buf, 3);
+                    [enc setBytes:&params length:sizeof(params) atIndex:4];
+                    bind_buf(enc, mapping, pc.dummy_buf, 5);
+                    const auto grid = pair ? MTLSizeMake((scored + 7u) / 8u, 1, 1)
+                                           : MTLSizeMake((scored + 3u) / 4u, (rows + 7u) / 8u, 1);
+                    [enc dispatchThreadgroups:grid
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (compact) {
                     project_range(0, spec::kDraftCommonRows, 0);
                     project_range(spec::kDraftTailStart, kVocabSize - spec::kDraftTailStart, spec::kDraftCommonRows);
                 } else project_range(0, scored, 0);
@@ -7009,6 +7973,13 @@ bool SfRuntime::commit_and_draft_batch(
                     [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
                 }
             }
+            if (selection.count) {
+                [enc setComputePipelineState:pc.df_restore_ids];
+                bind_buf(enc, sc.dflash_top16_ids, pc.dummy_buf, 0);
+                bind_buf(enc, mapping, pc.dummy_buf, 1);
+                [enc dispatchThreads:MTLSizeMake(draft_rows * K, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
             encode_qmm_impl(enc, pc, sc.dflash_blk_norm, weights_.dflash.cand_hproj, sc.dflash_cand_hproj, draft_rows);
             [enc setComputePipelineState:K == 32u ? pc.df_edges32 : pc.dflash_cand_sel];
             bind_buf(enc, sc.dflash_top16_ids,             pc.dummy_buf, 0);
@@ -7025,49 +7996,20 @@ bool SfRuntime::commit_and_draft_batch(
 
         [enc endEncoding];
 
+        if (queue_tail && single && mtp_draft_indices.empty() && pc.m5) {
+            pending_->launch(ctx_, cb, B_df ? D : 0u, K, commits[0].draft_mode == SF_SPEC_DFLASH2_TREE);
+            return true;
+        }
         double total_ms = 0.0;
         if (!ctx_.submit_and_wait(cb, &total_ms, out_err)) {
             return false;
         }
 
-        if (B_df && out_drafts) {
+        if (out_drafts) {
             for (uint32_t b = 0; b < B_df; ++b) {
-                auto& draft = (*out_drafts)[dflash_draft_indices[b]];
-                draft.valid = true;
-                draft.source = spec::kDraftDFlash2;
-                const auto* ids = sc.dflash_top16_ids.as<int32_t>() + b * D * K;
-                const auto* prob = sc.dflash_sel_scores.as<float>() + b * D * K * K;
-                int rank = 0;
-                float survival = 1.f;
-                for (uint32_t p = 0; p < D; ++p) {
-                    const float* q = prob + p * K * K + rank * K;
-                    rank = int(std::max_element(q, q + K) - q);
-                    draft.primary_chain.push_back(ids[p * K + rank]);
-                    draft.survival_probs[p] = (survival *= q[rank]);
-                }
-                if (commits[dflash_draft_indices[b]].draft_mode != SF_SPEC_DFLASH2_TREE || B_df > 2) continue;
-
-                // Expected accepted length is the sum of prefix masses. A child
-                // cannot exceed its parent, so best-first expansion is optimal
-                // for every node budget under the estimated conditionals.
-                struct Edge { int parent; uint32_t depth, rank; float mass; };
-                auto lower = [](const Edge& a, const Edge& b) { return a.mass < b.mass; };
-                std::vector<Edge> heap;
-                heap.reserve(K * 16);
-                Edge node{0, 0, 0, 1.f};
-                for (int i = 0; i < 15; ++i) {
-                    if (node.depth < D) {
-                        const auto* q = prob + node.depth * K * K + node.rank * K;
-                        for (unsigned r = 0; r < K; ++r) {
-                            heap.push_back({i, node.depth + 1, r, node.mass * q[r]});
-                            std::push_heap(heap.begin(), heap.end(), lower);
-                        }
-                    }
-                    std::pop_heap(heap.begin(), heap.end(), lower);
-                    node = heap.back();
-                    heap.pop_back();
-                    draft.ranked.push_back({node.parent, ids[(node.depth - 1) * K + node.rank], node.mass});
-                }
+                const size_t i = dflash_draft_indices[b];
+                read_proposal(sc, (*out_drafts)[i], b, D, K,
+                              B_df <= 2 && commits[i].draft_mode == SF_SPEC_DFLASH2_TREE);
             }
         }
 
@@ -7087,6 +8029,10 @@ bool SfRuntime::commit_and_draft_batch(
                 }
                 id<MTLCommandBuffer> mcb = ctx_.new_command_buffer();
                 id<MTLComputeCommandEncoder> menc = [mcb computeCommandEncoder];
+                if (!menc) {
+                    if (out_err) *out_err = "Cannot allocate MTP decode encoder";
+                    return false;
+                }
                 encode_mtp_forward_impl(
                     menc, pc, sc, sb, weights_,
                     sc.mtp_commit_h, sc.next_token_ids, sc.row_meta,

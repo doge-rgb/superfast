@@ -676,6 +676,14 @@ kernel void sf_qsa_select_blocks(
 //    Grid: (2, M, max(1, num_splits)) threadgroups of (256, 1, 1) threads
 //    8 SIMD-groups/TG -> 1 SIMD-group per Q head sharing KV head `kvh`!
 // ============================================================================
+// A longer child must not change the partition or reduction of its root.
+// pool_cfg.z remains the physical stride, even when this row uses fewer splits.
+SF_INLINE uint sf_qsa_row_splits(uint4 cfg, int pos) {
+    const uint stride = max(1u, cfg.z);
+    if (!(cfg.w & 4u)) return stride;
+    return min(stride, pos < 511 ? 1u : (pos < 1535 ? 4u : 8u));
+}
+
 kernel void sf_qsa_attn_decode_tree(
     const device bfloat*         q_in            [[buffer(0)]],
     const device bfloat*         q_gate_in       [[buffer(1)]],
@@ -702,8 +710,9 @@ kernel void sf_qsa_attn_decode_tree(
     const uint kvh        = tg_pos.x; // 0..1
     const uint m          = tg_pos.y; // 0..M-1
     const uint split_idx  = tg_pos.z; // 0..num_splits-1
-    const uint num_splits = max(1u, pool_cfg.z);
-    if (kvh >= 2u || m >= params.M || split_idx >= num_splits || tid >= 256u) return;
+    if (kvh >= 2u || m >= params.M || tid >= 256u) return;
+    const uint num_splits = sf_qsa_row_splits(pool_cfg, row_meta[m].seq_pos);
+    if (split_idx >= num_splits) return;
 
     const uint qh         = kvh * 8u + simd_gid; // 0..15 (1 SIMD-group per Q head!)
     const uint d_base     = simd_lid * 8u;       // 8 contiguous dims per lane (32 * 8 = 256)
@@ -731,8 +740,10 @@ kernel void sf_qsa_attn_decode_tree(
     sf_qsa_resolve_row_pos(row_meta, m, base_pos, cache_pos, is_branch);
     (void)cache_pos;
 
-    // Historical prefix length before branching tree (or full causal `seq_pos + 1` when linear)
-    const uint hist_end       = is_branch ? uint(max(0, base_pos)) : uint(max(0, meta.seq_pos + 1));
+    // Dense forks gather their causal path into the same logical positions as
+    // a standalone decode. Adding ancestors to split zero changes FP32 order.
+    const bool dense_path = (cfg_flags & 4u) && is_branch && meta.seq_pos < 2051;
+    const uint hist_end = is_branch && !dense_path ? uint(max(0, base_pos)) : uint(max(0, meta.seq_pos + 1));
     const uint completed_blks = hist_end >> 2;
     const uint topk_blks      = max(1u, params.topk_blocks);
     const bool use_sparse     = ((cfg_flags & 2u) != 0u) && (completed_blks > topk_blks);
@@ -757,6 +768,13 @@ kernel void sf_qsa_attn_decode_tree(
             if (logical_tok < total_hist) {
                 if (!use_sparse) {
                     kpos = int32_t(logical_tok);
+                    if (dense_path && kpos >= base_pos) {
+                        // The engine caps neural trees at 16 rows. Select the
+                        // ancestor at this depth, skipping unrelated siblings.
+                        uint mask = meta.tree_mask_lo;
+                        for (int j = base_pos; j < kpos; ++j) mask &= mask - 1u;
+                        kpos = base_pos + int(ctz(mask));
+                    }
                 } else if (logical_tok < topk_blks * 4u) {
                     const uint bslot = logical_tok >> 2;
                     const uint boff  = logical_tok & 3u;
@@ -818,7 +836,7 @@ kernel void sf_qsa_attn_decode_tree(
     }
 
     // Intra-step branching tree ancestors (`is_branch == true`): handled by `split_idx == 0`
-    if (is_branch && split_idx == 0u) {
+    if (is_branch && !dense_path && split_idx == 0u) {
         const uint lo = meta.tree_mask_lo;
         const uint hi = meta.tree_mask_hi;
         const uint max_local = sf_qsa_highest_bit(lo, hi);
@@ -881,7 +899,7 @@ kernel void sf_qsa_attn_decode_tree(
         }
     } else {
         // Store unnormalized Split-KV state for `sf_qsa_attn_split_reduce`
-        const ulong split_slot = ((ulong(m) * 16ul + ulong(qh)) * ulong(num_splits) + ulong(split_idx));
+        const ulong split_slot = ((ulong(m) * 16ul + ulong(qh)) * ulong(pool_cfg.z) + ulong(split_idx));
         if (simd_lid == 0u) {
             split_lse[split_slot] = float2(m_max, l_sum);
         }
@@ -900,15 +918,17 @@ kernel void sf_qsa_attn_split_reduce(
     device bfloat*        out       [[buffer(3)]],
     constant SfQsaParams& params    [[buffer(4)]],
     constant uint4&       pool_cfg  [[buffer(5)]],
+    const device SfTokenRowMeta* row_meta [[buffer(6)]],
     uint3                 tg_pos    [[threadgroup_position_in_grid]],
     uint                  tid       [[thread_index_in_threadgroup]]
 ) {
     const uint qh         = tg_pos.x; // 0..15
     const uint m          = tg_pos.y; // 0..M-1
-    const uint num_splits = max(1u, pool_cfg.z);
     if (qh >= 16u || m >= params.M || tid >= 256u) return;
+    const uint num_splits = sf_qsa_row_splits(pool_cfg, row_meta[m].seq_pos);
+    if (num_splits == 1u) return; // already written by the decode kernel
 
-    const ulong base_slot = (ulong(m) * 16ul + ulong(qh)) * ulong(num_splits);
+    const ulong base_slot = (ulong(m) * 16ul + ulong(qh)) * ulong(pool_cfg.z);
     float global_max = -INFINITY;
     for (uint s = 0u; s < num_splits; ++s) {
         global_max = max(global_max, split_lse[base_slot + s].x);
@@ -1207,5 +1227,190 @@ kernel void sf_qsa_commit_tree(
             }
             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         }
+    }
+}
+
+// A prefill tile belongs to one slot. Score eight query rows (four index
+// heads each) against two logical pages. Only completed blocks are ranked.
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+using QsaShape = dextents<int32_t, 2>;
+
+kernel void sf_qsa_mpp_score(
+    device bfloat*               query   [[buffer(0)]],
+    device const bfloat*         pool    [[buffer(1)]],
+    device const SfTokenRowMeta* rows    [[buffer(2)]],
+    device const int32_t*        pages   [[buffer(3)]],
+    device float*                scores  [[buffer(4)]],
+    constant SfQsaParams&        p       [[buffer(5)]],
+    constant uint4&              cfg     [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint4 keys[32 * 16];
+    threadgroup float matrix[32 * 32];
+    const uint first = cfg.w + group.y * 8u;
+    const uint start = min(first, p.M - 8u);
+    const uint col = group.x * 32u;
+    const auto pt = pages + uint(rows[first].slot_id) * cfg.y;
+    const uint end = uint(rows[min(first + 7u, p.M - 1u)].seq_pos + 1) / 4u;
+    if (col >= end) return;
+    for (uint i = tid; i < 32u * 16u; i += 128u) {
+        const uint b = col + i / 16u;
+        const int page = b < end ? pt[b / 16u] : -1;
+        const ulong at = sf_qsa_idx_blk_offset(uint(max(0, page)), p.layer_ord, b & 15u, cfg.x, 16u);
+        keys[i] = page < 0 ? uint4(0) : reinterpret_cast<device const uint4*>(pool + at)[i & 15u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<device bfloat, QsaShape, tensor_inline> Q(query + start * 512u, QsaShape(128, 32));
+    tensor<threadgroup bfloat, QsaShape, tensor_inline> K(reinterpret_cast<threadgroup bfloat*>(keys), QsaShape(128, 32));
+    tensor<threadgroup float, QsaShape, tensor_inline> S(matrix, QsaShape(32, 32));
+    constexpr auto desc = matmul2d_descriptor(32, 32, 128, false, true, false);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    op.run(Q, K, S);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint b = col + (tid & 31u);
+    for (uint r = tid >> 5; r < 8u; r += 4u) {
+        if (start + r < first || start + r >= min(first + 8u, p.M) || b >= end) continue;
+        const uint at = r * 128u + (tid & 31u);
+        const float s = max(0.f, matrix[at]) + max(0.f, matrix[at + 32]) +
+                        max(0.f, matrix[at + 64]) + max(0.f, matrix[at + 96]);
+        scores[ulong(start + r - cfg.w) * cfg.z + b] = pt[b / 16u] < 0 ? -INFINITY : s * p.idx_scale;
+    }
+}
+
+kernel void sf_qsa_rank_prefill(
+    device const float*          scores [[buffer(0)]],
+    device const SfTokenRowMeta* rows   [[buffer(1)]],
+    device int*                  ids    [[buffer(2)]],
+    constant uint4&              cfg    [[buffer(3)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float tmp[1024];
+    threadgroup int alt[1024];
+    const uint m = r + cfg.w;
+    const uint end = uint(rows[m].seq_pos + 1) / 4u;
+    if (end <= 512u) {
+        ids[m*512u + tid] = tid < end ? int(tid) : -1;
+        return;
+    }
+    uint bank = 0;
+    int winner = 0x7fffffff;
+    float best = -INFINITY;
+    scores += ulong(r) * cfg.z;
+    for (uint start = 0; start < end; start += 512u) {
+        const uint b = start + tid;
+        float s = b < end ? scores[b] : -INFINITY;
+        int id = s > -INFINITY ? int(b) : 0x7fffffff;
+        sf_qsa_sort512(s, id, tid, start == 0u, tmp, alt, bank);
+        if (sf_qsa_better(s, id, best, winner)) {
+            best = s;
+            winner = id;
+        }
+        if (start) sf_qsa_merge(best, winner, tid, 256u, true, tmp, alt, bank);
+    }
+    best = 0;
+    sf_qsa_sort512(best, winner, tid, true, tmp, alt, bank);
+    ids[m*512u + tid] = winner < int(end) ? winner : -1;
+}
+
+// Eight Q heads share a single KV stream. Reuse the staging area for K and V
+// so a 32-key online-softmax tile fits in the threadgroup memory budget.
+kernel void sf_qsa_mpp_prefill(
+    device bfloat*               query   [[buffer(0)]],
+    device const bfloat*         gate    [[buffer(1)]],
+    device const uint4*          keys    [[buffer(2)]],
+    device const uint4*          values  [[buffer(3)]],
+    device const SfTokenRowMeta* rows    [[buffer(4)]],
+    device const int*            pages   [[buffer(5)]],
+    device const int*            ids     [[buffer(6)]],
+    device bfloat*               output  [[buffer(7)]],
+    constant SfQsaParams&        p       [[buffer(8)]],
+    constant uint4&              cfg     [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint4 stage[32*32];
+    threadgroup uint valid[32];
+    threadgroup float scores[8*32], update[8];
+    threadgroup bfloat prob[8*32];
+    const uint m = group.y, kvh = group.x;
+    const auto meta = rows[m];
+    const auto pt = pages + uint(meta.slot_id) * cfg.y;
+    const uint end = uint(meta.seq_pos + 1), blocks = end >> 2;
+    const bool sparse = blocks > 512u;
+    const uint total = sparse ? 2048u + (end & 3u) : end;
+    const uint base = m * 4096u + kvh * 2048u;
+    tensor<device bfloat, QsaShape, tensor_inline> Q(query + base, QsaShape(256, 8));
+    tensor<threadgroup bfloat, QsaShape, tensor_inline> KV(reinterpret_cast<threadgroup bfloat*>(stage), QsaShape(256, 32));
+    tensor<threadgroup float, QsaShape, tensor_inline> S(scores, QsaShape(32, 8));
+    tensor<threadgroup bfloat, QsaShape, tensor_inline> P(prob, QsaShape(32, 8));
+    constexpr auto sd = matmul2d_descriptor(8, 32, 256, false, true, false);
+    constexpr auto pd = matmul2d_descriptor(8, 256, 32, false, false, false,
+                                             matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<sd, execution_simdgroups<4>> qk;
+    matmul2d<pd, execution_simdgroups<4>> pv;
+    auto acc = pv.get_destination_cooperative_tensor<decltype(P), decltype(KV), float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    float maxima[2] = {-INFINITY, -INFINITY};
+    float sums[2] = {};
+    const uint key = tid >> 2, d0 = tid & 3u;
+    for (uint first = 0; first < total; first += 32u) {
+        const uint logical = first + key;
+        int pos = int(logical);
+        if (logical >= total) pos = -1;
+        else if (sparse && logical < 2048u) {
+            const int block = ids[m * 512u + (logical >> 2)];
+            pos = block < 0 || uint(block) >= blocks ? -1 : 4 * block + int(logical & 3u);
+        } else if (sparse) pos = int(blocks * 4u + logical - 2048u);
+        const int page = pos >= 0 ? pt[uint(pos) >> 6] : -1;
+        const ulong off = sf_qsa_kv_offset(uint(max(page, 0)), p.layer_ord, uint(pos) & 63u,
+                                          kvh, cfg.x, 64u, 0u, 0u) / 8u;
+        if (!d0) valid[key] = page >= 0;
+        #pragma unroll
+        for (uint j = d0; j < 32u; j += 4u)
+            stage[key * 32u + j] = page >= 0 ? keys[off + j] : uint4(0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qk.run(Q, KV, S);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint j = d0; j < 32u; j += 4u)
+            stage[key * 32u + j] = page >= 0 ? values[off + j] : uint4(0);
+        #pragma unroll
+        for (uint i = 0; i < 2u; ++i) {
+            const uint r = i * 4u + sg, at = r * 32u + lane;
+            const float s = valid[lane] ? scores[at] * p.attn_scale : -INFINITY;
+            const float mx = max(maxima[i], simd_max(s));
+            const float scale = maxima[i] == -INFINITY ? 0.0f : exp(maxima[i] - mx);
+            const float v = valid[lane] ? exp(s - mx) : 0.0f;
+            prob[at] = bfloat(v);
+            if (!lane) update[r] = scale;
+            maxima[i] = mx;
+            sums[i] = fma(sums[i], scale, simd_sum(v));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i)
+            if (acc.is_valid_element(i)) acc[i] *= update[acc.get_multidimensional_index(i)[1]];
+        pv.run(P, KV, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!lane) {
+        update[sg] = sums[0] > 0.f ? 1.f / sums[0] : 0.f;
+        update[sg + 4u] = sums[1] > 0.f ? 1.f / sums[1] : 0.f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto rc = acc.get_multidimensional_index(i);
+        const uint dst = base + 256u * rc[1] + rc[0];
+        output[dst] = bfloat(acc[i] * update[rc[1]] * sf_sigmoid(float(gate[dst])));
     }
 }

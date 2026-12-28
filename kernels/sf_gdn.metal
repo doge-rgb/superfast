@@ -754,7 +754,7 @@ SF_INLINE void sf_gdn_chain_tile(
     const device float* g, const device float* beta, device float4* state,
     device float* y, constant SfGdnParams& p, uint2 tg, uint tid,
     uint slot, uint first, uint end, const device int32_t* accepted = nullptr,
-    uint row_base = 0u, uint layer_delta = 0u, uint mask = 0u
+    uint row_base = 0u, uint layer_delta = 0u, uint mask = 0u, uint mask_hi = 0u
 ) {
     constexpr uint Lanes = 4u;
     constexpr uint Vectors = 32u / Lanes;
@@ -770,7 +770,11 @@ SF_INLINE void sf_gdn_chain_tile(
     for (uint j = 0; j < Vectors; ++j) s[j] = state[base + j];
 
     for (uint step = first; step < end; ++step) {
-        if (Tree && !(mask & (1u << step))) continue;
+        if (Tree) {
+            const uint local = step - first;
+            const uint word = local < 32u ? mask : mask_hi;
+            if (!(word & (1u << (local & 31u)))) continue;
+        }
         const uint m = Commit ? row_base + uint(accepted[step]) : step;
         const float decay = g[m * 32u + hv];
         const float gain = beta[m * 32u + hv];
@@ -896,8 +900,8 @@ kernel void sf_gdn_prefill_chunk(
     sf_gdn_chain_tile(q, k, v, g, beta, state, y, p, tg, tid, p.pad2, 0u, p.M);
 }
 
-// One small single-slot tree. Each z tile replays only its own ancestors
-// from committed S. Do not use a rank-one expansion with different rounding.
+// Each z tile replays its own ancestors from committed S. Masks are
+// slot-local and include the row itself as their highest set bit.
 kernel void sf_gdn_verify_paths(
     const device bfloat4* q        [[buffer(0)]],
     const device bfloat4* k        [[buffer(1)]],
@@ -912,8 +916,9 @@ kernel void sf_gdn_verify_paths(
     uint                  tid      [[thread_index_in_threadgroup]]
 ) {
     const SfTokenRowMeta row = meta[tg.z];
+    const uint local = row.tree_mask_hi ? 63u - clz(row.tree_mask_hi) : 31u - clz(row.tree_mask_lo);
     sf_gdn_chain_tile<false, true>(q, k, v, g, beta, state, y, p, tg.xy, tid,
-        uint(row.slot_id), 0u, tg.z + 1u, nullptr, 0u, 0u, row.tree_mask_lo);
+        uint(row.slot_id), tg.z - local, tg.z + 1u, nullptr, 0u, 0u, row.tree_mask_lo, row.tree_mask_hi);
 }
 
 // Multi-slot verify. The z dimension selects a contiguous chain of arbitrary

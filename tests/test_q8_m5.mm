@@ -199,6 +199,9 @@ struct SfMoETestAccess {
         rt.weights_.dflash.loaded = true;
         test_no_mtp_cache(rt);
         auto& pc = *rt.pso_cache_;
+        const char* scalar = std::getenv("SF_SCALAR_ORDER");
+        pc.scalar_order = scalar && std::strcmp(scalar, "1") == 0;
+        pc.m5 = !pc.scalar_order && [ctx.device() supportsFamily:MTLGPUFamilyApple10];
         pc.dummy_buf = ctx.alloc_buffer(256, true, "dummy");
         check(pc.dummy_buf.valid(), "dummy allocation failed");
         check(rt.compile_runtime_helper_kernels(&error), error);

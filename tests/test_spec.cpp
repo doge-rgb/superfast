@@ -1,5 +1,7 @@
 // clang++ -std=c++20 -O2 -Iinclude tests/test_spec.cpp -o build/test_spec
 #include "sf_spec.hpp"
+#include "sf_draft_vocab.hpp"
+#include "sf_suffix.hpp"
 #include "sf_state.hpp"
 
 #include <array>
@@ -155,6 +157,96 @@ void test_draft_vocabulary() {
     assert(draft_head_covers_recent(context));
 }
 
+void test_m5_gate_and_vocab() {
+    using namespace sf::spec;
+    DFlashThroughputGate gate;
+    gate.begin_batch(1, false, false, true);
+    assert(gate.m5 && gate.should_draft() && gate.cost(64, false) > gate.cost(12, false));
+    for (int i = 0; i < 10; ++i) gate.observe(6, false, 14, true, 3, 3);
+    assert(gate.should_draft());
+    const double prior = gate.cost(6, false) / gate.cost(1, false);
+    gate.observe(64, false, 200, false, 0, 63);
+    assert(std::abs(gate.cost(6, false) / gate.cost(1, false) - prior) < 1.e-10);
+    for (bool full : {false, true}) {
+        DFlashThroughputGate nominal, loaded;
+        nominal.begin_batch(1, full, full, true);
+        loaded = nominal;
+        for (int i = 0; i < 32; ++i) {
+            const double factor = i < 12 ? 1.45 : .8;
+            const int rows = i == 20 ? 1 : 4;
+            const double verify = nominal.prior(rows, rows > 1);
+            nominal.observe_draft(1.6);
+            loaded.observe_draft(1.6 * factor);
+            nominal.observe(rows, rows > 1, verify, rows > 1, 1, 1);
+            loaded.observe(rows, rows > 1, verify * factor, rows > 1, 1, 1);
+            assert(loaded.should_draft() && nominal.should_draft());
+            auto price = [](const auto& g) { return (g.cost(8, true) + g.draft_cost()) / g.cost(1, false); };
+            assert(std::abs(price(nominal) - price(loaded)) < 1.e-10);
+        }
+    }
+    for (int i = 0; i < 24 && gate.should_draft(); ++i)
+        gate.observe(4, false, 20, true, 1, 0);
+    assert(!gate.should_draft());
+    for (int i = 0; i < 20; ++i) gate.observe(1, false, 10, false, 0, 0);
+    assert(gate.should_draft());
+    gate.begin_batch(4, true, true, true);
+    assert(!gate.m5 && !gate.should_draft());
+
+    struct Tokenizer {
+        bool is_special_token(int id) const { return id == 200000; }
+        std::string_view token_bytes(int id) const { return id == 100000 ? "文本" : "a"; }
+    };
+    for (int n : {65536, 81920}) {
+        DraftVocabulary v;
+        std::vector<int32_t> tables(2 * (n + DraftVocabulary::kDynamicRows));
+        v.init(Tokenizer{}, n, tables.data());
+        const int32_t mixed[] = {1, 100000, 120001, 120001, 200000};
+        auto m = v.project(mixed, 2, tables.data());
+        assert(m.offset == v.stride() && m.count == uint32_t(n + 1));
+        auto* ids = tables.data() + m.offset;
+        assert(ids[n] == 120001);
+        assert(std::binary_search(ids, ids + n, sf::kVocabSize - 1));
+        assert(std::binary_search(ids, ids + n, 200000));
+        assert(std::binary_search(ids, ids + n, 100000));
+        int32_t shifted[] = {2, 120001, 120002, 120003, 120004};
+        assert(!v.project(shifted, 4, tables.data()).count);
+        assert(v.project(shifted, 0, tables.data()).count == uint32_t(n + 4));
+        assert(v.project(std::span(shifted, 1), 0, tables.data()).count == uint32_t(n));
+    }
+}
+
+void test_multi_order_suffix() {
+    using namespace sf::spec;
+    SuffixAutomaton sam;
+    std::array<int32_t, 128> source;
+    std::iota(source.begin(), source.end(), 1);
+    sam.append(source);
+    sam.append(std::span(source).first(12));
+    auto first = sam.propose(63);
+    assert(first.order == 12 && first.tokens.size() == 63);
+    assert(first.tokens.front() == 13 && first.tokens.back() == 75);
+    int32_t tip[] = {13, 14, 15};
+    assert((sam.propose_after(tip, 2).tokens == std::vector<int32_t>{16, 17}));
+    assert(sam.propose(1).tokens.front() == 13);
+    sam.append(tip);
+    assert(sam.propose(1).tokens.front() == 16);
+    struct Node {
+        int parent, token;
+        float mass;
+        DraftSource source = kDraftDFlash2;
+    };
+    std::vector<Node> ranked = {{0, 16, .9f}, {1, 777, .3f}, {0, 666, .1f}};
+    sam.graft(ranked, 12);
+    assert(ranked.size() > 3 && ranked[1].token == 17 && ranked[1].source == kDraftSam);
+    for (size_t i = 0; i < ranked.size(); ++i) assert(size_t(ranked[i].parent) <= i);
+    SpecTreePlan p;
+    p.init_root(12, 11, 11, 10);
+    assert(p.add_chain(0, first.tokens.data(), first.tokens.size(), kDraftCopy) == 63);
+    assert(p.nodes.back().anc_mask == UINT64_MAX && p.add_child(63, 76, kDraftCopy) == -1);
+    const auto outcome = verify_exact_tree(p, source.data() + 12, 64);
+    assert(outcome.draft_accepted == 63 && outcome.emitted_tokens.back() == 76);
+}
+
 void test_copy_edit() {
     sf::spec::CopyPredictionDrafter copy;
     std::array<int32_t, 32> prompt{};
@@ -276,6 +368,8 @@ int main() {
     test_throughput_gate();
     test_mtp_anchor_cow();
     test_draft_vocabulary();
+    test_m5_gate_and_vocab();
+    test_multi_order_suffix();
     test_copy_edit();
     test_copy_substitution();
     std::puts("PASS: adaptive DFlash2 depth, draft vocabulary and verified copy edits");

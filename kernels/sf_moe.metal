@@ -2273,3 +2273,252 @@ template [[host_name("sf_moe_group_up_q8")]] kernel void sf_moe_q8_group_project
 template [[host_name("sf_moe_group_down_q8")]] kernel void sf_moe_q8_group_project<false>(
     device const bfloat*, device const uchar*, device const uint4*, device bfloat2*,
     device const float*, device const bfloat2*, uint2, uint, uint);
+
+// M5 short verification and sparse prefill. A group is {expert, first, count, 0}.
+// CSR indices point back to the original top-eight slots. A shared expert
+// uses the same projection code with contiguous rows and no slot weighting.
+// Keep the direct rank choice and reduction order even for an irregular tail.
+kernel void sf_moe_m5_route_short(
+    device const float* logits [[buffer(0)]],
+    device uint* ids [[buffer(1)]],
+    device float* weights [[buffer(2)]],
+    constant SfMoeParams& p [[buffer(3)]],
+    device uint4* groups [[buffer(4)]],
+    device uint* slots [[buffer(5)]],
+    device uint4* grids [[buffer(6)]],
+    constant uint4& cfg [[buffer(7)]], // M, tensor tile rows, tensor threshold, reserved
+    uint tid [[thread_index_in_threadgroup]],
+    uint row [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    // One 16-SIMD threadgroup owns all 8*M slots through M=64. Scatter
+    // original ranks, never atomic partial sums, so CSR order is immaterial.
+    threadgroup atomic_uint cursor[256];
+    threadgroup atomic_uint next_slot, next_vec, next_mat;
+    threadgroup uchar expert[512];
+    if (tid < 256u) atomic_store_explicit(&cursor[tid], 0u, memory_order_relaxed);
+    if (!tid) {
+        atomic_store_explicit(&next_vec, 0u, memory_order_relaxed);
+        atomic_store_explicit(&next_mat, 0u, memory_order_relaxed);
+        atomic_store_explicit(&next_slot, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = row; r < p.M; r += 16u) {
+        float probs[8];
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j)
+            probs[j] = float(bfloat(logits[r * 256u + lane + j * 32u]));
+        const uint e = sf_moe_select_rank(probs, lane, lane, 8u, true,
+                                          ids + r * 8u, weights + r * 8u);
+        if (lane < 8u) {
+            atomic_fetch_add_explicit(&cursor[e], 1u, memory_order_relaxed);
+            expert[r * 8u + lane] = uchar(e);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256u) {
+        const uint count = atomic_load_explicit(&cursor[tid], memory_order_relaxed);
+        if (count) {
+            const uint first = atomic_fetch_add_explicit(&next_slot, count, memory_order_relaxed);
+            atomic_store_explicit(&cursor[tid], first, memory_order_relaxed);
+            if (count < cfg.z) {
+                const uint dst = atomic_fetch_add_explicit(&next_vec, 1u, memory_order_relaxed);
+                groups[1u + dst] = uint4(tid, first, count, 0u);
+            } else {
+                const uint n = (count + cfg.y - 1u) / cfg.y;
+                const uint dst = atomic_fetch_add_explicit(&next_mat, n, memory_order_relaxed);
+                for (uint j = 0; j < n; ++j) {
+                    const uint r = j * cfg.y;
+                    groups[258u + dst + j] = uint4(tid, first + r, min(count - r, cfg.y), 0u);
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!tid) {
+        const uint vec = atomic_load_explicit(&next_vec, memory_order_relaxed);
+        const uint mat = atomic_load_explicit(&next_mat, memory_order_relaxed);
+        const uint shared_vec = p.M <= 16u ? 1u : 0u;
+        const uint shared_mat = p.M <= 16u ? 0u : (p.M + cfg.y - 1u) / cfg.y;
+        groups[0] = uint4(vec, shared_vec, shared_mat, 0u);
+        groups[257] = uint4(mat, shared_mat, p.M, 0u);
+        grids[0] = uint4(64u, max(vec + shared_vec, 1u), 1u, 0u);
+        grids[1] = uint4(256u, max(vec + shared_vec, 1u), 1u, 0u);
+        grids[2] = uint4(16u, max(mat + shared_mat, 1u), 1u, 0u);
+        grids[3] = uint4(32u, max(mat + shared_mat, 1u), 1u, 0u);
+    }
+    if (tid < p.M * 8u) {
+        const uint dst = atomic_fetch_add_explicit(&cursor[expert[tid]], 1u, memory_order_relaxed);
+        slots[dst] = tid;
+    }
+}
+
+// A SIMD group loads one packet of weights per output column and K pass.
+// Both columns and (for Up) their paired gate columns share X. Use the
+// same ordered FMAs and SIMD reductions as the one-row reference.
+template<bool Up, uint Bits, uint Rows>
+SF_INLINE void sf_moe_m5_dot(
+    device const bfloat* x, device const uchar* w, device const bfloat2* sb,
+    device const float* weights, device bfloat2* y, device const uint* slots,
+    uint4 group, bool shared, uint col, uint lane
+) {
+    constexpr uint K = Up ? 2048u : 512u;
+    constexpr uint N = Up ? 1024u : 2048u;
+    constexpr uint C = Up ? 4u : 2u;
+    constexpr uint Step = Bits == 8u ? 16u : 8u;
+    constexpr uint Pitch = K / Step;
+    uint slot[Rows], base[Rows];
+    float4 sums[Rows] = {};
+    #pragma unroll
+    for (uint i = 0; i < Rows; ++i) {
+        const uint index = group.y + min(i, group.z - 1u);
+        slot[i] = shared ? index : slots[index];
+        base[i] = (Up && !shared ? slot[i] >> 3u : slot[i]) * (K / 8u);
+    }
+    #pragma unroll 2
+    for (uint k = lane; k < Pitch; k += 32u) {
+        uint4 packets[C];
+        float2 affine[C];
+        #pragma unroll
+        for (uint j = 0; j < C; ++j) {
+            const uint n = group.x * N + col + (j & 1u) + (j >> 1u) * 512u;
+            const uint idx = n * Pitch + k;
+            packets[j] = Bits == 12u
+                ? sf_moe_ll12(w, reinterpret_cast<device const uchar*>(sb), idx)
+                : reinterpret_cast<device const uint4*>(w)[idx];
+            if (Bits == 8u) affine[j] = float2(sb[idx >> 2u]);
+        }
+        #pragma unroll
+        for (uint i = 0; i < Rows; ++i) {
+            device const uint4* xi = reinterpret_cast<device const uint4*>(x)
+                                  + base[i] + k * (Step / 8u);
+            const uint4 lo = xi[0];
+            const float4 a = float4(as_type<bfloat4>(lo.xy)), b = float4(as_type<bfloat4>(lo.zw));
+            if (Bits == 8u) {
+                const uint4 hi = xi[1];
+                const float4 c = float4(as_type<bfloat4>(hi.xy)), d = float4(as_type<bfloat4>(hi.zw));
+                const float4 t = (a + b) + (c + d);
+                const float bias_sum = (t.x + t.y) + (t.z + t.w);
+                #pragma unroll
+                for (uint j = 0; j < C; ++j) {
+                    const uint4 q = packets[j];
+                    const float qsum = sf_moe_dot4_bf16(a, float4(as_type<uchar4>(q.x)))
+                                     + sf_moe_dot4_bf16(b, float4(as_type<uchar4>(q.y)))
+                                     + sf_moe_dot4_bf16(c, float4(as_type<uchar4>(q.z)))
+                                     + sf_moe_dot4_bf16(d, float4(as_type<uchar4>(q.w)));
+                    sums[i][j] = fma(qsum, affine[j].x, fma(bias_sum, affine[j].y, sums[i][j]));
+                }
+            } else {
+                #pragma unroll
+                for (uint j = 0; j < C; ++j) {
+                    sums[i][j] += sf_moe_dot4_bf16(a, float4(as_type<bfloat4>(packets[j].xy)))
+                                + sf_moe_dot4_bf16(b, float4(as_type<bfloat4>(packets[j].zw)));
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint i = 0; i < Rows; ++i) {
+        #pragma unroll
+        for (uint j = 0; j < C; ++j) sums[i][j] = simd_sum(sums[i][j]);
+        if (lane == 0u && i < group.z) {
+            const float4 s = sums[i];
+            bfloat2 result;
+            if (Up) {
+                result = bfloat2(bfloat(sf_silu(s.x)), bfloat(sf_silu(s.y)));
+                result = bfloat2(float2(result) * float2(bfloat2(s.zw)));
+            } else {
+                result = bfloat2(s.xy);
+                if (!shared) result = bfloat2(float2(result) * weights[slot[i]]);
+            }
+            y[slot[i] * (Up ? 256u : 1024u) + col / 2u] = result;
+        }
+    }
+}
+
+template<bool Up, uint Bits>
+kernel void sf_moe_m5_vec(
+    device const bfloat* routed_x [[buffer(0)]],
+    device const uchar* routed_w [[buffer(1)]],
+    device const bfloat2* routed_sb [[buffer(2)]],
+    device const uint4* groups [[buffer(3)]],
+    device const uint* slots [[buffer(4)]],
+    device const float* weights [[buffer(5)]],
+    device bfloat2* routed_y [[buffer(6)]],
+    device const bfloat* shared_x [[buffer(7)]],
+    device const uchar* shared_w [[buffer(8)]],
+    device const bfloat2* shared_sb [[buffer(9)]],
+    device bfloat2* shared_y [[buffer(10)]],
+    device const uchar* scalar_w [[buffer(11)]],
+    device const bfloat2* scalar_sb [[buffer(12)]],
+    device float* scales [[buffer(13)]],
+    constant SfSharedExpertParams& sp [[buffer(14)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    // The shared gate always runs in the first vector strip, including
+    // the otherwise empty strip when all projections use MPP.
+    const uint col = tg.x * 8u + sg * 2u;
+    if (Up && tg.y == 0u && (groups[0].y || groups[0].z) && (col >> 1u) < sp.M) {
+        const uint row = col >> 1u;
+        uint indices[8] = {};
+        float dot[8];
+        sf_moe_dot_gathered_1_to_8(shared_x + row * 2048u, 2048u, indices, 1u, scalar_w, scalar_sb,
+                                  0ul, 2048u, sp.scalar_bits, sp.scalar_gs, lane, dot);
+        if (!lane) scales[row] = float(bfloat(sf_sigmoid(dot[0])));
+    }
+    const uint shared_groups = groups[0].y;
+    const bool shared = tg.y < shared_groups;
+    if (!shared && tg.y - shared_groups >= groups[0].x) return;
+    const uint4 group = shared ? uint4(0u, tg.y * 16u, min(16u, sp.M - tg.y * 16u), 0u)
+                               : groups[tg.y - shared_groups + 1u];
+    device const bfloat* x = shared ? shared_x : routed_x;
+    device const uchar* w = shared ? shared_w : routed_w;
+    device const bfloat2* sb = shared ? shared_sb : routed_sb;
+    device bfloat2* y = shared ? shared_y : routed_y;
+    if (group.z == 1u) sf_moe_m5_dot<Up, Bits, 1>(x,w,sb,weights,y,slots,group,shared,col,lane);
+    else if (group.z == 2u) sf_moe_m5_dot<Up, Bits, 2>(x,w,sb,weights,y,slots,group,shared,col,lane);
+    else if (group.z <= 4u) sf_moe_m5_dot<Up, Bits, 4>(x,w,sb,weights,y,slots,group,shared,col,lane);
+    else if (Bits == 8u) {
+        if (group.z <= 8u) sf_moe_m5_dot<Up, Bits, 8>(x,w,sb,weights,y,slots,group,shared,col,lane);
+        else sf_moe_m5_dot<Up, Bits, 16>(x,w,sb,weights,y,slots,group,shared,col,lane);
+    } else {
+        // Larger BF16 register blocks can reassociate distinct rows in
+        // different orders. Keep the direct four-row dot for every block.
+        for (uint i = 0; i < group.z; i += 4u) {
+            const uint4 part = uint4(group.x, group.y + i, min(4u, group.z - i), 0u);
+            sf_moe_m5_dot<Up, Bits, 4>(x,w,sb,weights,y,slots,part,shared,col,lane);
+        }
+    }
+}
+
+#define SF_MOE_M5_VEC(Name, Up, Bits) \
+template [[host_name(Name)]] kernel void sf_moe_m5_vec<Up, Bits>( \
+    device const bfloat*, device const uchar*, device const bfloat2*, device const uint4*, \
+    device const uint*, device const float*, device bfloat2*, device const bfloat*, \
+    device const uchar*, device const bfloat2*, device bfloat2*, device const uchar*, \
+    device const bfloat2*, device float*, constant SfSharedExpertParams&, uint3, uint, uint)
+SF_MOE_M5_VEC("sf_moe_m5_vec_up_q8", true, 8);
+SF_MOE_M5_VEC("sf_moe_m5_vec_down_q8", false, 8);
+SF_MOE_M5_VEC("sf_moe_m5_vec_up_ll12", true, 12);
+SF_MOE_M5_VEC("sf_moe_m5_vec_down_ll12", false, 12);
+SF_MOE_M5_VEC("sf_moe_m5_vec_up_bf16", true, 16);
+SF_MOE_M5_VEC("sf_moe_m5_vec_down_bf16", false, 16);
+#undef SF_MOE_M5_VEC
+
+kernel void sf_moe_m5_combine(
+    device const bfloat4* shared_down [[buffer(0)]],
+    device const float* scale [[buffer(1)]],
+    device const bfloat4* routed [[buffer(2)]],
+    device bfloat4* out [[buffer(3)]],
+    uint2 pos [[thread_position_in_grid]]
+) {
+    #pragma clang fp reassociate(off) contract(off)
+    const uint dst = pos.y * 512u + pos.x;
+    float4 total = float4(shared_down[dst]) * scale[pos.y];
+    #pragma clang loop unroll(disable)
+    for (uint k = 0; k < 8u; ++k)
+        total += float4(routed[(pos.y * 8u + k) * 512u + pos.x]);
+    out[dst] = bfloat4(total);
+}

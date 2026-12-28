@@ -7,9 +7,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <new>
+#include <system_error>
 
 namespace sf {
 namespace {
@@ -69,7 +72,7 @@ bool SfPleHost::open(const void* json, size_t length, std::string* error) {
                 void* p = mmap(nullptr,file.size,PROT_READ,MAP_PRIVATE,fd,0);
                 close(fd);
                 if (p==MAP_FAILED) return fail("mmap failed");
-                files_.emplace_back(p,[n=file.size](void* a){ munmap(a,n); });
+                files_.push_back({{p, [n=file.size](void* a){ munmap(a,n); }}, file.size});
                 madvise(p,file.size,MADV_RANDOM);
                 file.data = static_cast<const uint8_t*>(p);
                 std::memcpy(&file.header, p, 8);
@@ -100,6 +103,24 @@ bool SfPleHost::open(const void* json, size_t length, std::string* error) {
     }
 }
 
+bool SfPleHost::release_cold_pages() noexcept {
+    if (!active()) return false;
+    // A different slot can still be faulting in PLE rows. Never wait for it.
+    for (const auto& p : next_) {
+        if (p && p->task.valid() && p->task.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            return false;
+    }
+    // Only clean, read-only source mappings. Gathered rows live in separate buffers.
+    std::atomic<bool> ok{true};
+    auto advise = [&](size_t i) {
+        const auto& file = files_[i];
+        if (madvise(file.address.get(), file.size, MADV_DONTNEED)) ok.store(false);
+    };
+    dispatch_apply(files_.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                   ^(size_t i){ advise(i); });
+    return ok.load();
+}
+
 uint64_t SfPleHost::gather(const Rows& shards, const int32_t* ids, const SfTokenRowMeta* meta,
                            size_t n, uint16_t* dst) {
     auto start = Clock::now();
@@ -126,11 +147,11 @@ uint64_t SfPleHost::gather(const Rows& shards, const int32_t* ids, const SfToken
 }
 
 SfPleHost::Work SfPleHost::start(const int32_t* ids, const SfTokenRowMeta* meta,
-                                 size_t n, uint16_t* dst, bool prefill) {
+                                 size_t n, uint16_t* dst, bool prefill, uint32_t slot) {
     Work work;
     if (!active() || !n) return work;
-    if (prefill && next_) {
-        auto p = std::move(next_);
+    if (prefill && slot < next_.size() && next_[slot]) {
+        auto p = std::move(next_[slot]);
         if (p->ids.size()>=n && std::equal(meta,meta+n,p->meta.begin(),
                 [](const auto& a, const auto& b) {
                     return a.tok_prev1==b.tok_prev1 && a.tok_prev2==b.tok_prev2;
@@ -152,10 +173,12 @@ SfPleHost::Work SfPleHost::start(const int32_t* ids, const SfTokenRowMeta* meta,
     return work;
 }
 
-void SfPleHost::prefetch(const int32_t* ids, size_t n, int32_t p1, int32_t p2) {
-    if (!active() || n<8) return;
-    next_=std::make_unique<Pending>();
-    auto* p=next_.get();
+void SfPleHost::prefetch(const int32_t* ids, size_t n, int32_t p1, int32_t p2, uint32_t slot) try {
+    if (!active() || slot >= next_.size()) return;
+    next_[slot].reset();
+    if (n < 8) return;
+    auto snapshot = std::make_unique<Pending>();
+    auto* p = snapshot.get();
     p->ids.assign(ids,ids+n);
     p->meta.resize(n);
     p->output.resize(n*kHiddenSize);
@@ -167,5 +190,10 @@ void SfPleHost::prefetch(const int32_t* ids, size_t n, int32_t p1, int32_t p2) {
     p->task=std::async(std::launch::async,[this,p,n] {
         return gather(shards_,p->ids.data(),p->meta.data(),n,p->output.data());
     });
+    next_[slot] = std::move(snapshot);
+} catch (const std::bad_alloc&) {
+    // Optional scratch allocation failed. start() will gather on demand.
+} catch (const std::system_error&) {
+    // The async worker could not start. Leave the slot empty.
 }
 }

@@ -950,6 +950,25 @@ bool SfMmapLoader::attach_draft(
     return true;
 }
 
+void SfMmapLoader::release_attached_draft_gpu() noexcept {
+    auto* draft = draft_loader_.get();
+    if (!draft || !draft->mtl_buffer_opaque_) return;
+    // attach_draft copies views into the parent. Neither table may expose
+    // the retired buffer or its virtual addresses.
+    auto clear = [&](SfTensorView& v) {
+        if (v.mtl_buf_opaque != draft->mtl_buffer_opaque_) return;
+        v.mtl_buf_opaque = nullptr;
+        v.gpu_data_addr = v.gpu_sb_addr = v.gpu_bias_addr = v.gpu_swizzled_addr = 0;
+    };
+    for (auto& v : views_) clear(v);
+    for (auto& v : draft->views_) clear(v);
+    for (auto& v : draft->ple_shard_views_) clear(v);
+    CFRelease(draft->mtl_buffer_opaque_);
+    draft->mtl_buffer_opaque_ = nullptr;
+    draft->gpu_base_addr_ = 0;
+    ::madvise(const_cast<uint8_t*>(draft->mapped_base_), draft->mapped_bytes_, MADV_DONTNEED);
+}
+
 const SfTensorView& SfMmapLoader::get(int32_t layer_idx, SfTensorRole role, int32_t sub_idx) const noexcept {
     const uint32_t r_id = static_cast<uint32_t>(role);
     if (r_id == 0 || r_id >= kMaxRoles) return kEmptyView;

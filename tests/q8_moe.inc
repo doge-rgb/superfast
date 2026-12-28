@@ -104,9 +104,9 @@ static void test_q8_moe(SfMetalContext& ctx, const PC& pc) {
         for (uint32_t j = 0; j < H; ++j) expected[m*H+j] = bf(acc[j]);
     }
     std::string err;
-    auto run = [&](uint32_t m, bool tiled) {
+    auto run = [&](uint32_t m, bool tiled, bool even_rows = false) {
         std::memset(sc.branch_out.host_ptr, 0xff, m * H * 2);
-        std::memset(sc.moe_indirect_args.host_ptr, 0, 32);
+        std::memset(sc.moe_indirect_args.host_ptr, 0, 64);
         std::memset(sc.moe_topk_ids.host_ptr, 0, m * 8 * 4);
         auto cb = ctx.new_command_buffer();
         const bool direct = m <= 12;
@@ -116,24 +116,47 @@ static void test_q8_moe(SfMetalContext& ctx, const PC& pc) {
         [enc endEncoding];
         check(ctx.submit_and_wait(cb, nullptr, &err), err);
         const auto* grid = sc.moe_indirect_args.as<uint32_t>();
-        const bool grouped = !direct && m <= 32 && layer.experts_gate_up.group_size == 64 &&
-                             layer.experts_down.group_size == 64;
-        const uint32_t up_x = direct ? 0 : grouped ? 64 : m < 512 ? 16 : 8;
-        const uint32_t down_x = direct ? 0 : grouped ? 256 : !tiled ? 64 : m < 512 ? 32 : m < 2048 ? 16 : 4;
+        const bool g64 = layer.experts_gate_up.group_size == 64 && layer.experts_down.group_size == 64;
+        const bool vec = g64 && m >= 8 && m <= 16 && pc.moe_m5_short;
+        const bool mpp = g64 && m > 16 && pc.moe_m5_wide;
+        const bool grouped = g64 && !direct && m <= 32 && !vec && !mpp;
+        const uint32_t up_x = vec || grouped || mpp ? 64 : direct ? 0 : m < 512 ? 16 : 8;
+        const uint32_t down_x = vec || grouped || mpp ? 256 : direct ? 0 : !tiled ? 64 : m < 512 ? 32 : m < 2048 ? 16 : 4;
         check(grid[0] == up_x && grid[4] == down_x, "unexpected MoE dispatch geometry");
-        if (grouped) {
+        if (vec || mpp) {
+            const auto* descriptors = sc.moe_gate_up_mid.as<uint32_t>();
+            const uint32_t tile = m <= 24 ? 8 : m < 512 ? 16 : m < 1536 ? 32 : 64;
+            const uint32_t threshold = vec ? 17 : m <= 256 ? 5 : 9;
+            // Eight experts see even rows, eight see odd rows. M=17
+            // requires two tiles for the nine-row experts and one for eight.
+            uint32_t sparse = 0, dense = 0;
+            const uint32_t odd = even_rows ? 0 : m / 2;
+            for (uint32_t n : {odd, m - odd}) {
+                if (!n) continue;
+                if (n < threshold) sparse += 8;
+                else dense += 8 * ((n + tile - 1) / tile);
+            }
+            const uint32_t v = std::max(1u, sparse + uint32_t(vec));
+            const uint32_t shared_tiles = mpp && m <= 64 ? (m + tile - 1) / tile : 0;
+            const uint32_t t = std::max(1u, dense + shared_tiles);
+            check(descriptors[0] == sparse && grid[1] == v && grid[5] == v &&
+                  grid[2] == 1 && grid[6] == 1, "wrong compact vector grid");
+            if (mpp) check(descriptors[257*4] == dense && grid[8] == 16 && grid[12] == 32 &&
+                           grid[9] == t && grid[13] == t, "wrong MPP expert tile count");
+        } else if (grouped) {
             const uint32_t groups = 8u * (((m/2 + 3)/4) + (((m+1)/2 + 3)/4));
             check(grid[1] == groups && grid[5] == groups, "wrong compact Q8 expert group count");
         }
         for (uint32_t i = 0; i < m * 8; ++i) {
-            check(sc.moe_topk_ids.as<uint32_t>()[i] == E - 2 - 2 * (i % 8) + ((i / 8) & 1u) &&
+            check(sc.moe_topk_ids.as<uint32_t>()[i] == E - 2 - 2 * (i % 8) + (even_rows ? 0u : (i / 8) & 1u) &&
                   sc.moe_topk_weights.as<float>()[i] == 0.125f, "incorrect Q8 router IDs or weights");
         }
         const auto* out = sc.branch_out.as<uint16_t>();
         for (uint32_t i = 0; i < m * H; ++i) {
-            if (out[i] != expected[i]) {
+            const uint32_t ref = even_rows ? i + (i / H) * H : i;
+            if (out[i] != expected[ref]) {
                 std::fprintf(stderr, "Q8 MoE M=%u row=%u n=%u expected=%04x got=%04x\n",
-                             m, i/H, i%H, expected[i], out[i]);
+                             m, i/H, i%H, expected[ref], out[i]);
                 check(false, "Q8 MoE disagrees with CPU reference");
             }
         }
@@ -142,7 +165,19 @@ static void test_q8_moe(SfMetalContext& ctx, const PC& pc) {
                     layer.experts_gate_up.has_swizzle(), m * H);
     };
     check(ctx.commit_residency(&err), err);
-    for (uint32_t m : {1u, 4u, 12u, 13u, 15u, 16u, 17u, 20u, 22u, 24u, 25u, 32u, 33u, 64u, 520u, M}) run(m, true);
+    for (uint32_t m : {1u, 4u, 7u, 8u, 9u, 12u, 13u, 15u, 16u, 17u, 20u, 22u, 24u, 25u, 32u, 33u,
+                       36u, 42u, 59u, 64u, 65u, 256u, 520u, M}) run(m, true);
+
+    // Give every expert in the selected set sixteen distinct rows. This
+    // exercises the hot register block and rejects duplicate descriptors.
+    if (pc.moe_m5_short) {
+        auto* input = sc.x_mixed.as<uint16_t>();
+        for (uint32_t i = 1; i < 16; ++i)
+            std::memcpy(input + i * H, input + 2 * i * H, H * sizeof(*input));
+        run(16, true, true);
+        for (uint32_t i = 1; i < 16; ++i)
+            for (uint32_t k = 0; k < H; ++k) input[i * H + k] = bf(x(i, k));
+    }
 
     // The 16-expert oracle above overestimates reuse on short batches.
     // Time full layers with 256 distinct expert addresses and spread the

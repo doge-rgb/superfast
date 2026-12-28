@@ -6,7 +6,7 @@ mode=
 pack=models/qwen4-bf16-ll12.sfpack
 draft=
 tokenizer=${SF_TOKENIZER_PATH:-}
-args=(--no-drafter-q4)
+args=()
 if [[ ${1:-} && $1 != -* ]]; then mode=$1; shift; fi
 while (( $# )); do
     case "$1" in
@@ -46,8 +46,13 @@ if [[ ! $tokenizer ]]; then
     done
 fi
 if [[ $tokenizer ]]; then args+=(--tokenizer "$tokenizer"); fi
+verify_rows=64
+if [[ ${SF_SCALAR_ORDER:-0} == 1 ]]; then
+    verify_rows=32
+    args+=(--no-drafter-q4)
+fi
 exec bin/superfast-serve --model "$pack" --binary-archive build/m5-kernels.binarch \
     --model-name qwen4-35b-local --host 127.0.0.1 --port "${PORT:-18080}" \
     --max-slots 8 --max-model-len 1048576 --kv-pool-tokens "${KV_POOL_TOKENS:-524288}" \
-    --max-radix-checkpoints 16 --prefill-chunk-size 4096 --max-verify-rows 32 \
+    --max-radix-checkpoints 16 --prefill-chunk-size 4096 --max-verify-rows "${SF_MAX_VERIFY_ROWS:-$verify_rows}" \
     --spec-mode "$mode" --no-bf16-ckpt "${args[@]}"

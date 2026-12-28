@@ -176,7 +176,7 @@ bool SfMetalContext::init(const SfContextConfig& cfg, std::string* out_err) {
     return init_device(cfg, out_err) && init_pools(cfg.enable_mtp, cfg.enable_dflash2, out_err);
 }
 
-bool SfMetalContext::init_device(const SfContextConfig& cfg, std::string* out_err) {
+bool SfMetalContext::init_device(const SfContextConfig& cfg, std::string* out_err, const char* helpers) {
     @autoreleasepool {
         cfg_ = cfg;
         cfg_.max_slots = std::clamp<uint32_t>(cfg_.max_slots, 1u, kMaxSlots);
@@ -232,7 +232,7 @@ bool SfMetalContext::init_device(const SfContextConfig& cfg, std::string* out_er
         }
 
         // Compile any `.metal` shaders currently present in `cfg_.kernels_dir`
-        return compile_kernels_dir(cfg_.kernels_dir, cfg_.binary_archive_path, out_err);
+        return compile_sources(cfg_.kernels_dir, cfg_.binary_archive_path, out_err, helpers);
     }
 }
 
@@ -253,6 +253,13 @@ bool SfMetalContext::compile_kernels_dir(
     const std::string& kernels_dir,
     const std::string& archive_path,
     std::string* out_err
+) {
+    return compile_sources(kernels_dir, archive_path, out_err, nullptr);
+}
+
+bool SfMetalContext::compile_sources(
+    const std::string& kernels_dir, const std::string& archive_path,
+    std::string* out_err, const char* helpers
 ) {
     @autoreleasepool {
         if (device_ == nil) {
@@ -296,6 +303,14 @@ bool SfMetalContext::compile_kernels_dir(
             }
             u.preprocessed_src = inline_sf_common_header(u.raw_src, sf_common_source_, u.filename);
             units.push_back(std::move(u));
+        }
+
+        // Hash and archive the inline runtime entry points with the file
+        // kernels so a hit covers the entire graph.
+        if (helpers) {
+            units.push_back({"sf_runtime_helpers.metal", helpers,
+                "#line 1 \"sf_common.h\"\n" + sf_common_source_ +
+                "\n#line 1 \"sf_runtime_helpers.metal\"\n" + helpers});
         }
 
         std::string dev_name = device_name();
@@ -437,7 +452,11 @@ bool SfMetalContext::compile_kernels_dir(
                 }
                 if (new_arch != nil) {
                     NSError* add_err = nil;
-                    [new_arch addComputePipelineFunctionsWithDescriptor:pdesc error:&add_err];
+                    if (![new_arch addComputePipelineFunctionsWithDescriptor:pdesc error:&add_err]) {
+                        // A failed optional cache write must never publish a
+                        // partial archive with a matching source hash.
+                        new_arch = nil;
+                    }
                 }
                 built_psos.emplace(fe.name, pso);
             }

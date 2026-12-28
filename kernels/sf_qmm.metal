@@ -661,7 +661,45 @@ SF_INLINE void sf_qmm_decode_rows(
     }
 }
 
-template<bool Lossless, bool Q8>
+// Reuse each 16-element activation fragment across two adjacent Q8 output
+// columns. The packet and SIMD reductions are identical to sf_qmm_decode_rows.
+template <uint Rows, bool Head = false>
+SF_INLINE void sf_qmm_decode_pair(
+    device const uint4* x, device const uint* w, device const bfloat2* sb,
+    device uchar* y, constant SfQmmParams& p, uint n, uint lane, threadgroup float* scores = nullptr
+) {
+    float sum0[Rows] = {}, sum1[Rows] = {};
+    const uint width = p.K >> 4;
+    const uint stride = p.ld_x >> 3;
+    device const uint4* row = reinterpret_cast<device const uint4*>(w) + n * width;
+    for (uint k = lane; k < width; k += 32u) {
+        const uint4 q0 = row[k], q1 = row[k + width];
+        const float2 s0 = float2(sb[(n * width + k) >> 2]);
+        const float2 s1 = float2(sb[((n + 1u) * width + k) >> 2]);
+        #pragma unroll
+        for (uint r = 0; r < Rows; ++r) {
+            const uint4 u = x[r * stride + 2u * k], v = x[r * stride + 2u * k + 1u];
+            const float4 a = float4(as_type<bfloat4>(u.xy)), b = float4(as_type<bfloat4>(u.zw));
+            const float4 c = float4(as_type<bfloat4>(v.xy)), d = float4(as_type<bfloat4>(v.zw));
+            const float xs = dot((a + b) + (c + d), float4(1.0f));
+            sum0[r] = sf_qmm_q8_packet(q0, s0, a, b, c, d, xs, sum0[r]);
+            sum1[r] = sf_qmm_q8_packet(q1, s1, a, b, c, d, xs, sum1[r]);
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+        const float a = simd_sum(sum0[r]), b = simd_sum(sum1[r]);
+        if (Head && !lane) {
+            scores[r * 64u + (n & 63u)] = a;
+            scores[r * 64u + (n & 63u) + 1u] = b;
+        } else if (!lane) {
+            sf_qmm_write_elem(y, r * p.ld_y + n, a, p.flags);
+            sf_qmm_write_elem(y, r * p.ld_y + n + 1, b, p.flags);
+        }
+    }
+}
+
+template<bool Lossless, bool Q8, bool Pair = false>
 kernel void sf_qmm_decode_gemv(
     device const uint4*   x  [[buffer(0)]],
     device const uint*    w  [[buffer(1)]],
@@ -672,16 +710,29 @@ kernel void sf_qmm_decode_gemv(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint n = tg.x * 4u + sg;
-    // A wide Q8 verification chain is a grid of independent eight-row
+    const uint n = (tg.x * 4u + sg) * (Pair ? 2u : 1u);
+    // A wide verification chain is a grid of independent eight-row
     // GEMVs, including the final partial tile. Use the original strided
     // row layout for fused projections and the FP32 vocabulary output.
     uint rows = p.M;
-    if (Q8) {
+    if (Q8 || p.M > 8u) {
         const uint first = tg.y * 8u;
         x += first * (p.ld_x >> 3);
         y += first * p.ld_y * ((p.flags & SF_QMM_FLAG_OUT_F32) ? 4u : 2u);
         rows = min(8u, p.M - first);
+    }
+    if constexpr (Pair) {
+        switch (rows) {
+            case 1: sf_qmm_decode_pair<1>(x, w, sb, y, p, n, lane); break;
+            case 2: sf_qmm_decode_pair<2>(x, w, sb, y, p, n, lane); break;
+            case 3: sf_qmm_decode_pair<3>(x, w, sb, y, p, n, lane); break;
+            case 4: sf_qmm_decode_pair<4>(x, w, sb, y, p, n, lane); break;
+            case 5: sf_qmm_decode_pair<5>(x, w, sb, y, p, n, lane); break;
+            case 6: sf_qmm_decode_pair<6>(x, w, sb, y, p, n, lane); break;
+            case 7: sf_qmm_decode_pair<7>(x, w, sb, y, p, n, lane); break;
+            case 8: sf_qmm_decode_pair<8>(x, w, sb, y, p, n, lane); break;
+        }
+        return;
     }
     switch (rows) {
         case 1: sf_qmm_decode_rows<1, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
@@ -698,6 +749,8 @@ kernel void sf_qmm_decode_gemv(
 template [[host_name("sf_qmm_decode_gemv")]] kernel void sf_qmm_decode_gemv<false, false>(
     device const uint4*, device const uint*, device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint);
 template [[host_name("sf_qmm_decode_q8_g64")]] kernel void sf_qmm_decode_gemv<false, true>(
+    device const uint4*, device const uint*, device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint);
+template [[host_name("sf_qmm_pair_q8_g64")]] kernel void sf_qmm_decode_gemv<false, true, true>(
     device const uint4*, device const uint*, device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint);
 template [[host_name("sf_qmm_ll12_gemv")]] kernel void sf_qmm_decode_gemv<true, false>(
     device const uint4*, device const uint*, device const bfloat2*, device uchar*, constant SfQmmParams&, uint2, uint, uint);
@@ -2252,3 +2305,149 @@ SF_LM_BF16(8, "sf_lm_ll12_8", true)
 SF_LM_BF16(12, "sf_lm_bf16_12", false)
 SF_LM_BF16(12, "sf_lm_ll12_12", true)
 #undef SF_LM_BF16
+
+// Draft-only gather by vocabulary ID. Reuse the existing dot products with
+// the weight pointer advanced to the original token and the output pointer
+// to its compact column. A block contributes 7 or 15 masked rows and can
+// include one MTP row. The target projection never calls this kernel.
+kernel void sf_df_project_ids(
+    device const uint4* x [[buffer(0)]],
+    device const uint* w [[buffer(1)]],
+    device const bfloat2* sb [[buffer(2)]],
+    device uchar* y [[buffer(3)]],
+    constant SfQmmParams& p [[buffer(4)]],
+    device const uint* ids [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint col = tg.x * 4u + sg;
+    if (col >= p.N) return;
+    const uint id = ids[col], first = 8u * tg.y;
+    x += first * (p.ld_x >> 3);
+    y += (first * p.ld_y + col) * sizeof(float);
+    w += id * (p.K * p.quant_bits >> 5);
+    if (p.quant_bits != 16u) sb += id * (p.K >> 6);
+    const uint rows = min(8u, p.M - first);
+    if (p.quant_bits == 8u) {
+        if (rows == 8u) sf_qmm_decode_rows<8, false, true>(x, w, sb, y, p, 0u, lane);
+        else sf_qmm_decode_rows<7, false, true>(x, w, sb, y, p, 0u, lane);
+    } else {
+        if (rows == 8u) sf_qmm_decode_rows<8, false, false>(x, w, sb, y, p, 0u, lane);
+        else sf_qmm_decode_rows<7, false, false>(x, w, sb, y, p, 0u, lane);
+    }
+}
+
+// One activation tile across the entire upper half of the short verifier.
+kernel void sf_qmm_q8_rows16(
+    device const uint4*   x  [[buffer(0)]],
+    device const uint*    w  [[buffer(1)]],
+    device const bfloat2* sb [[buffer(2)]],
+    device uchar*         y  [[buffer(3)]],
+    constant SfQmmParams& p  [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint n = (tg.x * 4u + sg) * 2u;
+    switch (p.M) {
+        case 9: sf_qmm_decode_pair<9>(x, w, sb, y, p, n, lane); break;
+        case 10: sf_qmm_decode_pair<10>(x, w, sb, y, p, n, lane); break;
+        case 11: sf_qmm_decode_pair<11>(x, w, sb, y, p, n, lane); break;
+        case 12: sf_qmm_decode_pair<12>(x, w, sb, y, p, n, lane); break;
+        case 13: sf_qmm_decode_pair<13>(x, w, sb, y, p, n, lane); break;
+        case 14: sf_qmm_decode_pair<14>(x, w, sb, y, p, n, lane); break;
+        case 15: sf_qmm_decode_pair<15>(x, w, sb, y, p, n, lane); break;
+        case 16: sf_qmm_decode_pair<16>(x, w, sb, y, p, n, lane); break;
+    }
+}
+
+// Reuse each router packet across the short verifier, preserving the eight
+// sequential partial sums from sf_qmm_router_2048 in every lane.
+kernel void sf_qmm_router_rows(
+    device const uint4* x [[buffer(0)]],
+    device const uint2* w [[buffer(1)]],
+    device const bfloat2* sb [[buffer(2)]],
+    device uchar* y [[buffer(3)]],
+    constant SfQmmParams& p [[buffer(4)]],
+    uint n [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup uint2 bits[256];
+    threadgroup float2 params[32];
+    bits[tid] = w[n*256u+tid];
+    bits[tid+128u] = w[n*256u+tid+128u];
+    if (tid < 32u) params[tid] = float2(sb[n*32u+tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = sg; r < p.M; r += 4u) {
+        float acc = 0.f;
+        #pragma unroll
+        for (uint k = lane; k < 256u; k += 32u) {
+            const uint2 q = bits[k];
+            const float4 lo = float4(as_type<uchar4>(q.x)), hi = float4(as_type<uchar4>(q.y));
+            const float2 s = params[k >> 3];
+            const uint4 u = x[r * (p.ld_x >> 3) + k];
+            const float4 a = float4(as_type<bfloat4>(u.xy)), b = float4(as_type<bfloat4>(u.zw));
+            const float qs = sf_qmm_dot4(a, lo) + sf_qmm_dot4(b, hi);
+            const float xs = ((a.x+a.y)+(a.z+a.w)) + ((b.x+b.y)+(b.z+b.w));
+            acc = fma(qs, s.x, fma(xs, s.y, acc));
+        }
+        const float sum = simd_sum(acc);
+        if (!lane) sf_qmm_write_elem(y, r*p.ld_y + n, sum, p.flags);
+    }
+}
+
+// Keep the identical packed Q8 dot as the full-logits path. A 64-token
+// stripe never leaves the threadgroup until Philox and tie breaking finish.
+kernel void sf_lm_head_q8_rows(
+    device const uint4* x [[buffer(0)]],
+    device const uint* w [[buffer(1)]],
+    device const bfloat2* sb [[buffer(2)]],
+    device float* val [[buffer(3)]],
+    device int* id [[buffer(4)]],
+    constant SfQmmParams& p [[buffer(5)]],
+    device const SfLmGumbelRow* g [[buffer(6)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float scores[16*64];
+    for (uint n = tg*64u + 2u*sg; n < (tg+1u)*64u; n += 8u) {
+        switch (p.M) {
+            case 1: sf_qmm_decode_pair<1,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 2: sf_qmm_decode_pair<2,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 3: sf_qmm_decode_pair<3,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 4: sf_qmm_decode_pair<4,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 5: sf_qmm_decode_pair<5,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 6: sf_qmm_decode_pair<6,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 7: sf_qmm_decode_pair<7,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 8: sf_qmm_decode_pair<8,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 9: sf_qmm_decode_pair<9,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 10: sf_qmm_decode_pair<10,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 11: sf_qmm_decode_pair<11,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 12: sf_qmm_decode_pair<12,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 13: sf_qmm_decode_pair<13,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 14: sf_qmm_decode_pair<14,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 15: sf_qmm_decode_pair<15,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+            case 16: sf_qmm_decode_pair<16,true>(x, w, sb, nullptr, p, n, lane, scores); break;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = sg; r < p.M; r += 4u) {
+        const uint n = tg*64u + lane;
+        float a = scores[r*64u+lane], b = scores[r*64u+lane+32u];
+        if (p.flags && (g[r].flags & 1u)) {
+            const SfLmGumbelRow gr = g[r];
+            a = fma(a, gr.inv_temp, sf_philox4x32_gumbel(gr.seed, gr.seq_pos, n));
+            b = fma(b, gr.inv_temp, sf_philox4x32_gumbel(gr.seed, gr.seq_pos, n+32u));
+        }
+        const float mx = simd_max(max(a, b));
+        const int winner = simd_min(a == mx ? int(n) : (b == mx ? int(n+32u) : 0x7fffffff));
+        if (!lane) {
+            val[r*(p.N/64u)+tg] = mx;
+            id[r*(p.N/64u)+tg] = winner;
+        }
+    }
+}

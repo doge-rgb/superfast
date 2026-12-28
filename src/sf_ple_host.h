@@ -22,11 +22,17 @@ public:
     bool open(const void* json, size_t length, std::string* error);
     static uint64_t gather(const Rows& shards, const int32_t* ids, const SfTokenRowMeta* meta,
                            size_t n, uint16_t* dst);
-    Work start(const int32_t* ids, const SfTokenRowMeta* meta, size_t n, uint16_t* dst, bool prefill);
-    void prefetch(const int32_t* ids, size_t n, int32_t prev1, int32_t prev2);
+    Work start(const int32_t* ids, const SfTokenRowMeta* meta, size_t n, uint16_t* dst, bool prefill, uint32_t slot = 0);
+    void prefetch(const int32_t* ids, size_t n, int32_t prev1, int32_t prev2, uint32_t slot = 0);
+    // Call after finishing the current gather, before prefetching another chunk.
+    bool release_cold_pages() noexcept;
     bool active() const { return shards_[0] != nullptr; }
 private:
-    std::vector<std::shared_ptr<void>> files_;
+    struct Mapping {
+        std::shared_ptr<void> address;
+        size_t size;
+    };
+    std::vector<Mapping> files_;
     Rows shards_{};
     struct Pending {
         std::vector<int32_t> ids;
@@ -34,6 +40,7 @@ private:
         std::vector<uint16_t> output;
         std::future<uint64_t> task; // waits before releasing snapshots and mappings
     };
-    std::unique_ptr<Pending> next_;
+    // A later admission must not join or evict another slot's in-flight gather.
+    std::array<std::unique_ptr<Pending>, kMaxSlots> next_{};
 };
 }

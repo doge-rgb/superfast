@@ -9,6 +9,7 @@
 #include "sf_config.h"
 #include "sf_pack.h"
 #include "sf_spec.hpp"
+#include "sf_draft_vocab.hpp"
 #include "sf_state.hpp"
 #include "sf_metal_ctx.h"
 #include "sf_ple_host.h"
@@ -193,7 +194,11 @@ struct SfBatchVerifyOutput {
 
 struct SfSlotDraftProposal {
     // Parent 0 is the anchor. Ranked node i has index i + 1.
-    struct RankedNode { int32_t parent, token; float mass; };
+    struct RankedNode {
+        int32_t parent, token;
+        float mass;
+        spec::DraftSource source = spec::kDraftDFlash2;
+    };
     bool valid = false;
     sf::spec::DraftSource source = sf::spec::kDraftDFlash2;
     std::vector<int32_t> primary_chain;
@@ -257,6 +262,18 @@ public:
     const sf::pack::SfMmapLoader& loader() const noexcept { return loader_; }
     const SfModelWeights&       weights() const noexcept { return weights_; }
 
+    bool m5_enabled() const noexcept;
+    // The engine may publish copied IDs while the single-stream tail is in
+    // flight. Before touching any shared scratch or page, retire this ticket.
+    bool has_tail() const noexcept;
+    bool finish_tail(SfSlotDraftProposal* draft, double* ms, std::string* error);
+    template<class Tokenizer>
+    void init_draft_vocab(const Tokenizer& tok) {
+        if (draft_ids_.valid())
+            draft_vocab_.init(tok, draft_static_rows_, draft_ids_.as<int32_t>());
+    }
+    bool has_companion() const noexcept { return companion_ != nullptr; }
+    void prefetch_prompt(const state::SfSlotState& slot);
     bool has_mtp() const noexcept { return weights_.mtp.loaded; }
     bool has_dflash2() const noexcept { return weights_.dflash.loaded; }
     bool has_g15d_swizzle() const noexcept { return loader_.has_g15d_swizzle(); }
@@ -282,7 +299,9 @@ public:
         bool compute_last_logits,
         bool need_full_logits,
         SfPrefillResult* out_res,
-        std::string* out_err = nullptr
+        std::string* out_err = nullptr,
+        bool queue_tail = false,
+        bool initial_draft = false
     );
 
     // ------------------------------------------------------------------------
@@ -301,7 +320,8 @@ public:
         const std::vector<SfSlotCommitTask>& commits,
         std::vector<SfSlotDraftProposal>* out_drafts,
         double* out_gpu_ms = nullptr,
-        std::string* out_err = nullptr
+        std::string* out_err = nullptr,
+        bool queue_tail = false
     );
 
     // Standalone DFlash2 / MTP draft pass right after prefill completion for a slot
@@ -336,6 +356,12 @@ public:
     );
 
 private:
+    bool init_impl(const SfContextConfig& cfg, const std::string& model_path,
+                   const std::string& draft_model_path, bool quantize_drafter_q4, std::string* out_err);
+    struct DraftPrefix;
+    bool commit_and_draft_impl(const std::vector<SfSlotCommitTask>& commits,
+                               std::vector<SfSlotDraftProposal>* out_drafts, double* out_gpu_ms,
+                               std::string* out_err, bool queue_tail, const DraftPrefix* prefix);
     bool prepare_bf16_lossless(std::string* out_err);
     bool prepare_bf16_projections(std::string* out_err);
     bool bind_all_weights(std::string* out_err);
@@ -346,8 +372,14 @@ private:
     SfPleHost                ple_host_;
     SfModelWeights           weights_{};
     SfWeightTensor           draft_head_{};
+    spec::DraftVocabulary    draft_vocab_;
+    SfBufferSlice            draft_ids_;
+    uint32_t                 draft_static_rows_ = 0;
     bool                     ll12_verify_ = false;
 
+    struct Pending;
+    std::unique_ptr<Pending> pending_;
+    std::unique_ptr<struct SfMtpCompanion> companion_;
     struct PipelineCache;
     std::unique_ptr<PipelineCache> pso_cache_;
 };

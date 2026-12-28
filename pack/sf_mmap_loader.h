@@ -199,6 +199,10 @@ public:
         std::string* out_error = nullptr
     );
 
+    // After all draft GPU users have retired, keep the attached file and
+    // its tensor descriptors available for read-only CPU inspection.
+    void release_attached_draft_gpu() noexcept;
+
     void close() noexcept;
     bool is_open() const noexcept { return mapped_base_ != nullptr; }
 

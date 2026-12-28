@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 
@@ -49,10 +50,12 @@ struct Runner {
     }
 
     StreamCapture generate(const std::string& label, const Tokens& prompt, int limit,
-                           uint32_t mode, uint32_t flags, uint32_t expected_cached = 0) {
+                           uint32_t mode, uint32_t flags, uint32_t expected_cached = 0,
+                           uint64_t seed = 0, float temperature = 0.f) {
         sf_req_params_t p{};
         p.request_id = ++request;
-        p.temperature = 0.0f;
+        p.seed = seed;
+        p.temperature = temperature;
         p.top_p = 1.0f;
         p.max_tokens = limit;
         p.spec_mode_override = mode;
@@ -138,6 +141,44 @@ struct Runner {
                     "unexpected LL12 grouped prefill dispatches for M=" + std::to_string(n));
             std::printf("[PASS] M=%zu real prefill grouped dispatches=%" PRIu64 "\n", n, grouped);
         }
+    }
+
+    void dflash_boundary() {
+        reset();
+        // Leave a full KV page at the anchor. The 32-token suffix makes
+        // both prefill schedulers checkpoint at the same two-page prefix.
+        constexpr uint32_t len = 2 * sf::kKvPageTokens;
+        constexpr char text[] = "When we arrived at the harbor just before sunset, we spotted a";
+        Tokens prompt(len);
+        size_t n = 0;
+        checked(sf_engine_tokenize(engine, text, sizeof(text) - 1, prompt.data(), len, &n), "tokenize page");
+        require(n && n <= len, "invalid page fixture");
+        prompt.resize(n);
+        prompt.insert(prompt.begin(), len - n, 220);
+
+        constexpr auto warm = SF_REQ_FLAG_NO_SAM_COPY | SF_REQ_FLAG_IGNORE_EOS;
+        constexpr auto cold = warm | SF_REQ_FLAG_NO_PREFIX_CACHE;
+        constexpr int limit = 4; // queue the initial draft and consume it before finishing
+        constexpr float temperature = 2.5f;
+        const auto a = generate("df-page-a", prompt, limit, SF_SPEC_NONE, cold, 0, 1, temperature);
+        const auto b = generate("df-page-b", prompt, limit, SF_SPEC_NONE, cold, 0, 2, temperature);
+        require(a.tokens.front() != b.tokens.front(), "page fixture needs distinct sampled anchors");
+        Tokens suffix = prompt;
+        // Avoid accidentally matching the turn-end checkpoint of either stream.
+        int32_t next = 220;
+        while (next == a.tokens.front() || next == b.tokens.front()) ++next;
+        suffix.insert(suffix.end(), 32, next);
+        const auto tail = generate("df-suffix", suffix, limit, SF_SPEC_NONE, cold, 0, 2, temperature);
+
+        compare("df-page-seed", a, generate("df-page-seed", prompt, limit, SF_SPEC_DFLASH2_TREE,
+                                            warm, 0, 1, temperature));
+        compare("df-page-repeat", b, generate("df-page-repeat", prompt, limit, SF_SPEC_DFLASH2_TREE,
+                                              warm, len, 2, temperature));
+        compare("df-page-suffix", tail, generate("df-page-suffix", suffix, limit, SF_SPEC_DFLASH2_TREE,
+                                                warm, len, 2, temperature));
+        compare("df-page-replay", a, generate("df-page-replay", prompt, limit, SF_SPEC_DFLASH2_TREE,
+                                              warm, len, 1, temperature));
+        reset();
     }
 
     void boundary(const GoldenCase& gc, size_t len) {
@@ -245,18 +286,39 @@ int main(int argc, char** argv) try {
     cfg.max_model_len = cfg.kv_pool_tokens = cfg.prefill_chunk_size = 4096;
     cfg.max_radix_checkpoints = 16;
     cfg.spec_mode = SF_SPEC_DFLASH2_TREE;
-    cfg.max_verify_rows_c1 = 32;
+    cfg.max_verify_rows_c1 = 0; // exercise the active device default
     cfg.model_path = argv[1];
     cfg.draft_model_path = argv[2];
     cfg.tokenizer_path = tokenizer;
     cfg.enable_radix_cache = cfg.enable_sam_and_copy = 1;
-    cfg.quantize_drafter_q4 = 0;
+    const char* scalar = std::getenv("SF_SCALAR_ORDER");
+    cfg.quantize_drafter_q4 = !scalar || std::strcmp(scalar, "1") != 0;
     sf_engine_t* raw = nullptr;
     checked(sf_engine_create(&cfg, &raw), "create engine");
     std::unique_ptr<sf_engine_t, decltype(&sf_engine_destroy)> engine(raw, sf_engine_destroy);
     sf_engine_info_t info{};
     checked(sf_engine_info(raw, &info), "engine info");
     Runner run{raw};
+    // A callback cancellation retires a pending prefill or decode submission.
+    // Reusing the same ID must not consume a stale cancellation event.
+    const Tokens prompt(39, 233);
+    sf_req_params_t params{};
+    params.request_id = 100000;
+    params.top_p = 1;
+    params.max_tokens = 12;
+    params.flags = SF_REQ_FLAG_IGNORE_EOS | SF_REQ_FLAG_NO_PREFIX_CACHE;
+    params.spec_mode_override = SF_SPEC_DFLASH2_TREE;
+    for (int stop : {1, 2, 12}) {
+        int remaining = stop;
+        uint32_t emitted = 0;
+        checked(sf_engine_generate_sync(raw, &params, prompt.data(), prompt.size(),
+            [](void* count, const sf_step_token_t*) -> int { return --*static_cast<int*>(count) == 0; },
+            &remaining, nullptr, &emitted), "cancel and reuse");
+        require(emitted == uint32_t(stop), "stale callback cancellation or lost tokens");
+        run.reset();
+    }
+    std::puts("PASS prefill and decode cancellation with request ID reuse");
+    run.dflash_boundary();
     if (q8) return q8_parity(run, info);
     constexpr auto fixture = "tests/golden/golden_bf16_greedy.json";
     const auto cases = load_golden_cases(fixture);

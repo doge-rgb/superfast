@@ -1054,3 +1054,234 @@ SF_HC_MIX(1, 1, "sf_hc_mix8")
 SF_HC_MIX(2, 1, "sf_hc_mix16")
 SF_HC_MIX(3, 4, "sf_hc_mix24")
 #undef SF_HC_MIX
+
+// Compact single-slot verification. Each group computes four output columns
+// of the same row. Keep H and the old injection immutable until every group
+// has consumed them. The second dispatch owns the in-place residual update.
+// Scratch holds M*256 BF16 ranks followed by M*4 FP32 {inv, old, new} triples.
+SF_INLINE float sf_hc_dot4(float4 a, float4 b) {
+    return fma(a.x, b.x, fma(a.y, b.y, fma(a.z, b.z, a.w * b.w)));
+}
+
+template<bool Q8>
+kernel void sf_hc_reg_down(
+    device const bfloat4* h       [[buffer(0)]],
+    device const bfloat4* branch  [[buffer(1)]],
+    device const float*   prev    [[buffer(2)]],
+    device const bfloat4* norm    [[buffer(3)]],
+    device const uint2*   down    [[buffer(4)]],
+    device const bfloat2* down_sb [[buffer(5)]],
+    device const uint2*   inj     [[buffer(6)]],
+    device const bfloat2* inj_sb  [[buffer(7)]],
+    device bfloat*        rank    [[buffer(8)]],
+    constant SfHcParams&  p       [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint stream [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sums[4][4];
+    device float* info = reinterpret_cast<device float*>(rank + p.M * 256u);
+    const uint row = tg.y, i = row*4u + stream;
+    const bool inject = tg.x == 64u;
+    const uint first = inject ? 0u : tg.x * 4u;
+    const auto w = inject ? inj : down;
+    const auto sb = inject ? inj_sb : down_sb;
+    const bool residual = (p.has_inject & 2u) != 0u;
+    const float a = residual ? prev[i] : 0.f;
+    bfloat4 x[16];
+    float sq[8];
+    #pragma unroll
+    for (uint k = 0; k < 8; ++k) {
+        const uint at = (k * 32u + lane) * 2u;
+        const uint off = i*512u + at;
+        bfloat4 l = h[off], r = h[off+1];
+        if (residual) {
+            l = bfloat4(fma(float4(branch[row*512u+at]), float4(a), float4(l)));
+            r = bfloat4(fma(float4(branch[row*512u+at+1]), float4(a), float4(r)));
+        }
+        x[2*k] = l;
+        x[2*k+1] = r;
+        sq[k] = simd_sum(sf_hc_dot4(float4(l), float4(l)) + sf_hc_dot4(float4(r), float4(r)));
+    }
+    const float total = (sq[0] + sq[1]) + (sq[2] + sq[3]) + (sq[4] + sq[5]) + (sq[6] + sq[7]);
+    const float inv = rsqrt(total * (1.f / 2048.f) + p.eps);
+    if (!tg.x && !lane) {
+        info[3*i] = inv;
+        info[3*i+1] = a;
+    }
+    float accum[4] = {};
+    #pragma unroll 2
+    for (uint k = 0; k < 8u; ++k) {
+        const uint d = stream * 256u + k * 32u + lane;
+        const float4 l = float4(bfloat4(float4(x[2*k]) * inv * (1.f + float4(norm[2*d]))));
+        const float4 r = float4(bfloat4(float4(x[2*k+1]) * inv * (1.f + float4(norm[2*d+1]))));
+        #pragma unroll
+        for (uint c = 0; c < 4; ++c) {
+            const uint n = first + c;
+            if constexpr (Q8) {
+                const uint2 q = w[n * 1024u + d];
+                const float2 s = float2(sb[n * 128u + (d >> 3)]);
+                const float v = dot(l, float4(as_type<uchar4>(q.x))) + dot(r, float4(as_type<uchar4>(q.y)));
+                accum[c] = fma(v, s.x, fma(dot(l + r, float4(1)), s.y, accum[c]));
+            } else {
+                auto wb = reinterpret_cast<device const bfloat4*>(w) + n*2048u + 2u*d;
+                accum[c] += dot(l, float4(wb[0])) + dot(r, float4(wb[1]));
+            }
+        }
+    }
+    #pragma unroll
+    for (uint c = 0; c < 4; ++c) {
+        const float v = simd_sum(accum[c]);
+        if (!lane) sums[c][stream] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!stream && lane < 4u) {
+        const float v = .25f * ((sums[lane][0] + sums[lane][1]) + (sums[lane][2] + sums[lane][3]));
+        if (inject) info[3u*(row*4u + lane)+2] = float(bfloat(2.f * sf_sigmoid(v)));
+        else rank[row*256u + first + lane] = bfloat(sf_silu(v));
+    }
+}
+
+template<bool Q8, uint Rows>
+kernel void sf_hc_reg_up(
+    device bfloat*        h       [[buffer(0)]],
+    device const bfloat*  branch  [[buffer(1)]],
+    device float*         inj     [[buffer(2)]],
+    device const bfloat*  norm    [[buffer(3)]],
+    device const uint2*   up      [[buffer(4)]],
+    device const bfloat2* sb      [[buffer(5)]],
+    device const bfloat*  rank    [[buffer(6)]],
+    device bfloat*        mixed   [[buffer(7)]],
+    device bfloat*        taps    [[buffer(8)]],
+    constant SfHcParams&  p       [[buffer(9)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint first = tg.y * Rows;
+    const uint col = tg.x * 4u + sg;
+    const uint k = lane * 8u;
+    const auto info = reinterpret_cast<device const float*>(rank + p.M*256u);
+    const auto mp = reinterpret_cast<device const bfloat4*>(rank);
+    float4 l[Rows], r[Rows];
+    float mix[Rows] = {};
+    #pragma unroll
+    for (uint j = 0; j < Rows; ++j) {
+        const uint idx = min(first + j, p.M - 1u) * 64u + lane * 2u;
+        l[j] = float4(mp[idx]);
+        r[j] = float4(mp[idx+1]);
+    }
+    #pragma unroll
+    for (uint stream = 0; stream < 4u; ++stream) {
+        const uint n = stream * 2048u + col;
+        float4 w0, w1;
+        float2 s;
+        if constexpr (Q8) {
+            const uint2 q = up[n*32u+lane];
+            w0 = float4(as_type<uchar4>(q.x));
+            w1 = float4(as_type<uchar4>(q.y));
+            s = float2(sb[n*4u + (k >> 6)]);
+        } else {
+            auto w = reinterpret_cast<device const bfloat4*>(up) + n*64u + lane*2u;
+            w0 = float4(w[0]);
+            w1 = float4(w[1]);
+        }
+        #pragma unroll
+        for (uint j = 0; j < Rows; ++j) {
+            float v = sf_hc_dot4(l[j], w0) + sf_hc_dot4(r[j], w1);
+            if constexpr (Q8) {
+                const float sum = ((l[j].x + l[j].y) + (l[j].z + l[j].w)) +
+                                  ((r[j].x + r[j].y) + (r[j].z + r[j].w));
+                v = fma(v, s.x, sum * s.y);
+            }
+            const float z = simd_sum(v);
+            const uint row = first + j;
+            if (lane == 0 && row < p.M) {
+                const uint i = row*4u + stream, idx = row*8192u + n;
+                bfloat x = h[idx];
+                if (p.has_inject & 2u) {
+                    x = bfloat(fma(float(branch[row*2048u + col]), info[3*i+1], float(x)));
+                    h[idx] = x;
+                }
+                if (!col && (p.has_inject & 1u)) inj[i] = info[3*i+2];
+                const bfloat u = sf_apply_rmsnorm_zero_centered(x, norm[n], info[3*i]);
+                mix[j] = fma(float(bfloat(sf_sigmoid(z))), float(u), mix[j]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint j = 0; j < Rows; ++j) {
+        const uint row = first + j;
+        if (!lane && row < p.M) {
+            const bfloat v = bfloat(.25f * mix[j]);
+            mixed[row*2048u+col] = v;
+            if (p.capture_slot < 5u) taps[(row*5u+p.capture_slot)*2048u+col] = v;
+        }
+    }
+}
+
+#define SF_HC_REGISTER(Q,R,NAME) \
+template [[host_name(NAME)]] kernel void sf_hc_reg_up<Q,R>(device bfloat*,device const bfloat*, \
+    device float*,device const bfloat*,device const uint2*,device const bfloat2*,device const bfloat*, \
+    device bfloat*,device bfloat*,constant SfHcParams&,uint2,uint,uint);
+SF_HC_REGISTER(true, 1, "sf_hc_reg_up_q8_1")
+SF_HC_REGISTER(true, 4, "sf_hc_reg_up_q8_4")
+SF_HC_REGISTER(false, 1, "sf_hc_reg_up_bf16_1")
+SF_HC_REGISTER(false, 4, "sf_hc_reg_up_bf16_4")
+#undef SF_HC_REGISTER
+#define SF_HC_DOWN(Q,NAME) \
+template [[host_name(NAME)]] kernel void sf_hc_reg_down<Q>(device const bfloat4*,device const bfloat4*, \
+    device const float*,device const bfloat4*,device const uint2*,device const bfloat2*,device const uint2*, \
+    device const bfloat2*,device bfloat*,constant SfHcParams&,uint2,uint,uint);
+SF_HC_DOWN(true, "sf_hc_reg_down_q8")
+SF_HC_DOWN(false, "sf_hc_reg_down_bf16")
+#undef SF_HC_DOWN
+
+// One SIMD group owns one stream. Every lane consumes all eight of
+// its K values and reuses the same affine packet for every active row.
+template<uint Rows>
+kernel void sf_hc_mix_q8(
+    device const bfloat* u [[buffer(0)]],
+    device const uint4* rank [[buffer(1)]],
+    device const uint2* w [[buffer(2)]],
+    device const bfloat2* sb [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    device bfloat* taps [[buffer(5)]],
+    constant SfHcParams& p [[buffer(6)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint n = sg*2048u + tg;
+    const uint2 q = w[n*32u+lane];
+    const float2 t = float2(sb[n*4u+(lane>>3u)]);
+    const float4 lo = float4(as_type<uchar4>(q.x)), hi = float4(as_type<uchar4>(q.y));
+    threadgroup bfloat gates[4][Rows];
+    #pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+        if (r >= p.M) break;
+        const uint4 v = rank[r*32u+lane];
+        const float4 a = float4(as_type<bfloat4>(v.xy)), b = float4(as_type<bfloat4>(v.zw));
+        const float qs = sf_hc_dot4(a,lo) + sf_hc_dot4(b,hi);
+        const float xs = ((a.x+a.y)+(a.z+a.w)) + ((b.x+b.y)+(b.z+b.w));
+        const float z = simd_sum(fma(qs, t.x, xs*t.y));
+        if (!lane) gates[sg][r] = bfloat(sf_sigmoid(z));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg && lane < p.M) {
+        float mix = 0.f;
+        #pragma unroll
+        for (uint s = 0; s < 4u; ++s)
+            mix = fma(float(gates[s][lane]), float(u[lane*8192u+s*2048u+tg]), mix);
+        const bfloat v = bfloat(.25f*mix);
+        out[lane*2048u+tg] = v;
+        if (p.capture_slot < 5u) taps[(lane*5u+p.capture_slot)*2048u+tg] = v;
+    }
+}
+#define SF_MIX_Q8(R,NAME) template [[host_name(NAME)]] kernel void sf_hc_mix_q8<R>(device const bfloat*, \
+    device const uint4*, device const uint2*, device const bfloat2*, device bfloat*, device bfloat*, \
+    constant SfHcParams&, uint, uint, uint);
+SF_MIX_Q8(4,"sf_hc_mix_q8_4")
+SF_MIX_Q8(8,"sf_hc_mix_q8_8")
+SF_MIX_Q8(16,"sf_hc_mix_q8_16")
+#undef SF_MIX_Q8

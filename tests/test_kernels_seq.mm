@@ -1502,6 +1502,7 @@ void run_qsa_tests(KernelPipelines& kp) {
             [enc setBuffer:b_out_dec8  offset:0                             atIndex:3];
             [enc setBytes:&qp          length:sizeof(qp)                    atIndex:4];
             [enc setBytes:pcfg_sparse8 length:sizeof(pcfg_sparse8)          atIndex:5];
+            [enc setBuffer:b_meta_tail offset:0                             atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(16, M_tail, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             [enc endEncoding];

@@ -69,7 +69,7 @@ typedef struct sf_init_cfg_t {
     uint32_t    kv_pool_tokens;         // offset 12: total paged QSA KV tokens across pool (0 = auto: 1048576 at >=256 GiB, else 524288)
     uint32_t    max_radix_checkpoints;  // offset 16: max cached GDN+conv prefix snapshots (default 128 -> ~3.8 GiB BF16)
     uint32_t    spec_mode;              // offset 20: SF_SPEC_* (default SF_SPEC_DFLASH2_TREE)
-    uint32_t    max_verify_rows_c1;     // offset 24: max speculative/copy verify rows at C=1 (default 32)
+    uint32_t    max_verify_rows_c1;     // offset 24: max speculative/copy verify rows at C=1 (0 = 64 on M5, 32 legacy)
     uint32_t    prefill_chunk_size;     // offset 28: 64..16384, 0 = auto (16384 at >=512 GiB, else 4096)
     const char* model_path;             // offset 32: path to `.sfpack` file OR HF/MLX safetensors model directory
     const char* draft_model_path;       // offset 40: optional path to DFlash2 `.sfpack` or safetensors directory
@@ -77,7 +77,7 @@ typedef struct sf_init_cfg_t {
     const char* binary_archive_path;    // offset 56: optional on-disk `MTLBinaryArchive` cache path (NULL = `<model_path>/sf_kernels.binarch`)
     uint8_t     enable_radix_cache;     // offset 64: 1 = ON (default), 0 = OFF
     uint8_t     enable_sam_and_copy;    // offset 65: 1 = ON (default), 0 = OFF
-    uint8_t     quantize_drafter_q4;    // offset 66: 1 = quantize BF16 DFlash2 linear weights and draft LM head to Q4_G64
+    uint8_t     quantize_drafter_q4;    // offset 66: 1 = Q4 draft head and DFlash2 linears on M5, target weights unchanged
     uint8_t     gdn_state_bf16_ckpt;    // offset 67: 1 = compress parked Radix GDN checkpoints to BF16 (30 MiB vs 60 MiB)
     uint8_t     reserved[4];            // offset 68: must be 0
 } sf_init_cfg_t;

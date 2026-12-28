@@ -998,17 +998,43 @@ kernel void sf_df_quant(const device bfloat2* src [[buffer(0)]],
     dst[i] = uchar(q.x | (q.y << 4));
 }
 
-// Pack an 8 x 2048 tile in the same lane order as the split-K Q4 reader.
+// One SIMD group owns an affine group. Quantize against the actual rounded
+// scale and bias so the optimizer sees the same grid that kernels decode.
+kernel void sf_df_quant_affine(
+    device const uchar* src [[buffer(0)]],
+    device const bfloat2* src_sb [[buffer(1)]],
+    device uchar* dst [[buffer(2)]],
+    device bfloat2* dst_sb [[buffer(3)]],
+    constant uint2& bits [[buffer(4)]],
+    uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    float2 x;
+    if (bits.x == 8u) {
+        const float2 s = float2(src_sb[i >> 5]);
+        const float2 q = float2(reinterpret_cast<device const uchar2*>(src)[i]);
+        x = float2(bfloat2(fma(q, float2(s.x), float2(s.y))));
+    } else {
+        x = float2(reinterpret_cast<device const bfloat2*>(src)[i]);
+    }
+    const float mn = simd_min(min(x.x, x.y)), mx = simd_max(max(x.x, x.y));
+    const float max_q = bits.y == 4u ? 15.0f : 255.0f;
+    const bfloat2 sb = bfloat2(float2(max((mx - mn) / max_q, 1.e-20f), mn));
+    if (lane == 0u) dst_sb[i >> 5] = sb;
+    const uint2 q = uint2(clamp(rint((x - float(sb.y)) / float(sb.x)), 0.0f, max_q));
+    if (bits.y == 4u) dst[i] = uchar(q.x | (q.y << 4));
+    else reinterpret_cast<device uchar2*>(dst)[i] = uchar2(q);
+}
+
+// Pack an 8 x K tile in the same lane order as the split-K Q4 reader.
 kernel void sf_df_swizzle(const device uchar* src [[buffer(0)]], device uint* dst [[buffer(1)]],
-                          uint i [[thread_position_in_grid]]) {
+                          constant uint& K [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     uint lane = i % 32;
-    uint n = (i / 2048) * 8 + ((lane >> 3) & 1) * 4 + (lane & 1) * 2;
-    uint k = (i / 32 % 64) * 32 + (lane >> 4) * 4 + ((lane >> 1) & 3);
-    uint base = n * 1024 + k / 2;
+    uint n = (i / K) * 8 + ((lane >> 3) & 1) * 4 + (lane & 1) * 2;
+    uint k = (i / 32 % (K / 32)) * 32 + (lane >> 4) * 4 + ((lane >> 1) & 3);
+    uint base = n * (K / 2) + k / 2;
     uint z = 0;
     for (uint j = 0; j < 4; j++) {
         uint a = (src[base + j * 4] >> ((k & 1) * 4)) & 15;
-        uint b = (src[base + 1024 + j * 4] >> ((k & 1) * 4)) & 15;
+        uint b = (src[base + K / 2 + j * 4] >> ((k & 1) * 4)) & 15;
         z |= (a | (b << 4)) << (j * 8);
     }
     dst[i] = z;
@@ -1133,5 +1159,153 @@ kernel void sf_df_edges32(const device int* ids [[buffer(0)]],
         float x = scores[lane];
         float e = exp(x - simd_max(x));
         probs[(row * K + prev_rank) * K + lane] = e / simd_sum(e);
+    }
+}
+
+// Restore global IDs before candidate codebook indexing and Philox noise.
+kernel void sf_df_restore_ids(device int* shortlist [[buffer(0)]],
+                              device const int* mapping [[buffer(1)]],
+                              uint index [[thread_position_in_grid]]) {
+    shortlist[index] = mapping[shortlist[index]];
+}
+
+// BF16 draft-only projections. A lane sees eight adjacent BF16 values.
+// Preserve the BF16 boundary before normalization, SiLU and the down GEMM.
+SF_INLINE float sf_df_dot4(float4 a, float4 b) {
+    return fma(a.x,b.x,fma(a.y,b.y,fma(a.z,b.z,a.w*b.w)));
+}
+SF_INLINE float sf_df_dot8(uint4 a, uint4 b) {
+    return sf_df_dot4(float4(as_type<bfloat4>(a.xy)),float4(as_type<bfloat4>(b.xy))) +
+           sf_df_dot4(float4(as_type<bfloat4>(a.zw)),float4(as_type<bfloat4>(b.zw)));
+}
+
+// One (layer, token, KV head) per group. The input packet is reused for
+// every pair of K/V columns. No temporary projection or head scatter pass.
+kernel void sf_df_append5(
+    device const uint4* x [[buffer(0)]],
+    device const uint4* weights [[buffer(1)]],
+    device const bfloat* norm [[buffer(2)]],
+    device const int* slots [[buffer(3)]],
+    device const int* positions [[buffer(4)]],
+    device bfloat* keys [[buffer(5)]],
+    device bfloat* values [[buffer(6)]],
+    constant float2& cfg [[buffer(7)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup bfloat raw[128];
+    threadgroup float normalized[128], partial[4];
+    const int pos = positions[tg.y];
+    const ulong off = sf_dflash_ctx_kv_offset(uint(slots[tg.y]), tg.z, uint(pos)&2047u, tg.x);
+    uint4 input[8];
+    for (uint i=0; i<8; ++i) input[i] = x[tg.y*256 + 32*i + lane];
+    for (uint j=sg; j<128; j+=8) {
+        const uint col = (512*tg.z + 128*tg.x + j)*256;
+        float k=0, v=0;
+        for (uint i=0; i<8; ++i) {
+            const uint p = col + 32*i + lane;
+            k += sf_df_dot8(input[i], weights[p]);
+            v += sf_df_dot8(input[i], weights[p+256*256]);
+        }
+        k = simd_sum(k);
+        v = simd_sum(v);
+        if (!lane) { raw[j] = bfloat(k); values[off+j] = bfloat(v); }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128) {
+        float a = float(raw[tid]);
+        float sq = simd_sum(a*a);
+        if (!lane) partial[sg] = sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 128) {
+        float inv = rsqrt((partial[0]+partial[1]+partial[2]+partial[3])*(1.0f/128.0f)+cfg.x);
+        normalized[tid] = float(sf_apply_rmsnorm_one_centered(raw[tid],norm[tg.z*128+tid],inv));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64) {
+        float lo = normalized[tid], hi = normalized[tid+64];
+        sf_dflash_rope128_pair(lo,hi,tid,pos,cfg.y);
+        keys[off+tid] = bfloat(lo);
+        keys[off+tid+64] = bfloat(hi);
+    }
+}
+
+// Gate/up and preparation of the down-projection input in a single pass.
+// Each SIMD group reads two weight rows and reuses them across eight tokens.
+kernel void sf_df_gate8(
+    device const uint4* x [[buffer(0)]],
+    device const uint4* w [[buffer(1)]],
+    device bfloat* mid [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint col = tg.x*4+sg;
+    float gate[8] = {}, up[8] = {};
+    for (uint i=lane;i<256;i+=32) {
+        const uint4 g = w[col*256+i], u=w[(6144+col)*256+i];
+        #pragma unroll
+        for (uint j=0;j<8;++j) {
+            const uint4 a = x[(8*tg.y+j)*256+i];
+            gate[j] += sf_df_dot8(a,g);
+            up[j] += sf_df_dot8(a,u);
+        }
+    }
+    #pragma unroll
+    for (uint j=0;j<8;++j) {
+        const bfloat g = bfloat(simd_sum(gate[j])), u = bfloat(simd_sum(up[j]));
+        if (!lane) mid[(8*tg.y+j)*6144+col] = bfloat(sf_silu(float(g))*float(u));
+    }
+}
+
+// Compact Q4 draft head. Dequantize a packet once in registers and stream
+// the activation fragments through it, including both draft blocks at L=16.
+template <uint Rows>
+inline void sf_df_q4_dot(device const bfloat4* x, device const uint* w, device const bfloat2* sb,
+                         device float* y, uint stride, uint lane, uint id, uint id2, bool tail) {
+    float sums[Rows] = {}, sums2[Rows] = {};
+    for (uint k = lane; k < 256u; k += 32u) {
+        const float2 s = float2(sb[32u * id + (k >> 3u)]);
+        const uint q = w[k + 256u * id];
+        const uint4 shift(0, 4, 8, 12);
+        const float4 a = fma(float4((uint4(q) >> shift) & 15u), float4(s.x), float4(s.y));
+        const float4 b = fma(float4((uint4(q >> 16u) >> shift) & 15u), float4(s.x), float4(s.y));
+        const float2 t = float2(sb[32u * id2 + (k >> 3u)]);
+        const uint v = w[k + 256u * id2];
+        const float4 c = fma(float4((uint4(v) >> shift) & 15u), float4(t.x), float4(t.y));
+        const float4 d = fma(float4((uint4(v >> 16u) >> shift) & 15u), float4(t.x), float4(t.y));
+        #pragma unroll
+        for (uint r = 0; r < Rows; ++r) {
+            const uint i = r * 512u + 2u * k;
+            sums2[r] += dot(float4(x[i]), c) + dot(float4(x[i + 1]), d);
+            sums[r] += dot(float4(x[i]), a) + dot(float4(x[i + 1]), b);
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < Rows; ++r) {
+        const float sum = simd_sum(sums[r]);
+        const float sum2 = simd_sum(sums2[r]);
+        if (!lane && !tail) y[r * stride + 1] = sum2;
+        if (lane == 0) y[r * stride] = sum;
+    }
+}
+
+kernel void sf_df_project_q4(
+    device const bfloat4* x [[buffer(0)]], device const uint* w [[buffer(1)]],
+    device const bfloat2* sb [[buffer(2)]], device float* y [[buffer(3)]],
+    constant SfQmmParams& p [[buffer(4)]], device const uint* ids [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint col = 2 * (tg * 4u + sg);
+    if (col >= p.N) return;
+    const uint id = ids[col];
+    const bool tail = col + 1 == p.N;
+    const uint id2 = tail ? id : ids[col + 1];
+    switch (p.M) {
+        case 7: sf_df_q4_dot<7>(x, w, sb, y + col, p.N, lane, id, id2, tail); break;
+        case 8: sf_df_q4_dot<8>(x, w, sb, y + col, p.N, lane, id, id2, tail); break;
+        case 15: sf_df_q4_dot<15>(x, w, sb, y + col, p.N, lane, id, id2, tail); break;
+        case 16: sf_df_q4_dot<16>(x, w, sb, y + col, p.N, lane, id, id2, tail); break;
     }
 }

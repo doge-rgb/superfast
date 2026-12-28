@@ -247,7 +247,7 @@ static void projection_boundaries(SfMetalContext& ctx, const PC& pc) {
         swizzle(ctx, w);
         std::string error;
         check(ctx.commit_residency(&error), error);
-        for (uint32_t m : {limit, limit+1}) {
+        for (uint32_t m : {2u, 8u, limit, limit+1}) {
             std::memset(y.host_ptr, 0xff, y.nbytes);
             auto cb = ctx.new_command_buffer();
             auto enc = [cb computeCommandEncoder];
@@ -256,11 +256,50 @@ static void projection_boundaries(SfMetalContext& ctx, const PC& pc) {
             check(ctx.submit_and_wait(cb, nullptr, &error), error);
             for (unsigned i = 0; i < m*n; ++i) {
                 const auto v = weight(w, (i%n)*k + (i/n)*73);
-                exact(y.as<float>()[i], m <= limit ? v : round_bf(v), "Q8 projection crossover", m, i);
+                // MPP reconstructs each operand as BF16 once its width reaches 17.
+                const bool vector = m <= limit && (!pc.m5 || m <= 16u);
+                exact(y.as<float>()[i], vector ? v : round_bf(v), "Q8 projection crossover", m, i);
             }
         }
     }
     std::puts("[PASS] Q8_G64 swizzled QSA input and attention output crossovers, exact FP32");
+}
+
+// The shared router and paired GEMV must exactly reproduce a one-row
+// dispatch for every row, including non-dyadic accumulated results.
+template <typename PC>
+static void verify_rows(SfMetalContext& ctx, const PC& pc) {
+    constexpr uint32_t K = 2048, M = 16;
+    const auto& sc = ctx.scratch();
+    for (uint32_t n : {256u, 2048u}) {
+        auto w = matrix(ctx, n, K);
+        for (uint32_t i = 0; i < n*K; ++i)
+            w.data.as<uint8_t>()[i] = uint8_t((i*317u) ^ (i >> 9));
+        for (uint32_t i = 0; i < n*K/32; ++i)
+            w.sb.as<uint16_t>()[i] = q8_bf16(i%2 ? -0.832f : (i%17+1)*.00097f);
+        for (uint32_t i = 0; i < M*K; ++i)
+            sc.x_mixed.as<uint16_t>()[i] = q8_bf16((int(i*71u%173u)-87) / 53.f);
+        std::string error;
+        check(ctx.commit_residency(&error), error);
+        auto opts = pc;
+        opts.vector_verify = true;
+        for (uint32_t m : {4u, 8u, 9u, 12u, M}) {
+            auto cb = ctx.new_command_buffer();
+            auto enc = [cb computeCommandEncoder];
+            encode_qmm_impl(enc, opts, sc.x_mixed, w, sc.logits_f32, m, kQmmFlagOutF32);
+            for (uint32_t r = 0; r < m; ++r) {
+                auto x = sc.x_mixed, y = sc.logits_f32;
+                x.offset += r*K*2u;
+                y.offset += (M+r)*n*4u;
+                encode_qmm_impl(enc, opts, x, w, y, 1, kQmmFlagOutF32);
+            }
+            [enc endEncoding];
+            check(ctx.submit_and_wait(cb, nullptr, &error), error);
+            auto y = sc.logits_f32.as<float>();
+            for (uint32_t i = 0; i < m*n; ++i) exact(y[i], y[M*n+i], "Q8 root vs tree", m, i);
+        }
+    }
+    std::puts("[PASS] Q8_G64 router and dense M=4,8,9,12,16 match root FP32");
 }
 
 // Keep the full vocabulary but reduce K to one affine group (~16 MiB).
@@ -271,31 +310,34 @@ static void lm_head(SfMetalContext& ctx, const PC& pc) {
     const auto& sc = ctx.scratch();
     auto w = matrix(ctx, V, K);
     std::memset(w.data.host_ptr, 0, w.data.nbytes);
-    std::memset(sc.x_mixed.host_ptr, 0, 3 * K * 2);
+    std::memset(sc.x_mixed.host_ptr, 0, 16 * K * 2);
     for (uint32_t n = 0; n < V; ++n) {
         w.sb.as<uint16_t>()[2 * n] = q8_bf16(1.f / 64.f);
         w.sb.as<uint16_t>()[2 * n + 1] = q8_bf16(-2.f);
-        for (uint32_t r = 0; r < 3; ++r)
-            w.data.as<uint8_t>()[n * K + r * 31] = uint8_t(n * 13u + r * 47u);
+        for (uint32_t r = 0; r < 16; ++r)
+            w.data.as<uint8_t>()[n * K + r * 4] = uint8_t(n * 13u + r * 47u);
     }
     std::string error;
     check(ctx.commit_residency(&error), error);
-    for (uint32_t m : {1u, 2u, 3u}) {
+    for (uint32_t m : {1u, 2u, 3u, 6u, 8u, 9u, 12u, 16u}) {
         const bool gumbel = m > 1;
         for (uint32_t r = 0; r < m; ++r) {
-            sc.x_mixed.as<uint16_t>()[r * K + r * 31] = q8_bf16(1.f);
+            sc.x_mixed.as<uint16_t>()[r * K + r * 4] = q8_bf16(1.f);
             sc.lm_gumbel_rows.as<SfLmGumbelRowHost>()[r] =
                 SfLmGumbelRowHost{42u, 100u + r, 2.f, .5f, r & 1u, 0u};
         }
         auto cb = ctx.new_command_buffer();
         auto enc = [cb computeCommandEncoder];
-        encode_lm_head_impl(enc, pc, sc, sc.x_mixed, w, m, false, false, gumbel);
+        auto dispatch = pc;
+        dispatch.vector_verify = true;
+        encode_lm_head_impl(enc, dispatch, sc, sc.x_mixed, w, m, true, false);
+        encode_lm_head_impl(enc, dispatch, sc, sc.x_mixed, w, m, false, false, gumbel);
         [enc endEncoding];
         check(ctx.submit_and_wait(cb, nullptr, &error), error);
         std::vector<float> logits(V);
         for (uint32_t r = 0; r < m; ++r) {
             for (uint32_t n = 0; n < V; ++n) {
-                logits[n] = weight(w, n * K + r * 31);
+                logits[n] = weight(w, n * K + r * 4);
                 exact(sc.logits_f32.as<float>()[r * V + n], logits[n], "Q8 LM logits", m, n);
             }
             spec::SampleParams p;
@@ -304,7 +346,7 @@ static void lm_head(SfMetalContext& ctx, const PC& pc) {
             check(sc.greedy_out_ids.as<int32_t>()[r] == token, "Q8 LM greedy/Philox token");
         }
     }
-    std::puts("[PASS] Q8_G64 LM M=1..3, full vocabulary, exact FP32 logits, greedy ties and Philox");
+    std::puts("[PASS] Q8_G64 LM M=1,2,3,6,8,9,12,16, full vocabulary, exact FP32 logits, greedy ties and Philox");
 }
 
 // Every HC down/inj row selects one element per stream, every up row
@@ -352,7 +394,7 @@ static void hc(SfMetalContext& ctx, const PC& pc) {
             const float delta = fused ? q8_f32(sc.branch_out.as<uint16_t>()[i % 2048]) * prev.as<float>()[i / 2048] : 0;
             sc.H_main.as<uint16_t>()[i] = q8_bf16(input(i) - delta);
         }
-        const auto& low = m > kQ8HcSplitMax ? sc.attn_mid : sc.hc_lowrank_tmp;
+        const auto& low = m > (pc.m5 ? 16u : kQ8HcSplitMax) ? sc.attn_mid : sc.hc_lowrank_tmp;
         std::memset(low.host_ptr, 0xff, m * 256 * 2);
         std::memset(sc.x_mixed.host_ptr, 0xff, m * 2048 * 2);
         std::memset(sc.hc_inj_w.host_ptr, 0xff, m * 4 * 4);
@@ -386,7 +428,7 @@ static void hc(SfMetalContext& ctx, const PC& pc) {
                 z *= .25f;
                 if (n < 256) {
                     rank[n] = round_bf(z / (1.f + std::exp(-z)));
-                    exact(q8_f32(low.as<uint16_t>()[r * 256 + n]), rank[n], "HC down", m, r * 256 + n);
+                    exact(q8_f32(low.template as<uint16_t>()[r * 256 + n]), rank[n], "HC down", m, r * 256 + n);
                 } else {
                     exact(sc.hc_inj_w.as<float>()[r * 4 + col], round_bf(2.f / (1.f + std::exp(-z))),
                           "HC inj", m, r * 4 + col);
@@ -447,6 +489,7 @@ template <typename PC>
 static void test_q8_dense(SfMetalContext& ctx, const PC& pc) {
     q8_dense::qmm(ctx, pc);
     q8_dense::projection_boundaries(ctx, pc);
+    q8_dense::verify_rows(ctx, pc);
     q8_dense::lm_head(ctx, pc);
     if (std::getenv("SF_PROFILE_Q8")) q8_dense::profile_qmm(ctx, pc);
     if (std::getenv("SF_PROFILE_Q8_BATCH")) q8_dense::profile_batch_qmm(ctx, pc);

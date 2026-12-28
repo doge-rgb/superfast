@@ -394,30 +394,59 @@ inline bool draft_head_covers_recent(const std::vector<int32_t>& tokens) noexcep
     return !tokens.empty();
 }
 
-// Refit M3 Ultra wall time priors online by shape and occupancy.
+// The gate prices a batch as one complete verify and an optional draft.
+// Preserve legacy pricing on older devices and in scalar-order mode.
 struct DFlashThroughputGate {
     uint32_t streams = 0;
-    bool bf16 = false, ll12 = false;
+    bool bf16 = false, ll12 = false, m5 = false;
     int cooldown = 0, probes = 0, backoff = 12;
     double draft_ms = 1.2;
     double predicted = 0, observed = 0, tokens = 0, elapsed = 0;
     std::array<double, 2> scale{1, 1};
     double root_ms = 0;
+    // On M5 all prices are stored at the same nominal clock. Pair a
+    // measured draft with its verify pass before updating its price.
+    double clock_scale = 1, pending_draft_ms = 0;
+    double draft_cost() const noexcept { return draft_ms * clock_scale; }
 
-    void begin_batch(uint32_t count, bool full = false, bool compressed = false) noexcept {
+    void begin_batch(uint32_t count, bool full = false, bool compressed = false,
+                     bool use_m5 = false) noexcept {
+        use_m5 &= count == 1;
         const bool use_ll12 = full && count == 1 && compressed;
-        if (streams == count && bf16 == full && ll12 == use_ll12) return;
+        if (streams == count && bf16 == full && ll12 == use_ll12 && m5 == use_m5) return;
         *this = {};
         streams = count;
         bf16 = full;
         ll12 = use_ll12;
         draft_ms = count == 1 ? (full ? 2.2 : 1.2) : 1.8;
+        m5 = use_m5;
+        if (m5) draft_ms = full ? 1.95 : 1.75;
         root_ms = prior(count, false);
     }
     bool should_draft() const noexcept {
         return streams && streams < 4 && !cooldown;
     }
+    void observe_draft(double ms) noexcept {
+        if (m5)
+            pending_draft_ms = ms;
+        else if (!bf16 || streams != 1)
+            draft_ms = ms;
+    }
     double prior(unsigned m, bool tree) const noexcept {
+        if (m5) {
+            // M5 Max median GPU ms over three fixed prose continuations.
+            // Branch plans and linear copy chains have different costs.
+            static constexpr unsigned width[] = {1, 2, 4, 6, 8, 10, 12, 16, 32, 64};
+            static constexpr double q8[] = {7.97, 9.41, 12.18, 15.03, 17.73, 21.35, 24.67, 31.62, 34.71, 45.38};
+            static constexpr double bf[] = {12.63, 14.83, 18.14, 22.14, 25.91, 30.99, 34.40, 42.03, 45.29, 58.88};
+            static constexpr double q8_tree[] = {7.97, 9.41, 12.17, 15.16, 18.17, 21.94, 25.75, 32.69};
+            static constexpr double bf_tree[] = {12.63, 14.83, 18.21, 22.33, 25.93, 31.14, 34.90, 45.53};
+            const auto* t = tree && m <= 16 ? (bf16 ? bf_tree : q8_tree) : (bf16 ? bf : q8);
+            unsigned i = 1;
+            while (i + 1 < std::size(width) && width[i] < m) ++i;
+            const double fraction = (double(m) - width[i-1]) / (width[i] - width[i-1]);
+            return std::lerp(t[i-1], t[i], fraction);
+        }
         static constexpr unsigned width[] = {1, 2, 4, 8, 12, 16, 24, 32, 40, 48};
         static constexpr double q4[] = {6.6, 8.3, 9.8, 13.4, 17.4, 17.9, 22, 26, 30, 34};
         static constexpr double bf[] = {13, 16.3, 18.2, 23.4, 28.7, 30, 35, 38.5, 43, 47};
@@ -435,12 +464,40 @@ struct DFlashThroughputGate {
         return base + extra + (tree ? branch : 0);
     }
     double cost(unsigned m, bool tree) const noexcept {
+        if (m5) return prior(m, m > 1 && tree) * clock_scale;
         return m == streams ? root_ms : prior(m, tree) * scale[tree];
     }
     double alpha() const noexcept {
         return std::clamp((observed + 6.0) / (predicted + 7.0), 0.25, 1.35);
     }
     void observe(unsigned rows, bool tree, double ms, bool tried, double mass, int accepted) noexcept {
+        if (m5) {
+            // Even a copy pass samples device load, but only a DFlash
+            // trial updates the prose acceptance model and break-even test.
+            if (cooldown > 0) --cooldown;
+            const double nominal = prior(rows, rows > 1 && tree);
+            const double ratio = ms > 0 ? ms / nominal : clock_scale;
+            clock_scale = std::lerp(clock_scale, std::clamp(ratio, .4, 4.), .2);
+            root_ms = prior(1, false) * clock_scale;
+            const double draft = pending_draft_ms;
+            pending_draft_ms = 0;
+            if (!tried) return;
+            if (draft > 0)
+                draft_ms = std::lerp(draft_ms, std::clamp(draft / ratio, .5 * draft_ms, 2. * draft_ms), .25);
+            predicted = predicted * .92 + mass;
+            observed = observed * .92 + accepted;
+            tokens = tokens * .90 + 1 + accepted;
+            elapsed = elapsed * .90 + nominal + draft_ms;
+            // Compare realized tokens/ms against root-only throughput. Keep
+            // the probe interval bounded so a subject change recovers fast.
+            if (++probes >= 10 && tokens * prior(1, false) < elapsed) {
+                cooldown = std::min(backoff, 16);
+                backoff = std::min(16, backoff + 4);
+                probes = 0;
+                tokens = elapsed = 0;
+            } else if (probes >= 10) backoff = 4;
+            return;
+        }
         // Timing jitter can otherwise change verify shape and BF16 rounding
         // across cache hits. Adapt to observed acceptance, keep prices stable
         // and reconsider speculation on every single-stream BF16 step.
