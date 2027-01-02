@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**superfast** is a zero-framework low-level GPU inference engine for **Qwen4-35B-A3B** on **Apple M5 Max (`MTLGPUFamilyApple10` · 40-core GPU · 128 GiB Unified Memory)** — written in C++20/ObjC++, Metal 4.1, and `std`-only Rust without MLX, oMLX, MPSGraph, PyTorch, or llama.cpp. By default (`BACKEND=direct`), it bypasses legacy Metal 3 `simdgroup_matrix` (`15.11 TFLOPS`) to drive M5's 40 Per-Core Neural Accelerators directly via `mpp::tensor_ops::matmul2d` (`64.41 TFLOPS` BF16 / `126.21 TOPS` INT8 sustained; `533.96 GB/s` measured sustained UMA read vs. `546.0 GB/s` theoretical peak), while keeping a side-by-side `BACKEND=metal` reference build. It runs both **`MLX-8bit` (`Q8_G64`)** and **100% lossless `0-bit` `Full BF16 + LL12`** with **DFlash2**, native **1M-token (`1,048,576`)** logical context (`512K` physical paged KV pool), `16` concurrent slots, structure-aware CoW Radix `GDN+QSA` snapshots, and full OpenAI (`/v1/chat/completions`, `/v1/responses`) & Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) tool-calling compatibility.
+**superfast** is a zero-framework GPU inference engine for **Qwen4-35B-A3B** on **Apple M5 Max (`MTLGPUFamilyApple10` · 40-core GPU · 128 GiB UMA)** built in C++20/ObjC++, Metal 4.1, and `std`-only Rust (zero MLX, PyTorch, or llama.cpp). Its default `Direct-M5` backend drives M5's Per-Core Neural Accelerators directly via `mpp::tensor_ops::matmul2d` (**`64.41 TFLOPS` BF16 / `533.96 GB/s` sustained UMA**, alongside a `BACKEND=metal` reference build), supporting **`MLX-8bit (Q8_G64)`** and **lossless `0-bit` `Full BF16 + LL12`**, **DFlash2**, `1M` logical / `512K` physical paged KV, `16` concurrent slots, and OpenAI / Anthropic tool-calling APIs.
 
 Benchmark prompts & reproducible fixtures: [Full Prompt Sheet](bench/PROMPTS_M5_HORIZONTAL.md) · [Portable Prompt JSON](tests/golden/m5_horizontal_prompts.json) · [Long-Context Corpus Slices](tests/golden/qwen4_bench_docs.json) · [Zero-Dependency SSE Client](bench/paired_m5.py) · [Archived Raw Results](bench/results/m5_max_128g_final/)
 
@@ -60,7 +60,7 @@ Benchmark prompts & reproducible fixtures: [Full Prompt Sheet](bench/PROMPTS_M5_
 
 ## Cross-Device Comparison vs. NVIDIA Blackwell GB10B (`Zero-CUDA Direct`)
 
-Direct 80-request (`--tag m5-1227-1448`: `portable` 45 + `c16` 32 + `long128` 3, `100%` matched request SHA-256 and prompt token counts) comparison against [`doge-rgb/superfast-blackwell`](https://github.com/doge-rgb/superfast-blackwell) (`Zero-CUDA Direct` commit `f323607` on RTX Spark GB10B `sm_121a`, 128 GiB LPDDR5X, `NVFP4 + INT8 KV`):
+Matched 80-request (`--tag m5-1227-1448`) comparison against [`doge-rgb/superfast-blackwell`](https://github.com/doge-rgb/superfast-blackwell) (`Zero-CUDA Direct` `f323607`, RTX Spark GB10B · 128 GiB · `NVFP4 + INT8 KV`):
 
 <!-- cross-device-table -->
 
@@ -116,34 +116,44 @@ Direct 80-request (`--tag m5-1227-1448`: `portable` 45 + `c16` 32 + `long128` 3,
 
 ![Lossless 0-Bit Master Roofline: Apple M5 Max Full BF16 + LL12 vs. oMLX](docs/assets/roofline-bf16-lossless-en.svg)
 
-| Regime / Traffic | Physical Floor (`533.96 GB/s` sustained / `546.0 GB/s` peak UMA; `64.41 TFLOPS` BF16 MPP) | Measured (`superfast Direct-M5`) | Physical Limit Squeezed (`%`) & Remaining Irreducible Bottleneck |
-| :--- | ---: | ---: | :--- |
-| `M=1` verify (`U = 8` experts/layer; `3.69 GB` 8-bit / `5.51 GB` BF16) | `6.90 / 6.75 ms` (8-bit); `10.32 / 10.10 ms` (BF16) | **`8.25 ms`** (8-bit); **`12.05 ms`** (BF16) | **`83.7%` / `81.8%`** (8-bit); **`85.7%` / `83.8%`** (BF16) — 40-layer serial barrier edges & `60 MiB` FP32 GDN state R/W |
-| `M=2..4` verify (`Story`, `U = 11.2–20.1`; `4.03–4.66 GB` 8-bit / `6.14–7.54 GB` BF16) | `7.55–8.73 ms` (8-bit); `11.50–14.12 ms` (BF16) | `8.87–11.33 ms` GPU (`Story` **`12.52 ms/step`**, **`148.00 tok/s`**); BF16 `13.78–16.70 ms` (**`18.24 ms/step`**, **`102.77 tok/s`**) | **`77.1%–85.1%`** (8-bit); **`83.5%–84.5%`** (BF16) — DFlash2 `0.74 GiB` proposal tail (`~1.3–1.9 ms`) overlapped via `MTLSharedEvent` |
-| `M=8..12` verify (`llm/C1` & `sf/C1`, `U = 20.4–33.8`; `5.25–6.09 GB` 8-bit / `9.08–10.14 GB` BF16) | `9.84–11.40 ms` (8-bit); `17.01–18.98 ms` (BF16) | 8-bit `16.44–22.72 ms` (`llm/C1` **`180.98 tok/s`**); BF16 `21.33–26.44 ms` (`llm/C1` **`121.91 tok/s`**) | **`50.2%–59.9%`** (8-bit); **`71.8%–79.7%`** (BF16) — `0-ULP` SIMT vector MoE (`1–3` rows/expert) trades tensor padding for exact greedy parity |
-| `M=16` verify (`U = 28.2` 8-bit / `38.2` BF16; `6.30 GB` / `10.96 GB`) | `11.80 ms` (8-bit); `20.53 ms` (BF16) | `29.91 ms` (8-bit); `32.68 ms` (BF16) | `39.5%` (8-bit); **`62.8%`** (BF16) — sparse scattered `1–2`-token experts induce SLC cache-line amplification & SIMT dequant ALU overhead |
-| Wide-chain edits (`Code Rename`, `M > 16` Copy/SAM `~37.3 tok/step`) | Switches dense & hot MoE tiles (`m_e ≥ 9`) to `64.41 TFLOPS` `matmul2d` | 8-bit **`545.10`** cold / **`724.74 tok/s`** cached; BF16 **`428.44`** / **`572.23 tok/s`** | **`12.88×–14.72×`** `oMLX` — bounded by target KV/GDN state commit across `37+` accepted tokens/step |
-| Multi-stream `C=8..16` (`60 MiB/slot` FP32 GDN state + packed short prefill) | `0.94 GiB` (`C=16`) live FP32 GDN state R/W + `U(16) ≈ 38–55` experts/layer | `llm/C16` **`378.81`** (8-bit) / **`292.95 tok/s`** (BF16); `sf/C16` **`323.75`** / **`251.70 tok/s`** | Coalesced multi-slot GDN chains + packed `16`-slot MPP prefill (`4.85×–6.27×` `oMLX` 8-stream ceiling) |
-| Cold prefill `M=4096` (`7.5K / 29.3K / 127.5K`, `24.06 TFLOP/chunk`) | Compute-bound: **`373.5 ms`** @ `64.41 TFLOPS` (vs. `64.3–92.5 ms` UMA BW floor) | `1,080–1,188 ms/chunk` (`127.5K`: **`2,862.64 tok/s`** 8-bit / **`2,844.46 tok/s`** BF16) | **`31.4%–34.6%`** of raw dense MPP peak (`20.26–22.28 TFLOPS` achieved) — sequential 30-layer GDN recurrence + `15.11 TFLOPS` `simdgroup_matrix` QSA + software weight unpack |
+| Metric | MLX-8bit Limit | MLX-8bit Measured | 8-bit Squeeze | BF16+LL12 Limit | BF16+LL12 Measured | BF16 Squeeze |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `M=1` step latency, ms | 6.90 | **8.25** | **83.7%** | 10.32 | **12.05** | **85.7%** |
+| `M=2` step latency, ms | 7.55 | **8.87** | **85.1%** | 11.50 | **13.78** | **83.5%** |
+| `M=4` step latency, ms | 8.73 | **11.33** | 77.1% | 14.12 | **16.70** | **84.5%** |
+| `M=8` step latency, ms | 9.84 | **16.44** | 59.9% | 17.01 | **21.33** | **79.7%** |
+| `M=12` step latency, ms | 11.40 | **22.72** | 50.2% | 18.98 | **26.44** | **71.8%** |
+| `M=16` step latency, ms | 11.80 | **29.91** | 39.5% | 20.53 | **32.68** | **62.8%** |
+| `M=1` mandatory traffic, GB | 3.69 | 3.69 | — | 5.51 | 5.51 | — |
+| `M=16` mandatory traffic, GB | 6.30 | 6.30 | — | 10.96 | 10.96 | — |
+| `M=4096` cold prefill chunk, ms | 373.51 | **1,080.06** | **34.6%** | 373.51 | **1,187.50** | **31.4%** |
+| `M=4096` sustained compute, TFLOPS | 64.41 | **22.28** | **34.6%** | 64.41 | **20.26** | **31.4%** |
 
-## `MLX-8bit (Q8_G64)` vs. `NVFP4`: Precision Fidelity, Physical Limits & Squeeze Ratio
+## `MLX-8bit (Q8_G64)` vs. `NVFP4`: Precision, Physical Limits & Squeeze
 
 ![Flagship Quantized Roofline: Apple M5 Max (MLX-8bit) vs. RTX Spark GB10B (NVFP4)](docs/assets/roofline-q8-vs-nvfp4-en.svg)
 
-| Dimension | Apple M5 Max · `MLX-8bit (Q8_G64)` | NVIDIA Blackwell GB10B · `NVFP4` ([`superfast-blackwell`](https://github.com/doge-rgb/superfast-blackwell)) | Apple M5 Max · `Full BF16 + LL12` *(Lossless Reference)* |
-| :--- | :--- | :--- | :--- |
-| **Platform Role** | Best Apple-ecosystem practical quantized tier (`Apple10` lacks native `FP4`/`FP8` MMA) | Best Blackwell hardware-native low-bit tier (`sm_121a` native `FP4` Tensor Cores) | **100% lossless `0-bit` error** master BF16 tier (`32.2B` routed words verified) |
-| **Weight Quantization & Fidelity** | `8-bit` affine (`group=64`, **`8.50 bit/w`**, **`256` levels**) — **`16×` finer levels & strictly lower error than `NVFP4`** | `4-bit` `e2m1` float + per-16 `FP8 e4m3` scale (**`~4.50 bit/w`**, **`16` levels**) — higher accuracy than uniform INT4, lossier than 8-bit | Exact `BF16` (`~12.14 bit/w` entropy-coded `LL12` routed + `BF16` dense, **`0` bit error**) |
-| **KV Cache & State Precision** | Full **`BF16` KV** + `FP32` GDN state | Quantized **`INT8` KV** + `FP32` GDN state | Full **`BF16` KV** + `FP32` GDN state |
-| **Sustained Memory Bandwidth** | **`533.96 GB/s`** (`546.0 GB/s` peak, 512-bit LPDDR5X UMA — **`2.14×` Spark**) | **`250.0 GB/s`** (`273.0 GB/s` peak, 256-bit LPDDR5X) | **`533.96 GB/s`** (`546.0 GB/s` peak) |
-| **Bandwidth ÷ Weight-Bit Ceiling** | **`62.82 (GB/s)/bit`** (**`1.13×`** Spark `NVFP4`) | `55.56 (GB/s)/bit` (`1.00×`) | `43.98 (GB/s)/bit` (`0.79×` Spark `NVFP4`) |
-| **Matrix Compute Silicon** | `Apple10` Neural Accelerator `matmul2d`: **`64.41 TFLOPS` BF16 / `126.21 TOPS` INT8** (software unpack to `BF16`) | `sm_121a` Tensor Core `mma.block_scale`: **native hardware `FP4` MMA** (`0` software unpack) | `Apple10` `matmul2d` **`64.41 TFLOPS` BF16** (lossless `LL12 → BF16` decode) |
-| **Physical Limit Squeezed (`M=1..4` / `M=8..16`)** | **`83.7%–85.1%`** (`M=1..2`), `77.1%` (`M=4`), `59.9% → 39.5%` (`M=8..16`) | **`90.3%–94.1%`** flat across `M=1..16` (`91.7%` @ `M=1`, `94.0%` @ `M=16`) | **`83.5%–85.7%`** (`M=1..4`), **`79.7% → 62.8%`** (`M=8..16`) |
-| **End-to-End Winners** | **`llm/C1` `180.98`**, **`Story` `148.00`**, **`llm/C16` `378.81 tok/s`**, **`127.5K` re-ask `58.42 ms`** | **`Code Rename` `839.69 tok/s`**, **`llm/C4` `284.92 tok/s`**, **`127.5K` cold `3,390.35 tok/s`** | **`Story` `102.77 tok/s`** (matches 4-bit Spark with `0-bit` loss!), **`4.48×–14.72×` `oMLX`** |
+| Metric | M5 Max MLX-8bit | M5 Max Full BF16+LL12 | RTX Spark GB10B NVFP4 | M5 vs. Spark (8-bit / BF16) |
+| --- | ---: | ---: | ---: | ---: |
+| Effective weight width, bit/w | 8.50 | 12.14 | **4.50** | 1.89× / 2.70× *(bit ratio)* |
+| Quantization levels per group | **256** | **65,536** *(0-bit)* | 16 | **16.00×** / **4,096×** |
+| KV cache width, bit | **16** *(BF16)* | **16** *(BF16)* | 8 *(INT8)* | **2.00×** / **2.00×** |
+| Theoretical peak bandwidth, GB/s | **546.00** | **546.00** | 273.00 | **2.00×** / **2.00×** |
+| Sustained memory bandwidth, GB/s | **533.96** | **533.96** | 250.00 | **2.14×** / **2.14×** |
+| Bandwidth per weight-bit, (GB/s)/bit | **62.82** | 43.98 | 55.56 | **1.13×** / 0.79× |
+| `M=1` physical latency limit, ms | **6.90** | 10.32 | 11.95 | **1.73×** / **1.16×** |
+| `M=1` measured step latency, ms | **8.25** | 12.05 | 13.03 | **1.58×** / **1.08×** |
+| `M=1` physical limit squeezed | 83.7% | 85.7% | **91.7%** | — |
+| `M=4` measured step latency, ms | **11.33** | 16.70 | 16.17 | **1.43×** / 0.97× |
+| `M=4` physical limit squeezed | 77.1% | 84.5% | **93.9%** | — |
+| `M=8` measured step latency, ms | **16.44** | 21.33 | 18.61 | **1.13×** / 0.87× |
+| `M=8` physical limit squeezed | 59.9% | 79.7% | **93.9%** | — |
+| `M=16` measured step latency, ms | 29.91 | 32.68 | **21.58** | 0.72× / 0.66× |
+| `M=16` physical limit squeezed | 39.5% | 62.8% | **94.0%** | — |
 
-1. **Why `MLX-8bit` vs. `NVFP4` is the exact flagship quantized matchup — and how the precisions compare**: Blackwell `sm_121a` executes micro-scaled `NVFP4` (`e2m1` + `FP8` scale per 16 weights, `~4.50 bit/w`) directly in hardware Tensor Cores, whereas Apple M5 `Apple10` has no native `FP4` or `FP8` matrix ISA and standard uniform 4-bit integer MLX quantization incurs noticeably higher degradation on long-horizon code/reasoning than micro-scaled `NVFP4`. `MLX-8bit (Q8_G64)` (`8.50 bit/w`, `256` levels per 64 weights + unquantized `BF16` KV cache) is therefore M5's official high-speed sweet spot — delivering **`16×` finer weight quantization levels** and strictly higher numerical fidelity than `NVFP4` (`16` levels + `INT8` KV).
-2. **Physical limits (`62.8` vs. `55.6 (GB/s)/bit` in decode; native `FP4` Tensor Cores in wide-tile compute)**: Even though `MLX-8bit` reads `1.89×` more bits per weight than `NVFP4`, M5 Max's **`2.14×` wider sustained memory bandwidth** (`533.96` vs. `250.0 GB/s`) gives M5 a lower physical latency floor across `M = 1..8` (`6.90–9.84 ms` vs. Spark's `11.95–17.47 ms`), driving faster single-stream (`180.98` vs. `159.31 tok/s` `llm/C1`; `148.00` vs. `101.80 tok/s` `Story`) and `C=16` (`378.81` vs. `366.13 tok/s`) generation at twice the bit-precision. Once `M ≥ 10` or `M = 4096` (cold prefill), native `FP4` Tensor Core MMA eliminates software dequantization on GB10B, letting Spark hold `20.2–21.6 ms` at `M = 12..16` and reach `3,390.35 tok/s` on `127.5K` cold prefill vs. M5's compute/recurrence-bound `2,862.64 tok/s` (8-bit) and `2,844.46 tok/s` (BF16).
-3. **How much of the physical limit is squeezed out (`83.7%–85.7%` on M5 vs. `90.3%–94.1%` on Spark)**: At `M = 1..4`, `superfast` squeezes **`83.7%–85.1%`** (`MLX-8bit`) and **`83.5%–85.7%`** (`Full BF16 + LL12`) of M5 Max's `533.96 GB/s` sustained UMA ceiling — leaving only `~14%–16%` (`1.35–1.73 ms` across 40 layers, or `~34–43 µs/layer`) to mandatory inter-layer barrier synchronization, `FP32` GDN recurrent state traffic, and router/sampling reductions. At `M = 8..16`, `MLX-8bit` utilization tapers (`59.9% → 39.5%`) because `Apple10` has no native 8-bit float/affine MMA and `superfast` enforces `0-ULP` SIMT vector order across scattered `1–2`-token experts; in `M = 4096` cold prefill, M5 sustains **`20.26–22.28 TFLOPS`** (**`31.4%–34.6%`** of raw `64.41 TFLOPS` dense MPP peak), bounded by 30-layer time-sequential GDN state recurrence and software weight unpack.
+- **Precision**: M5 lacks native `FP4/FP8` MMA, making `MLX-8bit` vs. `NVFP4` each platform's flagship quantized tier (`16×` finer levels + `BF16` KV on `MLX-8bit`).
+- **`M ≤ 8`**: M5 leads in bandwidth/bit (**`62.82` vs. `55.56`**, `1.13×`), squeezing **`83.7%–85.7%`** to win single-stream and `C=16`.
+- **`M ≥ 10` / Cold Prefill**: Spark's native `FP4` Tensor Cores hold **`94.0%`** with zero unpack; M5 is bounded by software unpack and 30-layer sequential GDN recurrence.
 
 ## Quickstart & Reproducible Benchmarks
 
