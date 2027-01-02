@@ -1,0 +1,1118 @@
+{
+  "version": 1,
+  "started_utc": "2027-01-02T14:56:34.982668+00:00",
+  "tag": "m5-1227-1448",
+  "suite": "portable",
+  "smoke": false,
+  "context": [],
+  "strategy": "mtp",
+  "model": "qwen4-35b-local",
+  "base_url": "http://127.0.0.1:18080",
+  "plan_sha256": "f97eebd8a466fd06e7b3e5969dda5a238c4b963e83a9f83dc21017c1c73631ef",
+  "batches": {
+    "warmup": {
+      "requests": [
+        {
+          "output": {
+            "content": "Hey! 👋 What's up?",
+            "reasoning_content": ""
+          },
+          "output_sha256": "69e704bee936d552cd9daa5f5b16dce40c96c7bb3111eb6efc8ce7762468b37a",
+          "finish_reason": "length",
+          "prompt_tokens": 26,
+          "completion_tokens": 8,
+          "cached_tokens": 0,
+          "chunks": 5,
+          "ttft_s": 0.04173466702923179,
+          "e2e_s": 0.11369579203892499,
+          "decode_tps": 97.30404137572171,
+          "request_sha256": "a24a0aff39ae112a85541c0f783eadab008fa9764ac47a624212c68759263871",
+          "messages_sha256": "cdc872fb26d00229d4efb1cabef40cdfd1dfcf67c919169eab62cd550e5dac5f"
+        }
+      ],
+      "wall_s": 0.11378083296585828,
+      "wall_tps": 70.31061200264305,
+      "sum_decode_tps": 97.30404137572171,
+      "median_ttft_s": 0.04173466702923179,
+      "p95_ttft_s": 0.04173466702923179
+    },
+    "sf/story/1": {
+      "requests": [
+        {
+          "output": {
+            "content": "# The Keeper of Phrygia\n\nMaren Voss calibrated the last lens at 0300 local, her breath fogging the visor of her suit. Outside, the Martian dawn crept across the Phrygia Mendes plain—a slow, rust-colored bleed that never warmed anything.\n\nShe'd designed the lighthouse for drones. That was the official reason, the one she'd defended in budget reviews on Earth: automated supply ships navigating dust storms needed a fixed beacon visible from sixty kilometers out. No one had argued. Who would? It was a navigation aid, nothing more.\n\nBut Maren knew why she'd fought for the posting.\n\nHer brother Kael had died in the Utopia Planitia collapse three years ago—a habitat failure, a bureaucratic error, a sealed door that hadn't sealed in time. She'd been on Earth when it happened. She'd been arguing about load tolerances for a bridge that didn't need to exist, and she'd missed the call by forty minutes.\n\nThe lighthouse was her atonement. Forty meters of basalt composite and reinforced regolith sintering, topped with a beam that cut through dust storms visible from every colony in the northern hemisphere. She'd stamped the foundation coordinates into the",
+            "reasoning_content": ""
+          },
+          "output_sha256": "03e6d599b408c370c4be7ef7fe3870107d8edb34b355a565979f16dc6faf15fd",
+          "finish_reason": "length",
+          "prompt_tokens": 42,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 164,
+          "ttft_s": 0.05262795905582607,
+          "e2e_s": 2.9579920840915293,
+          "decode_tps": 87.7694730960696,
+          "request_sha256": "3f8df71eb66d837c4b1e12414921ca91a9b1e6eb0f87264b48fe0ad889c20e4b",
+          "messages_sha256": "59de4b9324d36d9033b07b8783618341168b4eac79822c35aa73c51c5d7e2e78"
+        }
+      ],
+      "wall_s": 2.9580912080127746,
+      "wall_tps": 86.54229433715773,
+      "sum_decode_tps": 87.7694730960696,
+      "median_ttft_s": 0.05262795905582607,
+      "p95_ttft_s": 0.05262795905582607
+    },
+    "sf/story/2": {
+      "requests": [
+        {
+          "output": {
+            "content": "# The Keeper of Phrygia\n\nMaren Voss calibrated the last lens at 0300 local, her breath fogging the visor of her suit. Outside, the Martian dawn crept across the Phrygia Mendes plain—a slow, rust-colored bleed that never warmed anything.\n\nShe'd designed the lighthouse for drones. That was the official reason, the one she'd defended in budget reviews on Earth: automated supply ships navigating dust storms needed a fixed beacon visible from sixty kilometers out. No one had argued. Who would? It was a navigation aid, nothing more.\n\nBut Maren knew why she'd fought for the posting.\n\nHer brother Kael had died in the Utopia Planitia collapse three years ago—a habitat failure, a bureaucratic error, a sealed door that hadn't sealed in time. She'd been on Earth when it happened. She'd been arguing about load tolerances for a bridge that didn't need to exist, and she'd missed the call by forty minutes.\n\nThe lighthouse was her atonement. Forty meters of basalt composite and reinforced regolith sintering, topped with a beam that cut through dust storms visible from every colony in the northern hemisphere. She'd stamped the foundation coordinates into the",
+            "reasoning_content": ""
+          },
+          "output_sha256": "03e6d599b408c370c4be7ef7fe3870107d8edb34b355a565979f16dc6faf15fd",
+          "finish_reason": "length",
+          "prompt_tokens": 42,
+          "completion_tokens": 256,
+          "cached_tokens": 42,
+          "chunks": 164,
+          "ttft_s": 0.0029569590697064996,
+          "e2e_s": 2.8049400839954615,
+          "decode_tps": 91.0077461940714,
+          "request_sha256": "3f8df71eb66d837c4b1e12414921ca91a9b1e6eb0f87264b48fe0ad889c20e4b",
+          "messages_sha256": "59de4b9324d36d9033b07b8783618341168b4eac79822c35aa73c51c5d7e2e78"
+        }
+      ],
+      "wall_s": 2.8050324169453233,
+      "wall_tps": 91.26454241793886,
+      "sum_decode_tps": 91.0077461940714,
+      "median_ttft_s": 0.0029569590697064996,
+      "p95_ttft_s": 0.0029569590697064996
+    },
+    "sf/story/3": {
+      "requests": [
+        {
+          "output": {
+            "content": "# The Keeper of Phrygia\n\nMaren Voss calibrated the last lens at 0300 local, her breath fogging the visor of her suit. Outside, the Martian dawn crept across the Phrygia Mendes plain—a slow, rust-colored bleed that never warmed anything.\n\nShe'd designed the lighthouse for drones. That was the official reason, the one she'd defended in budget reviews on Earth: automated supply ships navigating dust storms needed a fixed beacon visible from sixty kilometers out. No one had argued. Who would? It was a navigation aid, nothing more.\n\nBut Maren knew why she'd fought for the posting.\n\nHer brother Kael had died in the Utopia Planitia collapse three years ago—a habitat failure, a bureaucratic error, a sealed door that hadn't sealed in time. She'd been on Earth when it happened. She'd been arguing about load tolerances for a bridge that didn't need to exist, and she'd missed the call by forty minutes.\n\nThe lighthouse was her atonement. Forty meters of basalt composite and reinforced regolith sintering, topped with a beam that cut through dust storms visible from every colony in the northern hemisphere. She'd stamped the foundation coordinates into the",
+            "reasoning_content": ""
+          },
+          "output_sha256": "03e6d599b408c370c4be7ef7fe3870107d8edb34b355a565979f16dc6faf15fd",
+          "finish_reason": "length",
+          "prompt_tokens": 42,
+          "completion_tokens": 256,
+          "cached_tokens": 42,
+          "chunks": 164,
+          "ttft_s": 0.0030688330298289657,
+          "e2e_s": 2.809619624982588,
+          "decode_tps": 90.85959727264562,
+          "request_sha256": "3f8df71eb66d837c4b1e12414921ca91a9b1e6eb0f87264b48fe0ad889c20e4b",
+          "messages_sha256": "59de4b9324d36d9033b07b8783618341168b4eac79822c35aa73c51c5d7e2e78"
+        }
+      ],
+      "wall_s": 2.809715374954976,
+      "wall_tps": 91.11243162987718,
+      "sum_decode_tps": 90.85959727264562,
+      "median_ttft_s": 0.0030688330298289657,
+      "p95_ttft_s": 0.0030688330298289657
+    },
+    "sf/code/1": {
+      "requests": [
+        {
+          "output": {
+            "content": "```python\nimport csv\nimport json\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Record:\n    name: str\n    city: str\n    score: float\n    tags: list = field(default_factory=list)\n\n\nclass Loader:\n    \"\"\"Reads records from CSV or JSON lines and keeps simple statistics.\"\"\"\n\n    def __init__(self, path, delimiter=\",\"):\n        self.path = path\n        self.delimiter = delimiter\n        self.records = []\n        self.errors = 0\n\n    def parse_record(self, row):\n        if len(row) < 3:\n            self.errors += 1\n            return None\n        name, city, score = row[0].strip(), row[1].strip(), row[2].strip()\n        try:\n            value = float(score)\n        except ValueError:\n            self.errors += 1\n            return None\n        tags = [t.strip() for t in row[3:] if t.strip()]\n        return Record(name=name, city=city, score=value, tags=tags)\n\n    def load_csv(self):\n        with open(self.path, newline=\"\") as f:\n            for row in csv.reader(f, delimiter=self.delimiter):\n                rec = self.parse_record(row)\n                if rec is not None:\n                    self.records.append(rec)\n        return self.records\n\n    def load_jsonl(self):\n        with open(self.path) as f:\n            for line in f:\n                obj = json.loads(line)\n                row = [obj.get(\"name\", \"\"), obj.get(\"city\", \"\"), str(obj.get(\"score\", \"\"))]\n                row += obj.get(\"tags\", [])\n                rec = self.parse_record(row)\n                if rec is not None:\n                    self.records.append(rec)\n        return self.records\n\n    def by_city(self):\n        groups = {}\n        for rec in self.records:\n            groups.setdefault(rec.city, []).append(rec)\n        return groups\n\n    def average(self, city=None):\n        values = [r.score for r in self.records if city is None or r.city == city]\n        return sum(values) / len(values) if values else 0.0\n\n    def top(self, n=3):\n        return sorted(self.records, key=lambda r: r.score, reverse=True)[:n]\n\n\nif __name__ == \"__main__\":\n    loader = Loader(\"people.csv\")\n    loader.load_csv()\n    print(len(loader.records), \"records,\", loader.errors, \"errors\")\n    for city, recs in loader.by_city().items():\n        print(city, round(loader.average(city), 2), [r.name for r in recs])\n    print(\"top:\", [r.name for r in loader.top()])\n```",
+            "reasoning_content": ""
+          },
+          "output_sha256": "f8e0ec076eee49587efd5e8d7bcdd5991992a2083ab96a55050c3d12ed60f674",
+          "finish_reason": "stop",
+          "prompt_tokens": 659,
+          "completion_tokens": 597,
+          "cached_tokens": 0,
+          "chunks": 20,
+          "ttft_s": 0.2746547079877928,
+          "e2e_s": 1.376160208019428,
+          "decode_tps": 541.0945500026467,
+          "request_sha256": "099b0671b0b0d1ffbb372ff666d86dfbd588ac7f9974da8538c4d8fdc56f2483",
+          "messages_sha256": "a0fcffff8259c87414e9dcc7f3c6209b66adacc6a6bf50c880c32b36647cc75b"
+        }
+      ],
+      "wall_s": 1.3762609160039574,
+      "wall_tps": 433.7840252947235,
+      "sum_decode_tps": 541.0945500026467,
+      "median_ttft_s": 0.2746547079877928,
+      "p95_ttft_s": 0.2746547079877928
+    },
+    "sf/code/2": {
+      "requests": [
+        {
+          "output": {
+            "content": "```python\nimport csv\nimport json\nfrom dataclasses import dataclass, field\n\n\n@dataclass\nclass Record:\n    name: str\n    city: str\n    score: float\n    tags: list = field(default_factory=list)\n\n\nclass Loader:\n    \"\"\"Reads records from CSV or JSON lines and keeps simple statistics.\"\"\"\n\n    def __init__(self, path, delimiter=\",\"):\n        self.path = path\n        self.delimiter = delimiter\n        self.records = []\n        self.errors = 0\n\n    def parse_record(self, row):\n        if len(row) < 3:\n            self.errors += 1\n            return None\n        name, city, score = row[0].strip(), row[1].strip(), row[2].strip()\n        try:\n            value = float(score)\n        except ValueError:\n            self.errors += 1\n            return None\n        tags = [t.strip() for t in row[3:] if t.strip()]\n        return Record(name=name, city=city, score=value, tags=tags)\n\n    def load_csv(self):\n        with open(self.path, newline=\"\") as f:\n            for row in csv.reader(f, delimiter=self.delimiter):\n                rec = self.parse_record(row)\n                if rec is not None:\n                    self.records.append(rec)\n        return self.records\n\n    def load_jsonl(self):\n        with open(self.path) as f:\n            for line in f:\n                obj = json.loads(line)\n                row = [obj.get(\"name\", \"\"), obj.get(\"city\", \"\"), str(obj.get(\"score\", \"\"))]\n                row += obj.get(\"tags\", [])\n                rec = self.parse_record(row)\n                if rec is not None:\n                    self.records.append(rec)\n        return self.records\n\n    def by_city(self):\n        groups = {}\n        for rec in self.records:\n            groups.setdefault(rec.city, []).append(rec)\n        return groups\n\n    def average(self, city=None):\n        values = [r.score for r in self.records if city is None or r.city == city]\n        return sum(values) / len(values) if values else 0.0\n\n    def top(self, n=3):\n        return sorted(self.records, key=lambda r: r.score, reverse=True)[:n]\n\n\nif __name__ == \"__main__\":\n    loader = Loader(\"people.csv\")\n    loader.load_csv()\n    print(len(loader.records), \"records,\", loader.errors, \"errors\")\n    for city, recs in loader.by_city().items():\n        print(city, round(loader.average(city), 2), [r.name for r in recs])\n    print(\"top:\", [r.name for r in loader.top()])\n```",
+            "reasoning_content": ""
+          },
+          "output_sha256": "f8e0ec076eee49587efd5e8d7bcdd5991992a2083ab96a55050c3d12ed60f674",
+          "finish_reason": "stop",
+          "prompt_tokens": 659,
+          "completion_tokens": 597,
+          "cached_tokens": 659,
+          "chunks": 20,
+          "ttft_s": 0.002644499996677041,
+          "e2e_s": 1.0929677919484675,
+          "decode_tps": 546.641025617768,
+          "request_sha256": "099b0671b0b0d1ffbb372ff666d86dfbd588ac7f9974da8538c4d8fdc56f2483",
+          "messages_sha256": "a0fcffff8259c87414e9dcc7f3c6209b66adacc6a6bf50c880c32b36647cc75b"
+        }
+      ],
+      "wall_s": 1.0930708328960463,
+      "wall_tps": 546.1677157904516,
+      "sum_decode_tps": 546.641025617768,
+      "median_ttft_s": 0.002644499996677041,
+      "p95_ttft_s": 0.002644499996677041
+    },
+    "llm/C1": {
+      "requests": [
+        {
+          "output": {
+            "content": "# TCP 三次握手与四次挥手 详解\n\n---\n\n## 一、前置知识：TCP 报文头中的关键字段\n\n在讲解过程之前，先了解几个关键字段：\n\n| 字段 | 说明 |\n|------|------|\n| **SYN** | 同步标志位，用于建立连接时同步序列号 |\n| **ACK** | 确认标志位，表示确认号字段有效 |\n| **FIN** | 结束标志位，用于关闭连接 |\n| **seq** | 序列号（Sequence Number），标识发送数据的起始位置 |\n| **ack** | 确认号（Acknowledgment Number），期望收到对方的下一个字节 |\n\n> 📌 **核心概念**：`ack = seq + 1`（当 SYN/FIN 各占一个序号时）\n\n---\n\n## 二、三次握手（Three-Way Handshake）—— 建立连接\n\n### 🎯 目的\n客户端和服务器双方确认彼此的 **发送能力** 和 **接收能力** 都正常，并同步初始序列号（ISN）。\n\n### 图示\n\n```\n    客户端 (Client)                          服务端 (Server)\n    ┌──────────┐                           ┌──────────┐\n    │  CLOSED   │                           │  LISTEN   │\n    │           │                           │  (监听中)  │\n    └─────┬─────┘                           └─────┬─────┘\n          │                                       │\n          │   ① SYN=1, seq=x                      │\n          │ ─────────────────────────────────────► │\n          │                                       │\n          │              ② SYN=1, ACK=1           │\n          │              seq=y, ack=x+1           │\n          │ ◄───────────────────────────────────── │\n          │                                       │\n",
+            "reasoning_content": ""
+          },
+          "output_sha256": "343f88ae27bc8a3decca5fa3edf0e4416319d1f46b7d497dcc23e6cc77f1b71c",
+          "finish_reason": "length",
+          "prompt_tokens": 36,
+          "completion_tokens": 400,
+          "cached_tokens": 0,
+          "chunks": 216,
+          "ttft_s": 0.054211416048929095,
+          "e2e_s": 4.052624916075729,
+          "decode_tps": 99.79023207726847,
+          "request_sha256": "8fe2d364bc95c7935ba7d5e00e99e9da87ac6079333cf1769cd33f18c77bf90c",
+          "messages_sha256": "8beac253579a9e3806071d895f31e1e2e90b3810ef8cbc18c799d716e6df3b9b"
+        }
+      ],
+      "wall_s": 4.052727499976754,
+      "wall_tps": 98.69896261278221,
+      "sum_decode_tps": 99.79023207726847,
+      "median_ttft_s": 0.054211416048929095,
+      "p95_ttft_s": 0.054211416048929095
+    },
+    "llm/C2": {
+      "requests": [
+        {
+          "output": {
+            "content": "# TCP 三次握手与四次挥手 详解\n\n---\n\n## 一、前置知识：TCP 报文头中的关键字段\n\n在讲解过程之前，先了解几个关键字段：\n\n| 字段 | 说明 |\n|------|------|\n| **SYN** | 同步标志位，用于建立连接时同步序列号 |\n| **ACK** | 确认标志位，表示确认号字段有效 |\n| **FIN** | 结束标志位，用于关闭连接 |\n| **seq** | 序列号（Sequence Number），标识发送数据的起始位置 |\n| **ack** | 确认号（Acknowledgment Number），期望收到对方下一个字节的序号 |\n\n> **核心公式**：`ack = 收到的 seq + 1`（SYN/FIN 各消耗一个序号）\n\n---\n\n## 二、三次握手（建立连接）\n\n### 2.1 背景\n\nTCP 是全双工协议，通信双方都需要确认：\n1. ✅ 自己能发、对方能收\n2. ✅ 自己能收、对方能发\n3. ✅ 双方都确认了对方的初始序列号（ISN）\n\n### 2.2 状态变化图\n\n```\n    客户端 (Client)                          服务端 (Server)\n    ───────────────                          ───────────────\n         CLOSED                                  LISTEN\n            │                                        │\n            │  ── ① SYN, seq=x ──────────────────►  │\n            │     SYN_SENT                           │\n            │                                        │\n            │  ◄──── ② SYN+ACK, seq=y, ack=x+1 ──  │\n            │          SYN_RCVD                      │\n            │                                        │\n            │  ── ③ ACK, seq=x+1, ack=y+1 ──────►  │\n",
+            "reasoning_content": ""
+          },
+          "output_sha256": "140dcff1adb723b5ac3ab44637885e627afea6fba61b857d94e80b12ccb0f8f5",
+          "finish_reason": "length",
+          "prompt_tokens": 36,
+          "completion_tokens": 400,
+          "cached_tokens": 36,
+          "chunks": 213,
+          "ttft_s": 0.0029646670445799828,
+          "e2e_s": 5.672359292046167,
+          "decode_tps": 70.37825638452478,
+          "request_sha256": "8fe2d364bc95c7935ba7d5e00e99e9da87ac6079333cf1769cd33f18c77bf90c",
+          "messages_sha256": "8beac253579a9e3806071d895f31e1e2e90b3810ef8cbc18c799d716e6df3b9b"
+        },
+        {
+          "output": {
+            "content": "# Python 异步编程全面指南：深入理解 asyncio\n\n## 引言\n\n在现代 Web 应用、微服务架构和数据驱动系统中，**并发**和**I/O 密集型任务**的处理能力变得至关重要。Python 作为一门以简洁著称的语言，其异步编程模型 `asyncio` 自 2015 年正式进入标准库以来，已经发展成为处理高并发场景的核心工具。\n\n本文将带你从底层原理到实战应用，全面掌握 Python 异步编程。\n\n---\n\n## 目录\n\n1. [同步 vs 异步：为什么需要异步？](#1-同步-vs-异步)\n2. [asyncio 核心概念](#2-asyncio-核心概念)\n3. [协程（Coroutine）基础](#3-协程基础)\n4. [事件循环（Event Loop）](#4-事件循环)\n5. [Task 与并发调度](#5-task-与并发调度)\n6. [await 与 gather 模式](#6-await-与-gather)\n7. [异步上下文管理器与迭代器](#7-异步上下文管理器与迭代器)\n8. [异步生成器](#8-异步生成器)\n9. [Future 对象](#9-future-对象)\n10. [超时控制与取消](#10-超时控制与取消)\n11. [队列与同步原语](#11-队列与同步原语)\n12. [子进程与线程集成](#12-子进程与线程集成)\n13. [实战项目：异步爬虫](#13-实战项目)\n14. [常见陷阱与最佳实践](#14-常见陷阱与最佳实践)\n15. [性能对比与总结](#15-性能对比)\n\n---\n\n## 1. 同步 vs ",
+            "reasoning_content": ""
+          },
+          "output_sha256": "8476b0e74c9a1a981c244d9a5e4c9c33dc153480619cc2da7ea8a868ed66b463",
+          "finish_reason": "length",
+          "prompt_tokens": 43,
+          "completion_tokens": 400,
+          "cached_tokens": 0,
+          "chunks": 218,
+          "ttft_s": 0.05848183296620846,
+          "e2e_s": 5.770435791928321,
+          "decode_tps": 69.85386651938114,
+          "request_sha256": "dde210bbd544a1712e6f78e8c0b71fcc2fffb6f76146c267d9fc78d30231bb5a",
+          "messages_sha256": "60c56b0140f9f96a9885121390bb0f83d753c28408cdaeab2673c44473076050"
+        }
+      ],
+      "wall_s": 5.770534083014354,
+      "wall_tps": 138.6353478709728,
+      "sum_decode_tps": 140.23212290390592,
+      "median_ttft_s": 0.03072325000539422,
+      "p95_ttft_s": 0.05848183296620846
+    },
+    "llm/C4": {
+      "requests": [
+        {
+          "output": {
+            "content": "# TCP 三次握手与四次挥手 详解\n\n---\n\n## 一、前置知识：TCP 报文头中的关键标志位\n\n| 标志位 | 含义 |\n|--------|------|\n| **SYN** | Synchronize Sequence Numbers，同步序列号，用于**建立连接** |\n| **ACK** | Acknowledgment，确认号有效，表示 ACK 字段有价值 |\n| **FIN** | Finish，表示发送方**发送完毕**，要关闭连接 |\n| **seq** | 序列号（Sequence Number），本报文段所发数据的第一个字节编号 |\n| **ack** | 确认号（Acknowledgment Number），期望收到对方下一个字节的编号 |\n\n> 📌 **核心概念**：\n> - **ISN（Initial Sequence Number）**：初始序列号，由通信双方各自随机生成，用于标识数据流的起始位置。\n> - **seq = x** 表示\"我发的数据从第 x 号开始\"。\n> - **ack = y** 表示\"我已经收到了 y 之前的所有数据，期望你发第 y 号\"。\n> - **ack = 收到的 seq + 1**（确认号 = 对方序列号 + 1）。\n\n---\n\n## 二、TCP 三次握手（建立连接）\n\n### 2.1 背景\n\nTCP 是**全双工**的，意味着双方**都能发送和接收**数据。因此，连接建立时需要**双方各自确认**：\n1. 自己的发送能力没问题 ✅\n2. 自己的接收能力没问题 ✅\n3. 对方的发送和接收能力都没问题 ✅\n\n### 2.2 状态变化图\n\n```\n    CLIENT（客户端）                          SERVER（服务端）\n    ──────────────                          ──────────────\n         CLOSED                                LISTEN\n            │                                    │\n            │",
+            "reasoning_content": ""
+          },
+          "output_sha256": "439b29f5ba6b8e08bdb73700ebaa022977a23d7b4f27d930e7024bfe9acd8a71",
+          "finish_reason": "length",
+          "prompt_tokens": 36,
+          "completion_tokens": 400,
+          "cached_tokens": 36,
+          "chunks": 390,
+          "ttft_s": 0.005234415992163122,
+          "e2e_s": 9.21009716601111,
+          "decode_tps": 43.3467559467255,
+          "request_sha256": "8fe2d364bc95c7935ba7d5e00e99e9da87ac6079333cf1769cd33f18c77bf90c",
+          "messages_sha256": "8beac253579a9e3806071d895f31e1e2e90b3810ef8cbc18c799d716e6df3b9b"
+        },
+        {
+          "output": {
+            "content": "# Python 异步编程全面指南：深入理解 asyncio\n\n## 引言\n\n在并发编程的世界里，Python 的 `asyncio` 模块已经成为处理高并发 I/O 密集型任务的核心工具。从 Web 服务器到网络爬虫，从微服务到实时数据处理，异步编程无处不在。本文将带你从零基础到深入理解 asyncio 的每一个核心概念，配合大量代码示例，帮助你真正掌握这门强大的编程范式。\n\n## 什么是异步编程\n\n### 同步 vs 异步\n\n在理解异步之前，让我们先看一个生活中的比喻。假设你去餐厅吃饭：\n\n**同步模式**就像一位服务员从你进门开始，全程跟着你——点菜后站在厨房门口等菜做好，端菜后站在你旁边看你吃完，结账后站在门口等你离开，然后才能去接待下一位客人。\n\n**异步模式**则像一位聪明的服务员——点完菜后把订单交给厨房，转身去接待其他客人；菜好了再回来通知你，你吃完后她去结账，同时还能招呼新来的客人。\n\n映射到代码中：\n\n```python\nimport time\n\n# ============ 同步方式 ============\ndef make_coffee_sync(name):\n    print(f\"开始为 {name} 煮咖啡...\")\n    time.sleep(3)  # 阻塞等待，什么都做不了\n    print(f\"{name} 的咖啡煮好了！\")\n    return f\"{name}的咖啡\"\n\ndef make_toast_sync(name):\n    print(f\"开始为 {name} 烤面包...\")\n    time.sleep(2)  # 阻塞等待\n    print(f\"{name} 的面包烤好了！\")\n    return f\"{name}的面包\"\n\nstart = time.time()\ncoffee = make_coffee_sync(\"小明\")\ntoast = make_toast_sync(\"小红\")\nprint(f\"总耗时: {time.time() - start:.1f",
+            "reasoning_content": ""
+          },
+          "output_sha256": "74862d5155751b286118f39a408e8d6aa7ecf72d05b3a90aafb15982664f930e",
+          "finish_reason": "length",
+          "prompt_tokens": 43,
+          "completion_tokens": 400,
+          "cached_tokens": 43,
+          "chunks": 385,
+          "ttft_s": 0.0031296670204028487,
+          "e2e_s": 9.10647679201793,
+          "decode_tps": 43.83021421810692,
+          "request_sha256": "dde210bbd544a1712e6f78e8c0b71fcc2fffb6f76146c267d9fc78d30231bb5a",
+          "messages_sha256": "60c56b0140f9f96a9885121390bb0f83d753c28408cdaeab2673c44473076050"
+        },
+        {
+          "output": {
+            "content": "# B+ 树索引详解\n\n## 一、什么是 B+ 树\n\nB+ 树（B+ Tree）是一种**平衡多路搜索树**，是大多数关系型数据库（MySQL InnoDB、PostgreSQL 等）的默认索引结构。\n\n---\n\n## 二、B+ 树的结构\n\n### 整体结构图\n\n```\n                        ┌─────────────────────────┐\n                        │      根节点 (Root)        │\n                        │  [10 | 30 | 50]          │\n                        └──┬────────┬────────┬─────┘\n                           │        │        │\n              ┌────────────┘        │        └────────────┐\n              ▼                     ▼                     ▼\n   ┌──────────────────┐ ┌──────────────────┐ ┌──────────────────┐\n   │   内部节点 (Branch)│ │   内部节点 (Branch)│ │   内部节点 (Branch)│\n   │ [3|5|7|9]        │ │ [15|20|25]       │ │ [35|40|45]       │\n   └─┬──┬──┬──┬───────┘ └──┬───┬───┬───────┘ └──┬───┬───┬───────┘\n     │  │  │  │             │   │   │             │   │   │\n     ▼  ▼  ▼  ▼             ▼   ▼   ▼             ▼   ▼   ▼\n   ┌───┐┌───┐┌───┐┌───┐  ┌───┐┌───┐┌───┐",
+            "reasoning_content": ""
+          },
+          "output_sha256": "dddad9ed8098e0dfca258837d9c443a7ffcd98ccd094b879c043efce75501681",
+          "finish_reason": "length",
+          "prompt_tokens": 39,
+          "completion_tokens": 400,
+          "cached_tokens": 0,
+          "chunks": 315,
+          "ttft_s": 0.06269825005438179,
+          "e2e_s": 8.009099834016524,
+          "decode_tps": 50.21152443415463,
+          "request_sha256": "b65d14eea19873d2370b4bc5908e01a494f93a1cb286b49011d2c1d02b6c4bcf",
+          "messages_sha256": "4b11e8a4b53b8831953dcab55777f4cb3525408f90ded62a4e5c4927fdd23d62"
+        },
+        {
+          "output": {
+            "content": "# Python LRU 缓存实现（详细注释版）\n\n## 一、完整代码\n\n```python\nfrom collections import OrderedDict\nfrom typing import Optional, Any\n\n\nclass LRUCache:\n    \"\"\"\n    LRU (Least Recently Used) 缓存\n    ─────────────────────────────\n    当缓存满时，淘汰 **最久未被访问** 的数据。\n    所有核心操作（get / put）均为 O(1) 时间复杂度。\n    \"\"\"\n\n    def __init__(self, capacity: int):\n        \"\"\"\n        初始化 LRU 缓存。\n\n        参数:\n            capacity: 缓存最大容量（必须 > 0）\n        \"\"\"\n        if capacity <= 0:\n            raise ValueError(\"capacity 必须为正整数\")\n\n        self._capacity = capacity\n        # OrderedDict 内部维护一个 **双向链表** + **哈希表**\n        #   - 哈希表 → O(1) 查找\n        #   - 双向链表 → O(1) 调整顺序 / 删除节点\n        self._cache: OrderedDict = OrderedDict()\n\n    # ──────────────────────────────────────\n    #  核心方法\n    # ──────────────────────────────────────\n\n    def get(self, key: Any) -> Optional[Any]:\n        \"\"\"\n        读取缓存。\n\n        流程:\n            1. key 不存在 → 返回 None\n            2. key 存在   → 将该 key 移到链表尾部（标记为\"最近使用\"）→ 返回值\n\n        时间复杂度: O(1)\n        \"\"\"\n        if key not in self._cache:\n            return None\n\n        # move_to_end(key) 把该节点移到链表尾部\n        # 链表头部 = 最久未使用，链表尾部 = 最近使用\n        self._cache",
+            "reasoning_content": ""
+          },
+          "output_sha256": "31d51cb6c51534ecaf3fd6287c5aa89d29d5c22e3f74d206813adc3cfde1b44e",
+          "finish_reason": "length",
+          "prompt_tokens": 42,
+          "completion_tokens": 400,
+          "cached_tokens": 0,
+          "chunks": 391,
+          "ttft_s": 0.12673983396962285,
+          "e2e_s": 9.21016837505158,
+          "decode_tps": 43.92626880530346,
+          "request_sha256": "418bcb2d08da939cd010820e926224664559ecbf025bad065643124351db0e71",
+          "messages_sha256": "38f36f2b8020217253b8116c7e1f4108d9d5e14cdf44829d2138de7fb207a108"
+        }
+      ],
+      "wall_s": 9.210368125000969,
+      "wall_tps": 173.7172693083678,
+      "sum_decode_tps": 181.31476340429052,
+      "median_ttft_s": 0.033966333023272455,
+      "p95_ttft_s": 0.12673983396962285
+    },
+    "llm/C8": {
+      "requests": [
+        {
+          "output": {
+            "content": "# TCP 三次握手与四次挥手 详解\n\n---\n\n## 一、前置知识：TCP 报文段关键字段\n\n在讲解过程之前，先了解几个关键字段：\n\n| 字段 | 说明 |\n|------|------|\n| **SYN** | 同步标志位，用于建立连接，`SYN=1` 表示这是一个连接请求/接受报文 |\n| **ACK** | 确认标志位，`ACK=1` 表示确认号字段有效 |\n| **seq** | 序列号（Sequence Number），标识发送数据的起始位置 |\n| **ack** | 确认号（Acknowledgment Number），期望收到对方的下一个字节序号 |\n| **FIN** | 终止标志位，用于释放连接，`FIN=1` 表示发送方不再发送数据 |\n\n> **初始序列号（ISN, Initial Sequence Number）**：连接建立时双方各自随机生成一个初始序列号，用于后续数据的排序和去重。\n\n---\n\n## 二、三次握手（Three-Way Handshake）—— 建立连接\n\n### 2.1 为什么是\"三次\"而不是两次或四次？\n\n> **核心目的**：双方都要确认自己的 **发送能力** 和 **接收能力** 正常，并且同步双方的初始序列号。\n\n- **两次不行**：服务端能确认自己能发能收，但客户端无法确认服务端是否收到了自己的请求（客户端的发送能力无法被确认）。\n- **四次多余**：第三次握手时客户端的 ACK 已经可以携带 SYN，没必要再单独发一次。\n\n### 2.2 状态变化全景图\n\n```\n    客户端 (Client)                          服务端 (Server)\n    ──────────────                          ──────────────\n         CLOSED                                LISTEN\n            │                                    │\n            │  ① SYN=1, seq=x                    │",
+            "reasoning_content": ""
+          },
+          "output_sha256": "4dea84298756d5d363ac53c9c37f5f3816013a3c9903fafcf87de31f0906fd0b",
+          "finish_reason": "length",
+          "prompt_tokens": 36,
+          "completion_tokens": 400,
+          "cached_tokens": 36,
+          "chunks": 386,
+          "ttft_s": 0.007291750051081181,
+          "e2e_s": 14.03701562504284,
+          "decode_tps": 28.43970232817658,
+          "request_sha256": "8fe2d364bc95c7935ba7d5e00e99e9da87ac6079333cf1769cd33f18c77bf90c",
+          "messages_sha256": "8beac253579a9e3806071d895f31e1e2e90b3810ef8cbc18c799d716e6df3b9b"
+        },
+        {
+          "output": {
+            "content": "# Python 异步编程全面指南：深入理解 asyncio\n\n## 引言\n\n在现代软件开发中，**并发编程**已经成为处理高负载 I/O 密集型任务的核心手段。无论是 Web 服务器、网络爬虫、实时数据处理，还是微服务架构，异步编程都扮演着至关重要的角色。Python 通过 `asyncio` 模块提供了一套完整的异步 I/O 框架，让开发者能够在单线程中高效地处理成千上万个并发任务。\n\n本文将带你从零基础到进阶，全面掌握 Python 异步编程的精髓。\n\n---\n\n## 目录\n\n1. [同步 vs 异步：为什么需要异步编程](#1-同步-vs-异步为什么需要异步编程)\n2. [asyncio 基础概念](#2-asyncio-基础概念)\n3. [协程（Coroutine）详解](#3-协程coroutine详解)\n4. [事件循环（Event Loop）](#4-事件循环event-loop)\n5. [Task 与并发调度](#5-task-与并发调度)\n6. [await 与并发执行](#6-await-与并发执行)\n7. [异步上下文管理器与异步迭代器](#7-异步上下文管理器与异步迭代器)\n8. [Future 对象](#8-future-对象)\n9. [gather、wait、as_completed 等并发工具](#9-gatherwaitas_completed-等并发工具)\n10. [超时控制与取消](#10-超时控制与取消)\n11. [信号处理](#11-信号处理)\n12. [队列（Queue）与生产者-消费者模式](#12-队列queue与生产者-消费者模式)\n13. [锁、信号量与其他同步原语](#13-锁信号量与其他同步原语)\n14. [流式 TCP 编程](#1",
+            "reasoning_content": ""
+          },
+          "output_sha256": "eea9cee15d3bb310e16deb09ce6ca86f79ade04df6495ef23779445d9af09865",
+          "finish_reason": "length",
+          "prompt_tokens": 43,
+          "completion_tokens": 400,
+          "cached_tokens": 43,
+          "chunks": 397,
+          "ttft_s": 0.00298400002066046,
+          "e2e_s": 14.217561041936278,
+          "decode_tps": 28.069829857598858,
+          "request_sha256": "dde210bbd544a1712e6f78e8c0b71fcc2fffb6f76146c267d9fc78d30231bb5a",
+          "messages_sha256": "60c56b0140f9f96a9885121390bb0f83d753c28408cdaeab2673c44473076050"
+        },
+        {
+          "output": {
+            "content": "# B+ 树索引结构详解\n\n## 一、为什么需要索引？\n\n想象一本 1000 页的书，没有目录时找某个知识点需要**逐页翻阅**（全表扫描）。索引就像目录，让我们能快速定位。\n\n```\n无索引：O(N) 全表扫描 → 100万行可能要扫描100万次\n有索引：O(log N) 树查找 → 100万行只需约20次磁盘I/O\n```\n\n---\n\n## 二、B+ 树的结构\n\n### 2.1 整体结构图\n\n```\n                        ┌─────────────────────┐\n                        │    根节点 (Root)      │\n                        │  [17 | 35 | 58]      │\n                        └──┬───────┬───────┬───┘\n                           │       │       │\n              ┌────────────┘       │       └────────────┐\n              ▼                    ▼                    ▼\n    ┌──────────────┐    ┌──────────────┐    ┌──────────────┐\n    │  内部节点      │    │  内部节点      │    │  内部节点      │\n    │ [5|8|12|17]  │    │[22|28|30|35] │    │[45|50|58|70] │\n    └─┬──┬──┬──┬──┘    └─┬──┬──┬──┬──┘    └─┬──┬──┬──┬──┘\n      │  │  │  │          │  │  │  │          │  │  │",
+            "reasoning_content": ""
+          },
+          "output_sha256": "7688b39a969e591d15945a999cf077d4333dba56e6db0dd1578e5797ba76bcfe",
+          "finish_reason": "length",
+          "prompt_tokens": 39,
+          "completion_tokens": 400,
+          "cached_tokens": 39,
+          "chunks": 327,
+          "ttft_s": 0.009331582929007709,
+          "e2e_s": 12.606525999959558,
+          "decode_tps": 31.673771689436958,
+          "request_sha256": "b65d14eea19873d2370b4bc5908e01a494f93a1cb286b49011d2c1d02b6c4bcf",
+          "messages_sha256": "4b11e8a4b53b8831953dcab55777f4cb3525408f90ded62a4e5c4927fdd23d62"
+        },
+        {
+          "output": {
+            "content": "# Python LRU 缓存实现（详细注释版）\n\n## 一、完整代码\n\n```python\n\"\"\"\nLRU (Least Recently Used) 缓存实现\n====================================\n核心思想：当缓存满时，淘汰最久未被访问的数据。\n\n设计目标：\n    - get(key)  → O(1)\n    - put(key, value) → O(1)\n\n数据结构选择：\n    - 哈希表 (dict)：提供 O(1) 的键值查找\n    - 双向链表 (Doubly Linked List)：维护访问顺序，O(1) 移动/删除节点\n\"\"\"\n\n\n# ============================================================\n# 第一部分：双向链表节点\n# ============================================================\nclass Node:\n    \"\"\"\n    双向链表节点。\n    \n    每个节点存储：\n        - key:   缓存的键\n        - value: 缓存的值\n        - prev:  指向前一个节点的指针（更旧）\n        - next:  指向后一个节点的指针（更新）\n    \n    链表约定：\n        head ← [最近使用] ... [最久未用] → tail\n    \n    为什么用双向链表？\n        - 单向链表删除节点需要找前驱 → O(n)\n        - 双向链表通过 prev 指针直接定位前驱 → O(1)\n    \"\"\"\n\n    def __init__(self, key=None, value=None):\n        self.key = key        # 缓存的键\n        self.value = value    # 缓存的值\n        self.prev = None      # 前驱节点指针\n        self.next = None      # 后继节点指针\n\n\n# ============================================================\n# 第二部分：LRU 缓存主体\n# ============================================================\nclass LRUCache:\n    \"\"\"\n    LRU 缓存 —— 使用哈希表 + 双向链表实现。\n",
+            "reasoning_content": ""
+          },
+          "output_sha256": "7ea640054ee3388d8e428826cea1fd71ed2fc783a4976719b234d25630fcf3bd",
+          "finish_reason": "length",
+          "prompt_tokens": 42,
+          "completion_tokens": 400,
+          "cached_tokens": 42,
+          "chunks": 386,
+          "ttft_s": 0.005171374999918044,
+          "e2e_s": 14.01581920904573,
+          "decode_tps": 28.478424542208717,
+          "request_sha256": "418bcb2d08da939cd010820e926224664559ecbf025bad065643124351db0e71",
+          "messages_sha256": "38f36f2b8020217253b8116c7e1f4108d9d5e14cdf44829d2138de7fb207a108"
+        },
+        {
+          "output": {
+            "content": "# Git 的 Rebase 与 Merge 详解\n\n## 一、先理解基本场景\n\n假设我们有如下提交历史：\n\n```\n初始状态：\nmain:    A → B → C\n                  \\\nfeature:           D → E\n```\n\n- `main` 分支在 `C`\n- `feature` 分支从 `C` 分出来，有 `D`、`E` 两个提交\n- 现在想把 `feature` 合并到 `main`\n\n---\n\n## 二、Merge（合并）\n\n### 操作\n```bash\ngit checkout main\ngit merge feature\n```\n\n### 结果\n```\nmain:    A → B → C ──────→ F (merge commit)\n                  \\       /\nfeature:           D → E ┘\n```\n\n### 特点\n- ✅ **保留完整的分支历史**（能看出曾经有分支）\n- ✅ **不修改已有提交**（安全）\n- ❌ 会产生一个**额外的合并提交（merge commit）**\n- ❌ 提交历史变得**复杂、混乱**（尤其是频繁合并时）\n\n---\n\n## 三、Rebase（变基）\n\n### 操作\n```bash\ngit checkout feature\ngit rebase main\n# 然后再合并\ngit checkout main\ngit merge feature\n```\n\n### 结果\n```\nmain:    A → B → C → D' → E'\n```\n\n### 特点\n- ✅ 提交历史变成**一条直线**，非常干净\n- ✅ 看起来就像 `D`、`E` 是在 `C` 之后开发的\n- ❌ **改写了提交历史**（`D` 变成了 `D'`，`E` 变成了 `E'`，commit hash 变了）\n- ❌ 如果多人协作，**rebase 已推送的分支可能造成",
+            "reasoning_content": ""
+          },
+          "output_sha256": "44230e855f61826200ca6261392857d65e6026c76de036eae8b03e7ef64731b2",
+          "finish_reason": "length",
+          "prompt_tokens": 42,
+          "completion_tokens": 400,
+          "cached_tokens": 0,
+          "chunks": 362,
+          "ttft_s": 0.18738637503702193,
+          "e2e_s": 13.334010209073313,
+          "decode_tps": 30.350046039559807,
+          "request_sha256": "d7711de3c42777f43afd561147cd6d4ba3645fb4ea0f37305b28291f752a80d3",
+          "messages_sha256": "bac8faa257e3ac09a7ebbdd7bfe438f6ced0b7497ade2926ebf6de96165a8a88"
+        },
+        {
+          "output": {
+            "content": "# HTTP/2 相比 HTTP/1.1 的改进\n\n## 一、二进制分帧层（Binary Framing Layer）\n\n### HTTP/1.1 的问题\nHTTP/1.1 是**纯文本协议**，请求头、响应头都以可读文本形式传输。解析文本需要逐字符扫描，效率低下，且容易产生歧义（如换行符、空格处理）。\n\n### HTTP/2 的改进\nHTTP/2 在应用层（HTTP）和传输层（TCP）之间引入了**二进制分帧层**：\n\n- 所有传输信息被分割为更小的**帧（Frame）**，每个帧类型不同（HEADERS 帧、DATA 帧等）\n- 帧是最小传输单位，采用二进制编码，解析高效\n- 一个消息（Message）由一个或多个帧组成，多个消息的帧可以**交错传输**\n\n```\nHTTP/1.1:  HEADERS + DATA + HEADERS + DATA  （串行，必须等前一个完成）\nHTTP/2:    [Stream1-HEADERS][Stream2-HEADERS][Stream1-DATA][Stream2-DATA]...\n```\n\n---\n\n## 二、多路复用（Multiplexing）\n\n### HTTP/1.1 的问题\n- 同一 TCP 连接上，请求必须**串行发送**，前一个请求-响应对完成后才能发送下一个\n- 浏览器对同一域名通常开 **6 个并发 TCP 连接**来缓解阻塞\n- 即使使用 **Pipelining**（管道化），也存在**队头阻塞**问题——如果第一个响应很慢，后续响应全部被阻塞\n\n### HTTP/2 的改进\n- 在**单个 TCP 连接**上可以**同时、并行**地发送多个请求和响应\n- 每个请求/响应分配一个唯一的 **Stream ID**\n",
+            "reasoning_content": ""
+          },
+          "output_sha256": "b36829403e48af9954d7f50c624faba75b411bbb0c8a5d30e10a703a1d9f55f3",
+          "finish_reason": "length",
+          "prompt_tokens": 43,
+          "completion_tokens": 400,
+          "cached_tokens": 0,
+          "chunks": 379,
+          "ttft_s": 0.2544680000282824,
+          "e2e_s": 13.838113958016038,
+          "decode_tps": 29.373726386164837,
+          "request_sha256": "590a3a866079aa9e2ab634090fe03f9c50c71bae3b28cbf6fb5e0df268e92a2d",
+          "messages_sha256": "a960664c4a093d3da798ac34875e33af47f1c5867f0f8f2292c0597dd8309912"
+        },
+        {
+          "output": {
+            "content": "# 快速排序：从经典算法到工业级优化\n\n## 引言\n\n在计算机科学的排序算法家族中，快速排序（Quicksort）无疑是最耀眼的明星之一。它由英国计算机科学家 Tony Hoare 于 1960 年提出，至今仍是许多主流编程语言标准库中排序函数的核心实现。C++ 的 `std::sort`、Java 的 `Arrays.sort`（对基本类型）、Rust 的 `sort_unstable` 都采用了快速排序或其变体。它的平均时间复杂度为 O(n log n)，原地排序的特性使其内存开销极低，而缓存友好的访问模式则让它在实际运行中往往比理论复杂度更优的理论排序算法（如归并排序）更快。\n\n然而，快速排序并非完美。最坏情况下它会退化到 O(n²)，而朴素的实现往往在递归深度、pivot 选择、小规模子数组处理等方面存在大量可优化空间。本文将沿着\"理解原理 → 分析瓶颈 → 逐一击破\"的脉络，带你深入快速排序的每一个细节。\n\n## 快速排序的核心思想\n\n快速排序的哲学可以用一句话概括：**分而治之，以轴为界**。\n\n给定一个数组，选取其中一个元素作为\"基准\"（pivot），将数组重新排列使得所有小于 pivot 的元素在其左侧，所有大于 pivot 的元素在其右侧。此时 pivot 已经到达了它在最终有序数组中应该处于的位置。然后对左右两个子数组递归地执行同样的操作，直到子数组长度为 0 或 1。\n\n这个思想简洁优美，但实现方式的不同会导致性能的巨大差异。下面我们从最经典的实现开始，逐步演进。\n\n## 基础实现：Lomuto 分区方案\n\nLomuto 分区是 Hoare 原始方案的简化版本，也是大多数教科书首先介绍的实现。它的思路非常直观：维护一个\"小于等于区域的右边界\"指针，遍历数组，",
+            "reasoning_content": ""
+          },
+          "output_sha256": "569f5f7857414d47ce83d1f4e786bcb14ab7c97b22194ccce8e131b01ad556d2",
+          "finish_reason": "length",
+          "prompt_tokens": 33,
+          "completion_tokens": 400,
+          "cached_tokens": 0,
+          "chunks": 400,
+          "ttft_s": 0.06419837498106062,
+          "e2e_s": 14.262482207966968,
+          "decode_tps": 28.10204930459402,
+          "request_sha256": "90cc435085cbd6c2f8ca7d9cc9ea0d9971354f3b31352f339bbcc8e2d2d0cef0",
+          "messages_sha256": "004b30389e2708c3d0e026b03e7375dd46f39defb71fad9e8e7cd7851e3e908d"
+        },
+        {
+          "output": {
+            "content": "# 进程与线程的区别及调度方式\n\n---\n\n## 一、进程与线程的核心概念\n\n### 1. 进程（Process）\n\n```\n进程 = 程序的一次执行过程 + 资源分配的独立单位\n```\n\n进程是操作系统进行**资源分配**的基本单位，每个进程拥有：\n\n```\n┌─────────────────────────────────┐\n│           进程控制块(PCB)         │\n├─────────────────────────────────┤\n│  PID / 状态 / 优先级             │\n├─────────────────────────────────┤\n│         独立地址空间              │\n│  ┌───────┬───────┬───────┐     │\n│  │  代码段 │  数据段 │  堆   │     │\n│  └───────┴───────┴───────┘     │\n├─────────────────────────────────┤\n│         打开的文件描述符           │\n├─────────────────────────────────┤\n│         信号处理 / IPC            │\n└─────────────────────────────────┘\n```\n\n### 2. 线程（Thread）\n\n```\n线程 = CPU调度的基本单位 + 共享所属进程的资源\n```\n\n每个线程拥有：\n\n```\n┌──────────────────────────┐\n│      线程控制块(TCB)       │\n├──────────────────────────┤\n│  TID / 状态 / 优先级       │\n├──────────────────────────┤\n│  线程ID / 程序计数器(PC)   │\n├──────────────────────────┤\n│  寄存器上下文              │\n├──────────────────────────┤\n│  独立栈空间(Stack)         │\n├──────────────────────────┤\n│  ★ 共享",
+            "reasoning_content": ""
+          },
+          "output_sha256": "1582b3d681b286d316dd49f17be179080d6ee2cb304d2df3303d0758cc74035b",
+          "finish_reason": "length",
+          "prompt_tokens": 34,
+          "completion_tokens": 400,
+          "cached_tokens": 0,
+          "chunks": 304,
+          "ttft_s": 0.1228417499223724,
+          "e2e_s": 11.882161291898228,
+          "decode_tps": 33.93058942428838,
+          "request_sha256": "79911d704e1892f57f7696a4af7680faa293cf3380f0cb3f14dbacfccdcaa325",
+          "messages_sha256": "39ed68e4172126f5f79878f06a3a287bf6c967f159e587b8b445707a3efadd27"
+        }
+      ],
+      "wall_s": 14.262850792030804,
+      "wall_tps": 224.35907425940132,
+      "sum_decode_tps": 238.41813957202817,
+      "median_ttft_s": 0.03676497895503417,
+      "p95_ttft_s": 0.2544680000282824
+    },
+    "sf/C1": {
+      "requests": [
+        {
+          "output": {
+            "content": "# How Transformer Language Models Generate Text: A Technical Exploration\n\n## Introduction\n\nThe rise of large language models (LLMs) has fundamentally reshaped how humans interact with machines, how information is synthesized, and what it means for a system to \"understand\" language. At the heart of every modern LLM—whether it's GPT-4, Claude, Llama, or Mistral—lies the transformer architecture, a neural network design introduced in the seminal 2017 paper \"Attention Is All You Need\" by Vaswani et al. Yet the journey from raw text input to coherent, contextually appropriate output involves a sophisticated pipeline of mechanisms that few outside the field fully appreciate. This essay dissects that pipeline in detail, tracing the path through tokenization, the attention mechanism, the KV cache, sampling strategies, and speculative decoding—five interconnected stages that collectively enable transformers to produce fluent text one token at a time.\n\n## Tokenization: Converting Text into Numerical Units\n\nBefore a transformer can process anything, text must be converted into a sequence of discrete numerical identifiers. This is the job of the tokenizer, and it is far more consequential than it might initially appear.\n\nEarly language models operated at the character level, which produced very long sequences",
+            "reasoning_content": ""
+          },
+          "output_sha256": "726f8e6635e13391f73e3990e33a41b57b4aa7f4e5fdf2ca1e1f32ca605ad296",
+          "finish_reason": "length",
+          "prompt_tokens": 59,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 146,
+          "ttft_s": 0.07220208400394768,
+          "e2e_s": 2.745238250005059,
+          "decode_tps": 95.3986547895729,
+          "request_sha256": "f2b80d0722098d67fd4517b145880874a247112987cb52e24f391d0b5bb9e7ce",
+          "messages_sha256": "11fdd73ac957a6ed07e383493cb55f23359e52ded22e928905d26475dbb86e32"
+        }
+      ],
+      "wall_s": 2.7454067500075325,
+      "wall_tps": 93.24665643781113,
+      "sum_decode_tps": 95.3986547895729,
+      "median_ttft_s": 0.07220208400394768,
+      "p95_ttft_s": 0.07220208400394768
+    },
+    "sf/C2": {
+      "requests": [
+        {
+          "output": {
+            "content": "# How Transformer Language Models Generate Text: A Technical Exploration\n\n## Introduction\n\nThe rise of large language models (LLMs) has fundamentally reshaped how humans interact with machines, how information is synthesized, and what it means for a system to \"understand\" language. At the heart of every modern LLM—whether it's GPT-4, Claude, Llama, or Mistral—lies the transformer architecture, a neural network design introduced in the seminal 2017 paper \"Attention Is All You Need\" by Vaswani et al. Yet the journey from raw text input to coherent, contextually appropriate output involves a sophisticated pipeline of mechanisms that few outside the field fully appreciate. This essay dissects that pipeline in detail, tracing the path through tokenization, the attention mechanism, the KV cache, sampling strategies, and speculative decoding—five interconnected stages that collectively enable transformers to produce fluent text one token at a time.\n\n## Tokenization: Converting Text into Numerical Units\n\nBefore a transformer can process anything, text must be converted into a sequence of discrete numerical identifiers. This is the job of the tokenizer, and it is far more consequential than it might initially appear.\n\nEarly language models operated at the character level, which produced very long sequences",
+            "reasoning_content": ""
+          },
+          "output_sha256": "726f8e6635e13391f73e3990e33a41b57b4aa7f4e5fdf2ca1e1f32ca605ad296",
+          "finish_reason": "length",
+          "prompt_tokens": 59,
+          "completion_tokens": 256,
+          "cached_tokens": 59,
+          "chunks": 146,
+          "ttft_s": 0.003053832915611565,
+          "e2e_s": 3.9551858749473467,
+          "decode_tps": 64.52255544441901,
+          "request_sha256": "f2b80d0722098d67fd4517b145880874a247112987cb52e24f391d0b5bb9e7ce",
+          "messages_sha256": "11fdd73ac957a6ed07e383493cb55f23359e52ded22e928905d26475dbb86e32"
+        },
+        {
+          "output": {
+            "content": "# 中国古代四大发明：起源、传播与世界文明的变革\n\n## 引言\n\n在人类漫长的文明史中，有些技术的诞生如同投入湖面的石子，其涟漪跨越山海、穿越千年，最终改变了整个世界的面貌。造纸术、印刷术、火药和指南针——这四项被英国哲学家弗朗西斯·培根率先提及、后经马克思进一步阐发的伟大发明，正是这样的存在。培根曾言：\"印刷术、火药和指南针，改变了整个世界事物的面貌和状态。\"它们分别从知识的保存与传播、军事力量的重塑、航海探索的拓展三个维度，深刻推动了人类文明的进程。本文将逐一追溯这四大发明的起源，梳理它们跨越欧亚大陆的传播路径，并深入探讨它们对世界文明产生的深远影响。\n\n## 第一章 造纸术：文明记忆的载体革命\n\n### 一、造纸术的起源\n\n纸张的诞生，是人类记录信息方式的一次根本性飞跃。在纸张出现之前，不同文明各自依赖着笨重或昂贵的书写材料：中国使用竹简和木牍，虽然比甲骨便利，但一卷文章往往需要车载牛驮；西方使用莎草纸和羊皮纸，莎草纸产自埃及，羊皮纸则依赖牧畜资源，成本高昂",
+            "reasoning_content": ""
+          },
+          "output_sha256": "39285b03e6effac38ce5d7bb04fecde7c30cc74dd3822ee8c605916a9f8cab15",
+          "finish_reason": "length",
+          "prompt_tokens": 45,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 152,
+          "ttft_s": 0.06214679102413356,
+          "e2e_s": 4.067467708024196,
+          "decode_tps": 63.66586886408177,
+          "request_sha256": "c0122e87e306b76edf8ac772e0162a919efe9db95c4109583be7d5a7b24cb9f2",
+          "messages_sha256": "eff46e3a81f4b020033c77994a1739cc29bdf8763315f52cb02626a1697a9e2c"
+        }
+      ],
+      "wall_s": 4.067575167049654,
+      "wall_tps": 125.87351898191729,
+      "sum_decode_tps": 128.18842430850077,
+      "median_ttft_s": 0.032600311969872564,
+      "p95_ttft_s": 0.06214679102413356
+    },
+    "sf/C4": {
+      "requests": [
+        {
+          "output": {
+            "content": "# How Transformer Language Models Generate Text: A Technical Exploration\n\n## Introduction\n\nThe rise of large language models (LLMs) has fundamentally reshaped how humans interact with machines, how information is synthesized, and what it means for a system to \"understand\" language. At the heart of every modern LLM—whether it's GPT-4, Claude, Llama, or Mistral—lies the transformer architecture, a neural network design introduced in the seminal 2017 paper \"Attention Is All You Need\" by Vaswani et al. Yet the journey from raw text input to coherent, contextually appropriate output involves a sophisticated pipeline of mechanisms that few outside the field fully appreciate. This essay dissects that pipeline in detail, tracing the path through tokenization, the attention mechanism, the KV cache, sampling strategies, and speculative decoding—five interconnected stages that collectively enable transformers to produce fluent text one token at a time.\n\n## Tokenization: Converting Text into Numerical Units\n\nBefore a transformer can process anything, text must be converted into a sequence of discrete numerical identifiers. This is the job of the tokenizer, and it is far more consequential than it might initially appear.\n\nEarly language models operated at the character level, which produced very long sequences",
+            "reasoning_content": ""
+          },
+          "output_sha256": "726f8e6635e13391f73e3990e33a41b57b4aa7f4e5fdf2ca1e1f32ca605ad296",
+          "finish_reason": "length",
+          "prompt_tokens": 59,
+          "completion_tokens": 256,
+          "cached_tokens": 59,
+          "chunks": 254,
+          "ttft_s": 0.06862504198215902,
+          "e2e_s": 6.132495291996747,
+          "decode_tps": 42.05264108163003,
+          "request_sha256": "f2b80d0722098d67fd4517b145880874a247112987cb52e24f391d0b5bb9e7ce",
+          "messages_sha256": "11fdd73ac957a6ed07e383493cb55f23359e52ded22e928905d26475dbb86e32"
+        },
+        {
+          "output": {
+            "content": "# 中国古代四大发明：起源、传播与世界文明的变革\n\n## 引言\n\n在人类漫长的文明史中，有些技术的诞生如同投入湖面的石子，其涟漪跨越山海、穿越千年，最终改变了整个世界的面貌。造纸术、印刷术、火药和指南针——这四项被英国哲学家弗朗西斯·培根率先提及、后经马克思进一步阐发的伟大发明，正是这样的存在。培根曾言：\"印刷术、火药和指南针，改变了整个世界事物的面貌和状态。\"它们分别从知识的保存与传播、军事力量的重塑、航海探索的拓展三个维度，深刻推动了人类文明的进程。本文将逐一追溯这四大发明的起源，梳理它们跨越欧亚大陆的传播路径，并深入探讨它们对世界文明产生的深远影响。\n\n## 第一章 造纸术：文明记忆的载体革命\n\n### 一、造纸术的起源\n\n纸张的诞生，是人类记录信息方式的一次根本性飞跃。在纸张出现之前，不同文明各自依赖着笨重或昂贵的书写材料：中国使用竹简和木牍，虽然比甲骨便利，但一卷文章往往需要车载牛驮；西方使用莎草纸和羊皮纸，莎草纸产自埃及，羊皮纸则依赖牧畜资源，成本高昂",
+            "reasoning_content": ""
+          },
+          "output_sha256": "39285b03e6effac38ce5d7bb04fecde7c30cc74dd3822ee8c605916a9f8cab15",
+          "finish_reason": "length",
+          "prompt_tokens": 45,
+          "completion_tokens": 256,
+          "cached_tokens": 45,
+          "chunks": 252,
+          "ttft_s": 0.0706972909392789,
+          "e2e_s": 6.092753874952905,
+          "decode_tps": 42.34467209248565,
+          "request_sha256": "c0122e87e306b76edf8ac772e0162a919efe9db95c4109583be7d5a7b24cb9f2",
+          "messages_sha256": "eff46e3a81f4b020033c77994a1739cc29bdf8763315f52cb02626a1697a9e2c"
+        },
+        {
+          "output": {
+            "content": "# LRU Cache with TTL Expiry, Thread Safety, and Statistics\n\nBelow is a complete, production-quality Python module (`lru_ttl_cache.py`) followed by a comprehensive pytest test suite (`test_lru_ttl_cache.py`).\n\n---\n\n## `lru_ttl_cache.py`\n\n```python\n\"\"\"\nLRU Cache with TTL Expiry, Thread Safety, and Statistics\n=========================================================\n\nA production-ready LRU (Least Recently Used) cache implementation featuring:\n\n- **LRU eviction**: When the cache exceeds its maximum capacity, the least\n  recently used entry is evicted.\n- **TTL (Time-To-Live) expiry**: Each entry can optionally carry a per-entry\n  TTL. Expired entries are treated as cache misses and lazily removed.\n- **Thread safety**: All public methods are protected by a reentrant lock,\n  making the cache safe for concurrent use across threads.\n- **Statistics**: Tracks hits, misses, evictions, and expirations, exposed\n  via a :class:`CacheStats` dataclass and a :meth:`LRUTTLCache.stats` property.\n\nExample::\n\n    cache = LRUTTLCache(maxsize=128, default_ttl=60.0",
+            "reasoning_content": ""
+          },
+          "output_sha256": "a9a7db49ef3c4468561c0a6d8ca7d7f631b0b142850b7ea1eea705eadcb01432",
+          "finish_reason": "length",
+          "prompt_tokens": 58,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 248,
+          "ttft_s": 0.14164425001945347,
+          "e2e_s": 5.998627208988182,
+          "decode_tps": 43.53797340420002,
+          "request_sha256": "c20571154e855977112b596a2e046944be2767894967913a2d847c6b99241740",
+          "messages_sha256": "c2267ef76bf488d7448b4a0ac2f304760c3ce7966d8bd9d252916c67a511f686"
+        },
+        {
+          "output": {
+            "content": "# The Roman Empire: From Founding to the Fall of Constantinople\n\nThis is a vast sweep of over two millennia. I'll divide it into the major periods that historians conventionally recognize, covering the key developments, turning points, and legacies of each era.\n\n---\n\n## I. The Regal Period (c. 753–509 BCE)\n\n### The Founding of Rome\n\nAccording to legend, Rome was founded in **753 BCE** by **Romulus** on the Palatine Hill. The myth holds that Romulus and his twin brother **Remus** were sons of the war god Mars, abandoned at birth and suckled by a she-wolf before Romulus killed Remus in a quarrel over the city's walls. Whether or not this is literal history, archaeological evidence confirms sustained settlement on the Palatine and surrounding hills from the mid-8th century BCE onward, growing out of earlier Latin and Sabine villages.\n\nRome's founding place it at a critical geographic crossroads: the Tiber River provided navigable trade routes to the sea, the Seven Hills offered natural defense, and the *Pomoerium* (the sacred boundary) marked a crossroads of pastoral and agricultural lands that connected",
+            "reasoning_content": ""
+          },
+          "output_sha256": "93bfb95ab29c088689bef8bf331ec0130308f797f261ee3d972dc94165cc8535",
+          "finish_reason": "length",
+          "prompt_tokens": 51,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 256,
+          "ttft_s": 0.06527908402495086,
+          "e2e_s": 6.166533124982379,
+          "decode_tps": 41.79497251375057,
+          "request_sha256": "0f852e632e263d34e67433cd306f460a416b304ce7297e33a77c2d0ee2409a52",
+          "messages_sha256": "0ffd84532a623fba513930107414af8121be5019e36cc17bb1d58e5f560fbe2b"
+        }
+      ],
+      "wall_s": 6.166653666994534,
+      "wall_tps": 166.054404105861,
+      "sum_decode_tps": 169.73025909206626,
+      "median_ttft_s": 0.06966116646071896,
+      "p95_ttft_s": 0.14164425001945347
+    },
+    "sf/C8": {
+      "requests": [
+        {
+          "output": {
+            "content": "# How Transformer Language Models Generate Text: A Technical Exploration\n\n## Introduction\n\nThe rise of large language models (LLMs) has fundamentally reshaped how humans interact with machines, how information is synthesized, and what it means for a system to \"understand\" language. At the heart of every modern LLM—whether it's GPT-4, Claude, Llama, or Mistral—lies the transformer architecture, a neural network design introduced in the seminal 2017 paper \"Attention Is All You Need\" by Vaswani et al. Yet the journey from raw text input to coherent, contextually appropriate output involves a sophisticated pipeline of mechanisms that few outside the field fully appreciate. This essay dissects that pipeline in detail, tracing the path through tokenization, the attention mechanism, the KV cache, sampling strategies, and speculative decoding—five interconnected stages that collectively enable transformers to produce fluent text one token at a time.\n\n## Tokenization: Converting Text into Numerical Units\n\nBefore a transformer can process anything, text must be converted into a sequence of discrete numerical identifiers. This is the job of the tokenizer, and it is far more consequential than it might initially appear.\n\nEarly language models operated at the character level, which produced very long sequences",
+            "reasoning_content": ""
+          },
+          "output_sha256": "726f8e6635e13391f73e3990e33a41b57b4aa7f4e5fdf2ca1e1f32ca605ad296",
+          "finish_reason": "length",
+          "prompt_tokens": 59,
+          "completion_tokens": 256,
+          "cached_tokens": 59,
+          "chunks": 254,
+          "ttft_s": 0.08217229193542153,
+          "e2e_s": 10.085784082999453,
+          "decode_tps": 25.490976194265702,
+          "request_sha256": "f2b80d0722098d67fd4517b145880874a247112987cb52e24f391d0b5bb9e7ce",
+          "messages_sha256": "11fdd73ac957a6ed07e383493cb55f23359e52ded22e928905d26475dbb86e32"
+        },
+        {
+          "output": {
+            "content": "# 中国古代四大发明：起源、传播与世界文明的变革\n\n## 引言\n\n在人类漫长的文明史中，有些技术的诞生如同投入湖面的石子，其涟漪跨越山海、穿越千年，最终改变了整个世界的面貌。造纸术、印刷术、火药和指南针——这四项被英国哲学家弗朗西斯·培根率先提及、后经马克思进一步阐发的伟大发明，正是这样的存在。培根曾言：\"印刷术、火药和指南针，改变了整个世界事物的面貌和状态。\"它们分别从知识的保存与传播、军事力量的重塑、航海探索的拓展三个维度，深刻推动了人类文明的进程。本文将逐一追溯这四大发明的起源，梳理它们跨越欧亚大陆的传播路径，并深入探讨它们对世界文明产生的深远影响。\n\n## 第一章 造纸术：文明记忆的载体革命\n\n### 一、造纸术的起源\n\n纸张的诞生，是人类记录信息方式的一次根本性飞跃。在纸张出现之前，不同文明各自依赖着笨重或昂贵的书写材料：中国使用竹简和木牍，虽然比甲骨便利，但一卷文章往往需要车载牛驮；西方使用莎草纸和羊皮纸，莎草纸产自埃及，羊皮纸则依赖牧畜资源，成本高昂",
+            "reasoning_content": ""
+          },
+          "output_sha256": "39285b03e6effac38ce5d7bb04fecde7c30cc74dd3822ee8c605916a9f8cab15",
+          "finish_reason": "length",
+          "prompt_tokens": 45,
+          "completion_tokens": 256,
+          "cached_tokens": 45,
+          "chunks": 252,
+          "ttft_s": 0.088127207942307,
+          "e2e_s": 10.035142207983881,
+          "decode_tps": 25.635900716174365,
+          "request_sha256": "c0122e87e306b76edf8ac772e0162a919efe9db95c4109583be7d5a7b24cb9f2",
+          "messages_sha256": "eff46e3a81f4b020033c77994a1739cc29bdf8763315f52cb02626a1697a9e2c"
+        },
+        {
+          "output": {
+            "content": "# LRU Cache with TTL Expiry, Thread Safety, and Statistics\n\nBelow is a complete, production-quality Python module (`lru_ttl_cache.py`) followed by a comprehensive pytest test suite (`test_lru_ttl_cache.py`).\n\n---\n\n## `lru_ttl_cache.py`\n\n```python\n\"\"\"\nLRU Cache with TTL Expiry, Thread Safety, and Statistics\n=========================================================\n\nA production-ready LRU (Least Recently Used) cache implementation featuring:\n\n- **LRU eviction**: When the cache exceeds its maximum capacity, the least\n  recently used entry is evicted.\n- **TTL (Time-To-Live) expiry**: Each entry can optionally carry a per-entry\n  TTL. Expired entries are treated as cache misses and lazily removed.\n- **Thread safety**: All public methods are protected by a reentrant lock,\n  making the cache safe for concurrent use across threads.\n- **Statistics**: Tracks hits, misses, evictions, and expirations, exposed\n  via a :class:`CacheStats` dataclass and a :meth:`LRUTTLCache.stats` property.\n\nExample::\n\n    cache = LRUTTLCache(maxsize=128, default_ttl=60.0",
+            "reasoning_content": ""
+          },
+          "output_sha256": "a9a7db49ef3c4468561c0a6d8ca7d7f631b0b142850b7ea1eea705eadcb01432",
+          "finish_reason": "length",
+          "prompt_tokens": 58,
+          "completion_tokens": 256,
+          "cached_tokens": 58,
+          "chunks": 248,
+          "ttft_s": 0.08614374999888241,
+          "e2e_s": 9.908269125036895,
+          "decode_tps": 25.961881781891133,
+          "request_sha256": "c20571154e855977112b596a2e046944be2767894967913a2d847c6b99241740",
+          "messages_sha256": "c2267ef76bf488d7448b4a0ac2f304760c3ce7966d8bd9d252916c67a511f686"
+        },
+        {
+          "output": {
+            "content": "# The Roman Empire: From Founding to the Fall of Constantinople\n\nThis is a vast sweep of over two millennia. I'll divide it into the major periods that historians conventionally recognize, covering the key developments, turning points, and legacies of each era.\n\n---\n\n## I. The Regal Period (c. 753–509 BCE)\n\n### The Founding of Rome\n\nAccording to legend, Rome was founded in **753 BCE** by **Romulus** on the Palatine Hill. The myth holds that Romulus and his twin brother **Remus** were sons of the war god Mars, abandoned at birth and suckled by a she-wolf before Romulus killed Remus in a quarrel over the city's walls. Whether or not this is literal history, archaeological evidence confirms sustained settlement on the Palatine and surrounding hills from the mid-8th century BCE onward, growing out of earlier Latin and Sabine villages.\n\nRome's founding place it at a critical geographic crossroads: the Tiber River provided navigable trade routes to the sea, the Seven Hills offered natural defense, and the *Pomoerium* (the sacred boundary) marked a crossroads of pastoral and agricultural lands that connected",
+            "reasoning_content": ""
+          },
+          "output_sha256": "93bfb95ab29c088689bef8bf331ec0130308f797f261ee3d972dc94165cc8535",
+          "finish_reason": "length",
+          "prompt_tokens": 51,
+          "completion_tokens": 256,
+          "cached_tokens": 51,
+          "chunks": 256,
+          "ttft_s": 0.08408312499523163,
+          "e2e_s": 10.13037737493869,
+          "decode_tps": 25.38257155079092,
+          "request_sha256": "0f852e632e263d34e67433cd306f460a416b304ce7297e33a77c2d0ee2409a52",
+          "messages_sha256": "0ffd84532a623fba513930107414af8121be5019e36cc17bb1d58e5f560fbe2b"
+        },
+        {
+          "output": {
+            "content": "# 快速排序、归并排序与堆排序 详解\n\n---\n\n## 一、快速排序（Quick Sort）\n\n### 1.1 核心原理\n\n快速排序是一种**分治（Divide and Conquer）**算法，核心思想：\n\n1. **选取基准（Pivot）**：从数组中选一个元素作为\"基准值\"\n2. **分区（Partition）**：将数组分为两部分——小于 pivot 的放左边，大于 pivot 的放右边\n3. **递归排序**：对左右两部分递归执行上述过程\n\n> 🎯 **关键点**：分区操作完成后，pivot 就到达了**最终位置**，不需要再移动。\n\n### 1.2 图解分区过程（Lomuto 方案）\n\n```\n原始数组: [8, 3, 5, 1, 4, 2, 6]    pivot = 最后一个元素 6\n\ni 指向\"小于区域的边界\"\n\nj 从左到右扫描:\n  j=0: 8 > 6 → 跳过\n  j=1: 3 < 6 → swap(a[i+1], a[j]) → [8, 3, 5",
+            "reasoning_content": ""
+          },
+          "output_sha256": "5eb9990c4efb54ff9ad0be057fa41b30fcfff44f8650ef0baa6a477f54ac2aa1",
+          "finish_reason": "length",
+          "prompt_tokens": 58,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 251,
+          "ttft_s": 0.3249448749702424,
+          "e2e_s": 10.035258332965896,
+          "decode_tps": 26.260803489447188,
+          "request_sha256": "a0467a4335b443f8bd2c9e6d1514a1cb8ac3c50072115664d407e5c3bcda4b09",
+          "messages_sha256": "385670631cbed60b6c8173401723ae5cbf16e7e49d9ccda83eeb0f9d5ec161ab"
+        },
+        {
+          "output": {
+            "content": "# The Keeper of Arsia\n\nThe concrete cured wrong on Mars. Everyone knew this. The regolith's perchlorates interfered with the silicate bonds, and the local atmosphere—so thin you could whistle through it like a straw—leached moisture from any pour before the hydration reaction could complete. Yet here was Tomás Herrera, forty-three years old, kneeling on a rebar scaffold in the thin rust-colored dawn, running his palm across the base of the lighthouse he'd spent fourteen months building, and finding that the concrete had cured *perfectly*.\n\nHe pressed his thumb into the surface. It held firm, gray and cold under his glove. No dusting. No crazing.\n\n\"Interesting,\" he said, and meant it the way only an engineer can mean something—without wonder, without fear, just a door opening slightly in a wall he thought he understood.\n\n---\n\nThe lighthouse stood at the rim of a shallow crater three hundred kilometers south of the Isidis Planitia landing site. It was not tall—twenty-two meters, give or take the settling that might occur over decades. Its purpose was not metaphorical. The Martian atmosphere, though thin, carried dust. Not the global storms that blanketed the planet once or twice",
+            "reasoning_content": ""
+          },
+          "output_sha256": "45c8d27c6494c1d3fd4590da5cdff5129924f242e4f317fdefc8aae667711c18",
+          "finish_reason": "length",
+          "prompt_tokens": 47,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 256,
+          "ttft_s": 0.16363841597922146,
+          "e2e_s": 10.13046920800116,
+          "decode_tps": 25.584939653664776,
+          "request_sha256": "21544f72b183a3e9f4c16256ef991d097a739e5858eb45614400c15901f641f4",
+          "messages_sha256": "e91ecd9e93c5a5ab84672799c06293be3bd0cccc3805190cdaeee4cbcaa765e6"
+        },
+        {
+          "output": {
+            "content": "# Comprehensive Guide to Running a Production Kubernetes Cluster\n\n---\n\n## Table of Contents\n\n1. [Cluster Architecture & Planning](#1-cluster-architecture--planning)\n2. [Networking](#2-networking)\n3. [Storage](#3-storage)\n4. [Security](#4-security)\n5. [Observability](#5-observability)\n6. [Upgrades & Lifecycle Management](#6-upgrades--lifecycle-management)\n7. [Operational Best Practices](#7-operational-best-practices)\n\n---\n\n## 1. Cluster Architecture & Planning\n\n### 1.1 Sizing the Control Plane\n\n**Step: Choose the number of control plane nodes (3 or 5).**\n\n```\n┌─────────────────────────────────────────────────┐\n│              CONTROL PLANE (etcd + API)          │\n│  ┌──────────┐ ┌──────────┐ ┌──────────┐         │\n│  │ kube-    │ │ kube-    │ │ kube-    │         │\n│  │ scheduler│ │ controller│ │  API     │         │\n│  │          │ │  manager  │ │ Server   │        ",
+            "reasoning_content": ""
+          },
+          "output_sha256": "f8a35ea4e0fc64ad01c91f71044818c2866f51476dfa454116af5a7ed9bea0f5",
+          "finish_reason": "length",
+          "prompt_tokens": 55,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 240,
+          "ttft_s": 0.07863145798910409,
+          "e2e_s": 9.77508862502873,
+          "decode_tps": 26.298333581609764,
+          "request_sha256": "863d93bfeaa2a3f71cc0ce237f3f5cd09fe92a22b526ec11e409636c11182e35",
+          "messages_sha256": "eb2270cf1d7b2192480237be2bdd5205da0757807624a8fc415feceaa8938fca"
+        },
+        {
+          "output": {
+            "content": "# 成都到拉萨十天自驾旅行详细规划\n\n> **总路线：G318川藏南线 | 全程约2,150公里**\n> **路线概览：成都 → 康定 → 理塘 → 巴塘 → 左贡 → 波密 → 林芝 → 拉萨**\n\n---\n\n## 一、行前准备\n\n### 🚗 车辆准备\n\n| 项目 | 具体要求 |\n|------|----------|\n| **车型建议** | SUV或越野车（底盘高、四驱优先），如普拉多、汉兰达、哈弗H9、坦克300等 |\n| **出发前保养** | 更换机油、机滤、空滤；检查刹车片/盘、轮胎（含备胎）、悬挂系统 |\n| **必备配件** | 拖车绳、搭电线、补胎工具/充气泵、防滑链（5-6月可能用）、备用机油1L |\n| **轮胎** | 检查胎压，建议AT胎（全地形胎）；备胎必须状态良好 |\n| **油料** | 92号汽油为主（部分藏区95号较少），全程约",
+            "reasoning_content": ""
+          },
+          "output_sha256": "c71fed24fb7c7714671c2de3f291d26ba7818a548007913c5882079f1eff4955",
+          "finish_reason": "length",
+          "prompt_tokens": 53,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 255,
+          "ttft_s": 0.24400866695214063,
+          "e2e_s": 10.130718332948163,
+          "decode_tps": 25.79266279073165,
+          "request_sha256": "1720faf46dbef07f5381f2970e8dac43901f3a13cf53df7173e46d2a08a3b1e8",
+          "messages_sha256": "b9a628514c53429b63407d762d627ee8e688a193c4789f955a7b4208987bd21e"
+        }
+      ],
+      "wall_s": 10.13096212502569,
+      "wall_tps": 202.15256702430983,
+      "sum_decode_tps": 206.4080697585755,
+      "median_ttft_s": 0.0871354789705947,
+      "p95_ttft_s": 0.3249448749702424
+    },
+    "sf/7500@0/cold": {
+      "requests": [
+        {
+          "output": {
+            "content": "## Summary of `docs/android.md`\n\n### Android (Top-Level Overview)\n\nThis section introduces Android support for `llama.cpp`, covering three distinct approaches to building and running it on Android devices.\n\n---\n\n### Build GUI Binding Using Android Studio\n\nThis section describes how to build a native Android GUI application using Android Studio:\n\n- **Setup**: Import the `examples/llama.android` directory into Android Studio, then perform a Gradle sync and build.\n- **Hardware acceleration**: The binding supports hardware acceleration up to `SME2` for Arm and `AMX` for x86-64 CPUs on Android and ChromeOS devices. It automatically detects the host's hardware to load compatible kernels, running seamlessly on both premium and older devices without manual configuration.\n- **Minimal app frontend**: A demo app is included that showcases three core functionalities:\n  1. **Parse GGUF metadata** via `GgufMetadataReader` from either a shared storage `Uri` or a local `File`.\n  2. **Obtain an `InferenceEngine`** instance through the `AiChat` facade and load a model via its app-private file path.\n  3. **Send a raw user prompt**",
+            "reasoning_content": ""
+          },
+          "output_sha256": "49fcc18ab703c760b328f82a37bea2c9e1840f39f4dc919e81c5526946e26743",
+          "finish_reason": "length",
+          "prompt_tokens": 7575,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 118,
+          "ttft_s": 2.662313000066206,
+          "e2e_s": 5.175071417004801,
+          "decode_tps": 101.48392549941238,
+          "request_sha256": "491a348bd2ce8e5140aa05fcdd24368b83d010228b7c684656ff021a9598f6ed",
+          "messages_sha256": "bd4a8d5ad8df093c51de5d85526f1f7b0ed5ab82ea55cf9b6aad3d104b2bc683"
+        }
+      ],
+      "wall_s": 5.17519199999515,
+      "wall_tps": 49.466763745236875,
+      "sum_decode_tps": 101.48392549941238,
+      "median_ttft_s": 2.662313000066206,
+      "p95_ttft_s": 2.662313000066206
+    },
+    "sf/7500@0/reask": {
+      "requests": [
+        {
+          "output": {
+            "content": "Based on the provided documents, here are the command-line options mentioned, categorized by the section in which they appear.\n\n### Android CLI (Termux)\n",
+            "reasoning_content": ""
+          },
+          "output_sha256": "d616cef764afc7d3d449420ac8eb4edbc218f7a7bc0c6c4b05c680d0f4fc6fc2",
+          "finish_reason": "length",
+          "prompt_tokens": 7579,
+          "completion_tokens": 32,
+          "cached_tokens": 7555,
+          "chunks": 19,
+          "ttft_s": 0.05675020790658891,
+          "e2e_s": 0.4335370829794556,
+          "decode_tps": 82.28449184094183,
+          "request_sha256": "72da863ff9069cf23b5000e7d776e066b21e193b73e530e241983f343d7b9651",
+          "messages_sha256": "1b83b29be7162b682ff2e9149eeb1d07e5418f70570441259bbb03894fcdd82b"
+        }
+      ],
+      "wall_s": 0.433647874975577,
+      "wall_tps": 73.79259036332701,
+      "sum_decode_tps": 82.28449184094183,
+      "median_ttft_s": 0.05675020790658891,
+      "p95_ttft_s": 0.05675020790658891
+    },
+    "sf/29300@30000/cold": {
+      "requests": [
+        {
+          "output": {
+            "content": "# Detailed Section-by-Section Summary\n\n## Section 1: Chat Auto-Parser — Tool Parsers, Mapper, and Architecture\n\nThis section describes the internals of llama.cpp's **chat template auto-parser** system, which automatically detects and parses different chat template formats.\n\n### Tool Parsers\nThree tool parsers exist, each returning a structured output of: `reasoning + optional(content) + tool_calls + end()`. Each parser is wrapped by `wrap_for_generation_prompt()`, which prepends boilerplate from the generation prompt.\n\n### Mapper (`common_chat_peg_mapper`)\nThe mapper converts PEG parse results (AST nodes) into `common_chat_msg` structures. Key design features include:\n\n- **Buffered arguments**: Argument text is buffered until the tool name is known, then flushed to the tool's arguments.\n- **`args_target()`**: A polymorphic reference that returns whichever destination (buffer or tool args) is active, eliminating branching.\n- **`closing_quote_pending`**: Tracks whether a closing `\"` is needed for string argument values in tagged format.\n- **Whitespace-only reasoning**: Whitespace-only reasoning content (e.g., from `<think></think>` prefills) is cleared.\n- **Brace auto",
+            "reasoning_content": ""
+          },
+          "output_sha256": "210f2a41aebd5b2a84d81bb90aa1b60c36e39976f1688c24bc7193213995ced8",
+          "finish_reason": "length",
+          "prompt_tokens": 29373,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 128,
+          "ttft_s": 10.678199124988168,
+          "e2e_s": 13.89281737501733,
+          "decode_tps": 79.32585570417957,
+          "request_sha256": "7b03ae94615ef9d070de7d9c626b187bf5b07f993c530feb09db04e9928604c5",
+          "messages_sha256": "212960dcfe395d4fee623a3da28cd80fad1bb67bebfcf9e6f3484694bd6f959a"
+        }
+      ],
+      "wall_s": 13.89296316599939,
+      "wall_tps": 18.426594596213675,
+      "sum_decode_tps": 79.32585570417957,
+      "median_ttft_s": 10.678199124988168,
+      "p95_ttft_s": 10.678199124988168
+    },
+    "sf/29300@30000/reask": {
+      "requests": [
+        {
+          "output": {
+            "content": "# Command-Line Options in the Document\n\nBelow is every command-line option mentioned across the document, organized by the tool/context in which it appears.\n\n---\n\n",
+            "reasoning_content": ""
+          },
+          "output_sha256": "b05fcfd0c8e56fc1871c698beb7bb8ab492bd27e175be89714dad91b90fbd114",
+          "finish_reason": "length",
+          "prompt_tokens": 29377,
+          "completion_tokens": 32,
+          "cached_tokens": 29353,
+          "chunks": 19,
+          "ttft_s": 0.05554879189003259,
+          "e2e_s": 0.43240633292589337,
+          "decode_tps": 82.26582193182733,
+          "request_sha256": "b7705d72c5c2d5c7b24d74708c5ccb4a55e40197dd59c92369c1ea2a9a7a75c6",
+          "messages_sha256": "511629e00e533e6272afe6ab54e9ea438426dcf92c941b2f78f98db19c623f2e"
+        }
+      ],
+      "wall_s": 0.4325176660204306,
+      "wall_tps": 73.98541727654757,
+      "sum_decode_tps": 82.26582193182733,
+      "median_ttft_s": 0.05554879189003259,
+      "p95_ttft_s": 0.05554879189003259
+    },
+    "sf/cache/cold": {
+      "requests": [
+        {
+          "output": {
+            "content": "# Main Design Trade-offs in the Document\n\nThe document spans several subsystems of llama.cpp — the VirtGPU remoting backend, the Snapdragon/Hexagon NPU backend, model architecture integration, and the PEG parser — and each section reveals a set of deliberate design trade-offs. Below is a thorough analysis of the major tensions and compromises that recur throughout.\n\n---\n\n## 1. Remoting Abstraction vs. Direct Hardware Access (VirtGPU Backend)\n\nThe VirtGPU backend introduces a **client-server split** between a guest-side GGML frontend and a host-side GGML backend, communicating through a virtual GPU protocol. This is a classic remoting trade-off:\n\n- **Benefit**: The guest (e.g., a Linux container on macOS via krunkit/libkrun) gets GPU acceleration without needing native Metal drivers. The host runs the actual Metal backend, and the guest sees a `ggml-virtgpu` device. This enables containerized, portable deployment of llama.cpp on macOS without rebuilding the entire stack natively.\n- **Cost**: There is an inherent **latency and complexity overhead** from the remoting layer. Every GGML operation must be serialized, sent over the virtual GPU channel, dispatched on the host, executed",
+            "reasoning_content": ""
+          },
+          "output_sha256": "8637f2334311a50a12d95d99cc80ce3f8866a0937260d89f76f9434cb9b8948d",
+          "finish_reason": "length",
+          "prompt_tokens": 29396,
+          "completion_tokens": 256,
+          "cached_tokens": 0,
+          "chunks": 147,
+          "ttft_s": 10.251181375002488,
+          "e2e_s": 13.273428666987456,
+          "decode_tps": 84.37537377483159,
+          "request_sha256": "59473d4acf25eb31461baa79df1501c05698d6ca8eb1d3c22714d6faa1132869",
+          "messages_sha256": "e9d84bec43a43b4466fcf4a730400c9bc3b1edcea10019fd6b6b2189da7dd7c7"
+        }
+      ],
+      "wall_s": 13.273575500003062,
+      "wall_tps": 19.28643868413156,
+      "sum_decode_tps": 84.37537377483159,
+      "median_ttft_s": 10.251181375002488,
+      "p95_ttft_s": 10.251181375002488
+    },
+    "sf/cache/repeat": {
+      "requests": [
+        {
+          "output": {
+            "content": "# Main Design Trade-offs in the Document\n\nThe document spans several subsystems of llama.cpp — the VirtGPU remoting backend, the Snapdragon/Hexagon N",
+            "reasoning_content": ""
+          },
+          "output_sha256": "3168bac678c6e8c347e290e0c61e548480b9c3fb59bb0366c8d259a55065aed1",
+          "finish_reason": "length",
+          "prompt_tokens": 29396,
+          "completion_tokens": 32,
+          "cached_tokens": 29396,
+          "chunks": 19,
+          "ttft_s": 0.0039272920694202185,
+          "e2e_s": 0.4093398340046406,
+          "decode_tps": 76.47506682437857,
+          "request_sha256": "b255fd70ebf58e2df324a1c71fb18e7c691279fbb59a783da8f7105a0b72ad2e",
+          "messages_sha256": "e9d84bec43a43b4466fcf4a730400c9bc3b1edcea10019fd6b6b2189da7dd7c7"
+        }
+      ],
+      "wall_s": 0.4094612920889631,
+      "wall_tps": 78.15146539675209,
+      "sum_decode_tps": 76.47506682437857,
+      "median_ttft_s": 0.0039272920694202185,
+      "p95_ttft_s": 0.0039272920694202185
+    },
+    "sf/cache/change_1": {
+      "requests": [
+        {
+          "output": {
+            "content": "# Frequently Asked Questions\n\n## General llama.cpp Development\n\n**1. What are the steps required to add a new model architecture to llama.cpp?**\n\nAdding a",
+            "reasoning_content": ""
+          },
+          "output_sha256": "1fbbbb79da3cd8fa3ab152175bafaf63a9b5120d2e488d7dfadc08e6da94e160",
+          "finish_reason": "length",
+          "prompt_tokens": 29393,
+          "completion_tokens": 32,
+          "cached_tokens": 29372,
+          "chunks": 18,
+          "ttft_s": 0.06319862499367446,
+          "e2e_s": 0.5005068340105936,
+          "decode_tps": 70.89560198021974,
+          "request_sha256": "b91dfd657c837c2cbed3e95f1320ab16a98bfe24a2011019f383c576d160af0e",
+          "messages_sha256": "76e9088fba4b1ddfe5579ec6a24aaf6e300589d3dd15f088db9ed5b9b08e8978"
+        }
+      ],
+      "wall_s": 0.5006240420043468,
+      "wall_tps": 63.92022219284896,
+      "sum_decode_tps": 70.89560198021974,
+      "median_ttft_s": 0.06319862499367446,
+      "p95_ttft_s": 0.06319862499367446
+    },
+    "sf/cache/change_2": {
+      "requests": [
+        {
+          "output": {
+            "content": "# Welcome to the Team! Here's a Comprehensive Guide to the llama.cpp Codebase\n\nThis document covers several key areas of the **llama.cpp** project",
+            "reasoning_content": ""
+          },
+          "output_sha256": "9a4dd0f12563d1d15fc41339aa050aaf5b6f01583df860bda4cd002bd8344abf",
+          "finish_reason": "length",
+          "prompt_tokens": 29395,
+          "completion_tokens": 32,
+          "cached_tokens": 29372,
+          "chunks": 18,
+          "ttft_s": 0.06436970795039088,
+          "e2e_s": 0.46700891596265137,
+          "decode_tps": 76.99966253019483,
+          "request_sha256": "4af23ffc31635f919f43174f971227e37cde6fa5fd92b16591d731640540db5e",
+          "messages_sha256": "15eba077636f2f9720b2792459d7f71a612f346378b756b67ef77f5ba1be434a"
+        }
+      ],
+      "wall_s": 0.4671088750474155,
+      "wall_tps": 68.50651252719557,
+      "sum_decode_tps": 76.99966253019483,
+      "median_ttft_s": 0.06436970795039088,
+      "p95_ttft_s": 0.06436970795039088
+    },
+    "sf/cache/follow_up": {
+      "requests": [
+        {
+          "output": {
+            "content": "Here are three concrete examples of design trade-offs discussed in the documents:\n\n### 1. Conversion-Time vs. Graph-Time Tensor Modifications\n**Context:** *",
+            "reasoning_content": ""
+          },
+          "output_sha256": "1a29bf1e466b4a9ba72b08185e67126c727f85a77892fd81b14437657ef8a984",
+          "finish_reason": "length",
+          "prompt_tokens": 29427,
+          "completion_tokens": 32,
+          "cached_tokens": 29396,
+          "chunks": 17,
+          "ttft_s": 0.10908512503374368,
+          "e2e_s": 0.4992740419693291,
+          "decode_tps": 79.4574847953175,
+          "request_sha256": "d4cd26143a590863e5565cb83810f47cac02370001ae05cfb2d4f738acaebd9c",
+          "messages_sha256": "65cb76213053676bfc34a44644a08836b11f642f626c2c7ebfcc674ad3bdd8f1"
+        }
+      ],
+      "wall_s": 0.49939466698560864,
+      "wall_tps": 64.07757654512992,
+      "sum_decode_tps": 79.4574847953175,
+      "median_ttft_s": 0.10908512503374368,
+      "p95_ttft_s": 0.10908512503374368
+    }
+  },
+  "metrics_before": {
+    "ll12_direct_dispatches": 0,
+    "ll12_group_dispatches": 0,
+    "ll12_tiled_dispatches": 0,
+    "bf16_fallback_dispatches": 0,
+    "ple_host_gather_us": 0,
+    "ple_wait_before_commit_us": 0,
+    "ple_rows": 0,
+    "ll12_resident_bytes": 52555581384,
+    "metal_allocated_bytes": 78160699392,
+    "metal_current_allocated_bytes": 78166704128,
+    "kv_pool_bytes": 13656653824,
+    "scratch_bytes": 2962290688,
+    "mtp_proposed_total": 0,
+    "mtp_accepted_total": 0,
+    "mtp_prefix_resumes": 0,
+    "mtp_prefix_fallbacks": 0,
+    "max_verify_slots": 0,
+    "max_verify_rows": 0,
+    "ple_prefetched_rows": 0,
+    "ll12_routed_bytes": 48837330888,
+    "engine": "superfast-metal4-v1.0",
+    "backend": "direct",
+    "model": "qwen4-35b-local",
+    "quant_affine": false,
+    "model_bytes_mapped": 56205309514,
+    "spec_mode": "mtp",
+    "uptime_s": 0.0,
+    "http_requests_total": 4,
+    "http_active_streams": 0,
+    "waiting_queue_len": 0,
+    "steps_total": 0,
+    "prefill_tokens_total": 0,
+    "cached_prefix_tokens_total": 0,
+    "emitted_tokens_total": 0,
+    "draft_proposed_total": 0,
+    "draft_accepted_total": 0,
+    "dflash_accepted_total": 0,
+    "sam_accepted_total": 0,
+    "copy_accepted_total": 0,
+    "other_draft_accepted_total": 0,
+    "radix_cache_hits": 0,
+    "radix_cache_misses": 0,
+    "active_slots": 0,
+    "kv_used_pages": 0,
+    "kv_total_pages": 8192,
+    "radix_cached_nodes": 0,
+    "total_prefill_gpu_ms": 0.0,
+    "total_decode_gpu_ms": 0.0,
+    "total_draft_gpu_ms": 0.0,
+    "derived": {
+      "prefill_tok_per_s": 0.0,
+      "decode_tok_per_s": 0.0,
+      "target_verify_tok_per_s": 0.0,
+      "tokens_per_step": 0.0,
+      "spec_accept_rate": 0.0,
+      "dflash2_accept_share": 0.0,
+      "sam_accept_share": 0.0,
+      "copy_accept_share": 0.0,
+      "radix_cache_hit_rate": 0.0,
+      "radix_token_hit_rate": 0.0,
+      "kv_usage_ratio": 0.0
+    }
+  },
+  "metrics_after": {
+    "ll12_direct_dispatches": 1200,
+    "ll12_group_dispatches": 246800,
+    "ll12_tiled_dispatches": 6960,
+    "bf16_fallback_dispatches": 0,
+    "ple_host_gather_us": 969897,
+    "ple_wait_before_commit_us": 53335,
+    "ple_rows": 82539,
+    "ll12_resident_bytes": 52555581384,
+    "metal_allocated_bytes": 78160699392,
+    "metal_current_allocated_bytes": 78166704128,
+    "kv_pool_bytes": 13656653824,
+    "scratch_bytes": 2962290688,
+    "mtp_proposed_total": 1996,
+    "mtp_accepted_total": 1490,
+    "mtp_prefix_resumes": 23,
+    "mtp_prefix_fallbacks": 0,
+    "max_verify_slots": 8,
+    "max_verify_rows": 64,
+    "ple_prefetched_rows": 67932,
+    "ll12_routed_bytes": 48837330888,
+    "engine": "superfast-metal4-v1.0",
+    "backend": "direct",
+    "model": "qwen4-35b-local",
+    "quant_affine": false,
+    "model_bytes_mapped": 56205309514,
+    "spec_mode": "mtp",
+    "uptime_s": 102.79,
+    "http_requests_total": 50,
+    "http_active_streams": 0,
+    "waiting_queue_len": 0,
+    "steps_total": 3118,
+    "prefill_tokens_total": 67932,
+    "cached_prefix_tokens_total": 155838,
+    "emitted_tokens_total": 12770,
+    "draft_proposed_total": 5019,
+    "draft_accepted_total": 3139,
+    "dflash_accepted_total": 0,
+    "sam_accepted_total": 382,
+    "copy_accepted_total": 1267,
+    "other_draft_accepted_total": 0,
+    "radix_cache_hits": 23,
+    "radix_cache_misses": 22,
+    "active_slots": 0,
+    "kv_used_pages": 482,
+    "kv_total_pages": 8192,
+    "radix_cached_nodes": 16,
+    "total_prefill_gpu_ms": 24315.507,
+    "total_decode_gpu_ms": 68693.617,
+    "total_draft_gpu_ms": 6759.776,
+    "derived": {
+      "prefill_tok_per_s": 2793.77,
+      "decode_tok_per_s": 169.24,
+      "target_verify_tok_per_s": 185.9,
+      "tokens_per_step": 4.096,
+      "spec_accept_rate": 0.6254,
+      "dflash2_accept_share": 0.0,
+      "sam_accept_share": 0.1217,
+      "copy_accept_share": 0.4036,
+      "radix_cache_hit_rate": 0.5111,
+      "radix_token_hit_rate": 0.6964,
+      "kv_usage_ratio": 0.0588
+    }
+  },
+  "median_decode_tps": {
+    "story": 90.85959727264562,
+    "code": 543.8677878102073
+  }
+}

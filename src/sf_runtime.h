@@ -263,6 +263,7 @@ public:
     const SfModelWeights&       weights() const noexcept { return weights_; }
 
     bool m5_enabled() const noexcept;
+    bool supports_packed_prefill() const noexcept;
     // The engine may publish copied IDs while the single-stream tail is in
     // flight. Before touching any shared scratch or page, retire this ticket.
     bool has_tail() const noexcept;
@@ -291,6 +292,13 @@ public:
     //    When `compute_last_logits == true`, runs `final_hc_mixer` + `lm_head` on
     //    the final token of the chunk and saves `slot.last_h8192`.
     // ------------------------------------------------------------------------
+    // SRPF-ordered final chunks, with no standalone MTP or sparse rows.
+    bool run_prefill_batch(
+        const std::vector<state::SfSlotState*>& slots,
+        const std::vector<std::pair<int32_t, int32_t>>& cow_copies,
+        std::vector<SfPrefillResult>* results, std::string* out_err
+    );
+
     bool run_prefill_chunk(
         sf::state::SfSlotState& slot,
         const int32_t* chunk_tokens,
@@ -343,7 +351,8 @@ public:
         const uint16_t* last_x_mixed = nullptr
     );
 
-    void restore_recurrent_snapshot(
+    bool valid_recurrent_snapshot(const state::SfRecurrentSnapshot& snap) const;
+    bool restore_recurrent_snapshot(
         sf::state::SfSlotState& slot,
         const std::shared_ptr<const sf::state::SfRecurrentSnapshot>& snap
     );

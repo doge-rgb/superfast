@@ -301,6 +301,74 @@ kernel void test_expert_unpack(device const uchar* packed [[buffer(0)]],
             std::puts("PASS LL12 projection, direct expert and tiled expert BF16 bit patterns");
         }
 
+        // The compact draft projection can span several slots. Use small
+        // integers so every partial dot and its FP32 sum are exact, including
+        // after affine dequantization. Guard row padding and the final tile.
+        {
+            auto project = getPSO(libQmm, "sf_df_project_ids");
+            auto paired = getPSO(compileLib("sf_dflash2_head.metal"), "sf_df_project_q4");
+            constexpr uint32_t K = 2048, vocab = 19, padded = 32;
+            const uint32_t ids[] = {18, 3, 9, 15, 0, 7, 4};
+            constexpr uint32_t cols = sizeof(ids) / sizeof(ids[0]);
+            auto mapping = mkBuf(ids, sizeof(ids));
+            SplitMix64 local(0x4452414654ULL);
+            std::vector<uint16_t> x(padded * K);
+            for (auto& a : x) a = f32_to_bf16(int(local.next() % 7) - 3);
+            auto input = mkBuf(x.data(), x.size() * sizeof(uint16_t));
+            for (uint32_t bits : {4u, 8u, 16u}) {
+                std::vector<uint32_t> w(vocab * K * bits / 32);
+                std::vector<uint16_t> sb(vocab * (K / 64) * 2);
+                std::vector<float> dense(vocab * K);
+                for (uint32_t i = 0; i < vocab * K; ++i) {
+                    const uint32_t g = i / 64;
+                    const float scale = 1 + g % 2, bias = int(g % 11) - 5;
+                    sb[2*g] = f32_to_bf16(scale);
+                    sb[2*g+1] = f32_to_bf16(bias);
+                    uint32_t code = local.next() & (bits == 8 ? 255u : 15u);
+                    dense[i] = code * scale + bias;
+                    if (bits == 16) code = f32_to_bf16(dense[i]);
+                    w[i * bits / 32] |= code << (i * bits % 32);
+                }
+                auto weights = mkBuf(w.data(), w.size() * sizeof(uint32_t));
+                auto affine = mkBuf(sb.data(), sb.size() * sizeof(uint16_t));
+                std::vector<float> expected(padded * cols, 0.f);
+                for (uint32_t r = 0; r < padded; ++r)
+                    for (uint32_t c = 0; c < cols; ++c)
+                        for (uint32_t k = 0; k < K; ++k)
+                            expected[r * cols + c] += bf16_to_f32(x[r * K + k]) * dense[ids[c] * K + k];
+                auto check = [&](uint32_t rows, bool pair) {
+                    constexpr float guard = -10000000.f;
+                    const uint32_t stride = pair ? cols : cols + 4;
+                    auto output = mkBuf(nullptr, padded * stride * sizeof(float));
+                    auto* scores = static_cast<float*>(output.contents);
+                    std::fill_n(scores, padded * stride, guard);
+                    SfQmmParams p{rows, K, cols, 64u, bits, 4u, K, stride};
+                    auto cb = [queue commandBuffer];
+                    auto enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:pair ? paired : project];
+                    [enc setBuffer:input offset:0 atIndex:0];
+                    [enc setBuffer:weights offset:0 atIndex:1];
+                    [enc setBuffer:affine offset:0 atIndex:2];
+                    [enc setBuffer:output offset:0 atIndex:3];
+                    [enc setBytes:&p length:sizeof(p) atIndex:4];
+                    [enc setBuffer:mapping offset:0 atIndex:5];
+                    auto grid = pair ? MTLSizeMake((cols + 7) / 8, 1, 1)
+                                     : MTLSizeMake((cols + 3) / 4, (rows + 7) / 8, 1);
+                    [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    assert(cb.status == MTLCommandBufferStatusCompleted);
+                    for (uint32_t r = 0; r < padded; ++r)
+                        for (uint32_t c = 0; c < stride; ++c)
+                            assert(scores[r * stride + c] == (r < rows && c < cols ? expected[r * cols + c] : guard));
+                };
+                for (uint32_t rows = 1; rows <= padded; ++rows) check(rows, false);
+                if (bits == 4)
+                    for (uint32_t rows : {7u, 8u, 14u, 15u, 16u}) check(rows, true);
+            }
+            std::puts("[PASS] DFlash compact Q4/Q8/BF16 projections, exact scores and untouched padding");
+        }
 
         // ====================================================================
         // TEST 1: sf_qmm.metal — All 3 Regimes x {Q4_G32, Q4_G64, Q8_G64, Q8_G128, BF16} + Epilogues

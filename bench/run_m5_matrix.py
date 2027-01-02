@@ -199,7 +199,7 @@ def serve(args, key, backup, directory):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--llm', type=Path, default=Path('/Users/ben/llm'))
+    p.add_argument('--llm', type=Path, default=Path.home() / 'llm')
     p.add_argument('--tag', required=True)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--runs', nargs='+', choices=RUNS, default=DEFAULT_RUNS)

@@ -1,7 +1,7 @@
 // ============================================================================
 // tests/test_kernels_seq.mm — Standalone M3 Ultra GPU Verification & Benchmark
-//                             Suite for `sf_gdn.metal`, `sf_qsa_attn.metal`,
-//                             and `sf_dflash2_head.metal` (MSL 4.1)
+//                             Suite for `sf_hc_ple.metal`, `sf_gdn.metal`,
+//                             `sf_qsa_attn.metal` and `sf_dflash2_head.metal` (MSL 4.1)
 //
 // Compile directly (without touching Makefile or sibling artifacts):
 //   clang++ -std=c++20 -O3 -mcpu=apple-m3 -Wall -Wextra -Werror -Wno-unused-parameter \
@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "sf_abi.h"
 #include "sf_config.h"
 #include "sf_common.h"
 #include "sf_pack.h"
@@ -189,6 +190,12 @@ struct KernelPipelines {
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
         opts.languageVersion = MTLLanguageVersion4_1;
         opts.mathMode = fast_math ? MTLMathModeFast : MTLMathModeSafe;
+#if defined(SF_DEFAULT_BACKEND) && SF_DEFAULT_BACKEND == SF_BACKEND_METAL
+        constexpr bool compile_mpp = false;
+#else
+        const bool compile_mpp = [device supportsFamily:MTLGPUFamilyApple10];
+#endif
+        if (!compile_mpp) opts.preprocessorMacros = @{ @"SF_DISABLE_MPP" : @1 };
 
         NSError* err = nil;
         NSString* ns_src = [NSString stringWithUTF8String:full_src.c_str()];
@@ -227,6 +234,45 @@ struct KernelPipelines {
         return b;
     }
 };
+
+static void run_prefill_gather_test(KernelPipelines& kp) {
+    constexpr size_t width = sf::kHcHiddenSize;
+    std::mt19937 rng(0x47544852);
+    for (uint32_t count : {4u, 16u}) {
+        std::vector<std::array<uint32_t, 4>> spans;
+        uint32_t total = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t len = i == 0 ? 1u : 33u + (i * 16u) % 33u;
+            spans.push_back({15u - i, total, len, 1u});
+            total += len;
+        }
+        std::vector<uint16_t> hidden(total * width);
+        for (auto& word : hidden) word = uint16_t(rng());
+        auto src = kp.alloc_buf(hidden.size() * sizeof(uint16_t), hidden.data());
+        auto meta = kp.alloc_buf(count * sizeof(spans[0]), spans.data());
+        auto dst = kp.alloc_buf((count + 1) * width * sizeof(uint16_t));
+        auto cb = [kp.queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:kp.pso.at("sf_prefill_gather_last")];
+        [enc setBuffer:src offset:0 atIndex:0];
+        [enc setBuffer:meta offset:0 atIndex:1];
+        [enc setBuffer:dst offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(4, count, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        SF_CHECK(cb.status == MTLCommandBufferStatusCompleted, "Packed prefill gather failed");
+        const auto* rows = static_cast<const uint16_t*>(dst.contents);
+        for (uint32_t i = 0; i < count; ++i) {
+            const size_t end = i + 1 == count ? total : spans[i + 1][1];
+            SF_CHECK(std::memcmp(rows + i * width, hidden.data() + (end - 1) * width,
+                                 width * sizeof(uint16_t)) == 0, "Packed final row %u mismatch", i);
+        }
+        SF_CHECK(std::all_of(rows + count * width, rows + (count + 1) * width,
+                             [](uint16_t word) { return word == 0; }), "Gather overran output");
+    }
+    std::puts("[PASS] Packed prefill final rows, C=4 and C=16, exact BF16 payloads");
+}
 
 // Match the runtime's post-prep history commit. Test encoders are serial.
 static void commit_prefill_conv(KernelPipelines& kp, id<MTLComputeCommandEncoder> enc,
@@ -1605,6 +1651,65 @@ void run_qsa_tests(KernelPipelines& kp) {
                      "QSA multi-chunk tie ordering mismatch at budget=%u", budget);
         }
         std::printf("  [PASS] QSA multi-chunk selection (1541 blocks, ties at K=512 and K=64)\n");
+
+        // The linear child completes block 1533 (score 12). Its sibling
+        // can only see the shared prefix. Also check a short slot and a
+        // second long slot whose page table runs in the opposite direction.
+        // Extend the last slot across all six eight-row score groups.
+        constexpr uint32_t count = 48, limit = 1534;
+        constexpr int32_t root = limit * 4 - 2;
+        SfTokenRowMeta batch[count]{};
+        for (uint32_t m = 0; m < count; ++m) {
+            batch[m].slot_id = m < 3 ? 0 : m == 3 ? 1 : 2;
+            batch[m].parent_row = m == 1 || m == 2 ? 0 : -1;
+            batch[m].seq_pos = m == 0 ? root : m == 3 ? 63 : root + 1;
+            batch[m].tree_mask_lo = m == 1 ? 3u : m == 2 ? 5u : 1u;
+        }
+        query.resize(count * 512u);
+        for (uint32_t m = 1; m < count; ++m) query[m * 512u] = query[0];
+        map.resize(3 * pages);
+        for (uint32_t i = 0; i < pages; ++i) {
+            map[pages + i] = int32_t((i + 1) % pages);
+            map[2 * pages + i] = int32_t(i);
+        }
+        select.M = count;
+        select.topk_blocks = 512;
+        const uint32_t slot_cfg[4] = {1u, pages, limit, 0u};
+        q = kp.alloc_buf(query.size() * 2u, query.data());
+        rows = kp.alloc_buf(sizeof(batch), batch);
+        table = kp.alloc_buf(map.size() * sizeof(int32_t), map.data());
+        auto serial = kp.alloc_buf(count * 512 * sizeof(int32_t));
+        auto parallel = kp.alloc_buf(count * 512 * sizeof(int32_t));
+        auto scores = kp.alloc_buf(count * limit * sizeof(float));
+        id<MTLCommandBuffer> cb = [kp.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:kp.pso["sf_qsa_select_blocks"]];
+        [enc setBuffer:q offset:0 atIndex:0];
+        [enc setBuffer:k offset:0 atIndex:1];
+        [enc setBuffer:rows offset:0 atIndex:2];
+        [enc setBuffer:table offset:0 atIndex:3];
+        [enc setBuffer:serial offset:0 atIndex:4];
+        [enc setBytes:&select length:sizeof(select) atIndex:5];
+        [enc setBytes:slot_cfg length:sizeof(slot_cfg) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        [enc setComputePipelineState:kp.pso["sf_qsa_score_slots"]];
+        [enc setBuffer:scores offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((limit + 31) / 32, count, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc setComputePipelineState:kp.pso["sf_qsa_rank_slots"]];
+        [enc setBuffer:scores offset:0 atIndex:0];
+        [enc setBuffer:rows offset:0 atIndex:1];
+        [enc setBuffer:parallel offset:0 atIndex:2];
+        [enc setBytes:slot_cfg length:sizeof(slot_cfg) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        SF_CHECK(cb.status == MTLCommandBufferStatusCompleted, "QSA slot selection failed");
+        const auto* ref = static_cast<const int32_t*>([serial contents]);
+        const auto* got = static_cast<const int32_t*>([parallel contents]);
+        SF_CHECK(ref[1023] == 1533 && ref[1535] < 1533, "QSA fork boundary not exercised");
+        for (uint32_t m = 0; m < count; ++m)
+            SF_CHECK(std::equal(ref + m*512, ref + (m+1)*512, got + m*512), "QSA slot mismatch row %u", m);
     }
 
     // --- 2C: Multi-Branch 64-Bit `tree_mask_lo/hi` Speculative Tree Verify + `sf_qsa_commit_tree` ---
@@ -1827,9 +1932,75 @@ void cpu_one_ctr_rmsnorm(const uint16_t* x, const uint16_t* w, float* out, int D
     }
 }
 
+static void run_draft_id_bounds(KernelPipelines& kp) {
+    constexpr uint32_t rows = 6, width = 2;
+    constexpr int32_t invalid = INT32_MAX;
+    const int32_t mapping[] = {1, 0, sf::kVocabSize, -1};
+    const uint32_t count = std::size(mapping);
+    const int32_t anchors[] = {0, invalid, 1};
+    for (uint32_t k : {16u, 32u}) {
+        // Rows 0 and 1 exercise the compact table. Rows 2..5 exercise raw
+        // invalid anchors, predecessors, successors and a fully masked row.
+        std::vector<int32_t> raw(rows * k, invalid);
+        for (uint32_t r = 0; r < rows - 1; ++r) {
+            raw[r*k] = 0;
+            raw[r*k+1] = 1;
+            raw[r*k+2] = -1;
+            raw[r*k+3] = r < 2 ? int32_t(count) : sf::kVocabSize;
+            if (r < 2) {
+                raw[r*k+4] = 2;
+                raw[r*k+5] = 3;
+            }
+        }
+        auto ids = kp.alloc_buf(raw.size() * sizeof(int32_t), raw.data());
+        auto table = kp.alloc_buf(sizeof(mapping), mapping);
+        auto logits = kp.alloc_buf(rows * k * sizeof(float));
+        auto proj = kp.alloc_buf(rows * 256 * sizeof(uint16_t));
+        auto roots = kp.alloc_buf(sizeof(anchors), anchors);
+        auto codebook = kp.alloc_buf(2 * 256 * sizeof(uint16_t));
+        auto noise = kp.alloc_buf(rows * 32);
+        auto probs = kp.alloc_buf(rows * k * k * sizeof(float));
+        std::fill_n(static_cast<float*>(probs.contents), rows * k * k, -1.f);
+        auto cb = [kp.queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:kp.pso.at("sf_df_restore_ids")];
+        [enc setBuffer:ids offset:0 atIndex:0];
+        [enc setBuffer:table offset:0 atIndex:1];
+        [enc setBytes:&count length:sizeof(count) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(2 * k, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc setComputePipelineState:kp.pso.at(k == 32 ? "sf_df_edges32" : "sf_df_edges")];
+        [enc setBuffer:ids offset:0 atIndex:0];
+        [enc setBuffer:logits offset:0 atIndex:1];
+        [enc setBuffer:proj offset:0 atIndex:2];
+        [enc setBuffer:roots offset:0 atIndex:3];
+        [enc setBuffer:codebook offset:0 atIndex:4];
+        [enc setBuffer:codebook offset:0 atIndex:5];
+        [enc setBuffer:noise offset:0 atIndex:6];
+        [enc setBuffer:probs offset:0 atIndex:7];
+        [enc setBytes:&width length:sizeof(width) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(rows, k, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        SF_CHECK(cb.status == MTLCommandBufferStatusCompleted, "Draft ID guards failed at K=%u", k);
+        const auto* restored = static_cast<const int32_t*>(ids.contents);
+        for (uint32_t i = 0; i < 2 * k; ++i)
+            SF_CHECK(restored[i] == (i % k < 2 ? mapping[i % k] : invalid), "Bad restored ID at %u", i);
+        const auto* p = static_cast<const float*>(probs.contents);
+        for (uint32_t row = 0; row < rows; ++row)
+            for (uint32_t prev = 0; prev < (row % width ? k : 1u); ++prev)
+                for (uint32_t j = 0; j < k; ++j) {
+                    const float expected = row != 2 && row != 5 && prev < 2 && j < 2 ? 0.5f : 0.f;
+                    SF_CHECK(p[(row*k+prev)*k+j] == expected, "Bad edge at (%u,%u,%u)", row, prev, j);
+                }
+    }
+    std::puts("  [PASS] DFlash compact ID bounds and masked edges at K=16 and K=32");
+}
+
 void run_dflash2_tests(KernelPipelines& kp) {
     std::printf("\n=== [3/3] Testing `kernels/sf_dflash2_head.metal` (MTP + DFlash2 + CandidateSelector) ===\n");
     std::mt19937 rng(777777u);
+    run_draft_id_bounds(kp);
 
     // ------------------------------------------------------------------------
     // Test 3A: `sf_mtp_input_fuse` (0-ctr [2048] + 0-ctr FULL-8192!) & `sf_mtp_combine_streams`
@@ -2893,6 +3064,8 @@ int main() {
         const auto t0 = std::chrono::steady_clock::now();
         const std::string common_src = read_text_file("kernels/sf_common.h");
 
+        kp.compile_file("kernels/sf_hc_ple.metal", common_src, {"sf_prefill_gather_last"});
+
         kp.compile_file("kernels/sf_gdn.metal", common_src, {
             "sf_gdn_prep",
             "sf_rt_gdn_conv_contig",
@@ -2908,6 +3081,8 @@ int main() {
         kp.compile_file("kernels/sf_qsa_attn.metal", common_src, {
             "sf_qsa_prep_kv_idx",
             "sf_qsa_select_blocks",
+            "sf_qsa_score_slots",
+            "sf_qsa_rank_slots",
             "sf_qsa_attn_decode_tree",
             "sf_qsa_attn_split_reduce",
             "sf_qsa_attn_prefill",
@@ -2925,6 +3100,9 @@ int main() {
             "sf_dflash_attn_block8",
             "sf_dflash_swiglu",
             "sf_dflash_extract_top16",
+            "sf_df_restore_ids",
+            "sf_df_edges",
+            "sf_df_edges32",
             "sf_dflash_candidate_select"
         }, /*fast_math=*/true);
 
@@ -2933,6 +3111,7 @@ int main() {
         std::printf("[OK] Compiled all %zu MSL 4.1 [[kernel]] pipelines (MTLLanguageVersion4_1 + MTLMathModeFast) in %.1f ms\n",
                     kp.pso.size(), compile_ms);
 
+        run_prefill_gather_test(kp);
         run_gdn_tests(kp);
         run_qsa_tests(kp);
         run_dflash2_tests(kp);

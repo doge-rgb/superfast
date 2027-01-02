@@ -88,8 +88,7 @@ struct SfGpuStateBuffers {
     SfBufferSlice gdn_conv;         // [max_slots, 30, 3, 8192] BF16
     SfBufferSlice ple_conv;         // [max_slots, 9, 8192] BF16
 
-    // Per-slot DFlash2 sliding-2048 context ring (both h_ctx [2048] and projected KV [5, 2, 128])
-    SfBufferSlice dflash_ctx_h;     // [max_slots, 2048, 2048] BF16
+    // Per-slot DFlash2 sliding window. Only projected K/V persist across steps.
     SfBufferSlice dflash_ctx_k;     // [max_slots, 5, 2048, 2, 128] BF16
     SfBufferSlice dflash_ctx_v;     // [max_slots, 5, 2048, 2, 128] BF16
     SfBufferSlice dflash_ctx_len;   // [max_slots] int32_t
@@ -150,7 +149,7 @@ struct SfScratchArena {
     SfBufferSlice qsa_q_idx;           // [max_m, 4, 128] BF16
     SfBufferSlice qsa_sel_blocks;      // [max_m, kQsaTopKBlocks] int32_t ([max_m, 512])
     SfBufferSlice qsa_sel_counts;      // [max_m] int32_t
-    SfBufferSlice qsa_block_scores;    // [max_verify_m, 4096] float
+    SfBufferSlice qsa_block_scores;    // [max_verify_m, ceil(max_model_len / 4)] float
     SfBufferSlice qsa_split_kv;        // [max_verify_m, 32, 16, 258] float (Split-KV FlashDecoding accumulators)
     SfBufferSlice qsa_split_lse;       // [max_verify_m, 16, 32] float2
 

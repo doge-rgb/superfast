@@ -38,7 +38,7 @@ if [[ $draft ]]; then args+=(--draft-model "$draft"); fi
 # A tokenizer next to a custom pack takes priority over the local model
 # defaults. Qwen4Tokenizer accepts either a file or a source directory.
 if [[ ! $tokenizer ]]; then
-    source_dir=/Users/ben/llm/models/Qwen4-35B-A3B-Uncensored
+    source_dir="${HOME}/llm/models/Qwen4-35B-A3B-Uncensored"
     if [[ ${pack##*/} == qwen4-atomicchat-8bit.sfpack ]]; then
         source_dir+=-MLX-AD-8bit
     else

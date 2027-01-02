@@ -4,10 +4,45 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <set>
 
 using namespace sf::state;
 using Copies = std::vector<std::pair<int32_t, int32_t>>;
+
+// Inject a failure at each vector growth in this host-only test executable.
+static int fail_after = -1;
+void* operator new(std::size_t bytes) {
+    if (fail_after >= 0 && fail_after-- == 0) throw std::bad_alloc();
+    if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+static void test_append_allocation_failure() {
+    for (int fail_at : {0, 1}) {
+        SfKvPageAllocator alloc(4);
+        SfSlotState sl;
+        assert(sl.ensure_capacity_for_append(7, alloc));
+        sl.committed_len = 7;
+        const auto old = sl.page_table;
+        alloc.retain_page(old[0]);
+        Copies blits;
+        // One shared tail and two new pages require both vectors to grow.
+        fail_after = fail_at;
+        const bool ok = sl.ensure_capacity_for_append(129, alloc, &blits);
+        assert(!ok && fail_after == -1 && blits.empty() && sl.page_table == old);
+        assert(alloc.refcount(old[0]) == 2 && alloc.used_pages() == 1);
+        assert(sl.ensure_capacity_for_append(129, alloc, &blits));
+        assert(blits.size() == 1 && blits[0] == std::make_pair(old[0], sl.page_table[0]));
+        assert(sl.page_table.size() == 3 && alloc.used_pages() == 4);
+        sl.reset(alloc);
+        alloc.release_page(old[0]);
+        assert(!alloc.used_pages());
+    }
+}
 
 static void test_reservations(uint32_t tokens) {
     const uint32_t n = kv_pages_for_tokens(tokens);
@@ -138,6 +173,7 @@ int main() {
                   kv_pages_for_tokens(64) == 1 && kv_pages_for_tokens(65) == 2);
     test_reservations(524288);
     test_reservations(1048576);
+    test_append_allocation_failure();
     test_reclaim_before_cow();
     for (int len : {256, 257})
         for (bool suffix : {false, true}) test_shared_prompt(len, suffix);

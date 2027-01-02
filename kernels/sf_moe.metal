@@ -2457,11 +2457,11 @@ kernel void sf_moe_m5_vec(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    // The shared gate always runs in the first vector strip, including
-    // the otherwise empty strip when all projections use MPP.
+    // One vector strip covers 256 shared gates. Packed prefill may
+    // need several strips even when every routed expert uses MPP.
     const uint col = tg.x * 8u + sg * 2u;
-    if (Up && tg.y == 0u && (groups[0].y || groups[0].z) && (col >> 1u) < sp.M) {
-        const uint row = col >> 1u;
+    const uint row = tg.y * 256u + (col >> 1u);
+    if (Up && row < sp.M && (groups[0].y || groups[0].z)) {
         uint indices[8] = {};
         float dot[8];
         sf_moe_dot_gathered_1_to_8(shared_x + row * 2048u, 2048u, indices, 1u, scalar_w, scalar_sb,
@@ -2481,8 +2481,11 @@ kernel void sf_moe_m5_vec(
     else if (group.z == 2u) sf_moe_m5_dot<Up, Bits, 2>(x,w,sb,weights,y,slots,group,shared,col,lane);
     else if (group.z <= 4u) sf_moe_m5_dot<Up, Bits, 4>(x,w,sb,weights,y,slots,group,shared,col,lane);
     else if (Bits == 8u) {
-        if (group.z <= 8u) sf_moe_m5_dot<Up, Bits, 8>(x,w,sb,weights,y,slots,group,shared,col,lane);
-        else sf_moe_m5_dot<Up, Bits, 16>(x,w,sb,weights,y,slots,group,shared,col,lane);
+        for (uint i = 0; i < group.z; i += 8u) {
+            const uint4 part = uint4(group.x, group.y + i, min(8u, group.z - i), 0u);
+            if (part.z <= 4u) sf_moe_m5_dot<Up, Bits, 4>(x,w,sb,weights,y,slots,part,shared,col,lane);
+            else sf_moe_m5_dot<Up, Bits, 8>(x,w,sb,weights,y,slots,part,shared,col,lane);
+        }
     } else {
         // Larger BF16 register blocks can reassociate distinct rows in
         // different orders. Keep the direct four-row dot for every block.

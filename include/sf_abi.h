@@ -111,7 +111,7 @@ typedef struct sf_req_params_t {
     uint64_t request_id;                // offset  0: unique caller-assigned monotonic ID
     uint64_t seed;                      // offset  8: Philox4x32 RNG seed
     uint64_t cache_salt_hash;           // offset 16: 0 = shared default namespace; non-zero = isolated radix namespace
-    float    temperature;               // offset 24: 0.0f = greedy
+    float    temperature;               // offset 24: finite, values <= 1e-5f select greedy
     float    top_p;                     // offset 28: (0.0, 1.0] (1.0f = disabled)
     int32_t  top_k;                     // offset 32: <= 0 disables top_k
     int32_t  max_tokens;                // offset 36: max completion tokens
@@ -263,6 +263,8 @@ sf_status_t sf_engine_abort_all(sf_engine_t* engine);
 
 // Executes one continuous-batch engine step (interleaved prefill chunk or batched
 // DFlash2/SAM/Copy draft + single-CommandBuffer 40-layer Metal verify).
+// A request-local failure returns SF_OK with an SF_FINISH_FAULT event for
+// that request. Keep draining bounded output buffers for the remaining requests.
 // Note: One speculative verify step can emit up to `kMaxTreeVerifyRows` (e.g. 8..64)
 // tokens for a single request in `out_tokens`!
 sf_status_t sf_engine_step(

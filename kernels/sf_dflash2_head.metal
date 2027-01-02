@@ -1046,6 +1046,19 @@ struct SfDraftNoise {
     uint flags, mtp_quarters;
 };
 
+SF_INLINE bool sf_df_valid_id(int id) {
+    return uint(id) < 248320u;
+}
+
+SF_INLINE float sf_df_edge_probability(float score) {
+    const float peak = simd_max(score);
+    // A missing predecessor or a fully masked successor list has no edges.
+    // Check the bit pattern before subtracting two infinities in fast mode.
+    if (as_type<uint>(peak) == as_type<uint>(-INFINITY)) return 0.f;
+    const float e = exp(score - peak);
+    return e / simd_sum(e);
+}
+
 // One group per (position, predecessor). The perturbation is keyed by
 // vocabulary ID, never the candidate's rank or the compacted column.
 kernel void sf_df_edges(const device int* ids [[buffer(0)]],
@@ -1064,21 +1077,24 @@ kernel void sf_df_edges(const device int* ids [[buffer(0)]],
     if (first && prev_rank != 0) return;
     int prev = first ? anchors[row / width] : ids[(row - 1) * 16 + prev_rank];
     int cid = ids[row * 16 + sg];
-    float acc = 0;
-    for (uint d = lane; d < 256; d += 32) {
-        acc = fma(float(pred[prev * 256 + d]) * float(proj[row * 256 + d]),
-                  float(succ[cid * 256 + d]), acc);
-    }
-    float s = logits[row * 16 + sg] + simd_sum(acc);
-    if (lane == 0) {
-        SfDraftNoise g = noise[row];
-        scores[sg] = g.flags ? fma(s, g.inv_temp, sf_philox4x32_gumbel(g.seed, g.pos, uint(cid))) : s;
+    if (sf_df_valid_id(prev) && sf_df_valid_id(cid)) {
+        float acc = 0;
+        for (uint d = lane; d < 256; d += 32) {
+            acc = fma(float(pred[prev * 256 + d]) * float(proj[row * 256 + d]),
+                      float(succ[cid * 256 + d]), acc);
+        }
+        float s = logits[row * 16 + sg] + simd_sum(acc);
+        if (lane == 0) {
+            SfDraftNoise g = noise[row];
+            scores[sg] = g.flags ? fma(s, g.inv_temp, sf_philox4x32_gumbel(g.seed, g.pos, uint(cid))) : s;
+        }
+    } else if (lane == 0) {
+        scores[sg] = -INFINITY;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
         float v = lane < 16 ? scores[lane] : -INFINITY;
-        float e = exp(v - simd_max(v));
-        float p = e / simd_sum(e);
+        float p = sf_df_edge_probability(v);
         if (lane < 16) probs[(row * 16 + prev_rank) * 16 + lane] = p;
     }
 }
@@ -1139,6 +1155,10 @@ kernel void sf_df_edges32(const device int* ids [[buffer(0)]],
     int prev = first?anchors[row/width]:ids[(row-1)*K+prev_rank];
     for (uint j = sg; j<K; j += 16) {
         int cid = ids[row*K+j];
+        if (!sf_df_valid_id(prev) || !sf_df_valid_id(cid)) {
+            if (lane == 0) scores[j] = -INFINITY;
+            continue;
+        }
         float s = logits[row*K+j];
         // The transition correction belongs only to the DFlash component.
         // Successors use the actual predecessor ID selected from the mixture.
@@ -1156,17 +1176,18 @@ kernel void sf_df_edges32(const device int* ids [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-        float x = scores[lane];
-        float e = exp(x - simd_max(x));
-        probs[(row * K + prev_rank) * K + lane] = e / simd_sum(e);
+        probs[(row * K + prev_rank) * K + lane] = sf_df_edge_probability(scores[lane]);
     }
 }
 
 // Restore global IDs before candidate codebook indexing and Philox noise.
 kernel void sf_df_restore_ids(device int* shortlist [[buffer(0)]],
                               device const int* mapping [[buffer(1)]],
+                              constant uint& count [[buffer(2)]],
                               uint index [[thread_position_in_grid]]) {
-    shortlist[index] = mapping[shortlist[index]];
+    const uint col = uint(shortlist[index]);
+    const int id = col < count ? mapping[col] : 0x7fffffff;
+    shortlist[index] = sf_df_valid_id(id) ? id : 0x7fffffff;
 }
 
 // BF16 draft-only projections. A lane sees eight adjacent BF16 values.
@@ -1305,6 +1326,7 @@ kernel void sf_df_project_q4(
     switch (p.M) {
         case 7: sf_df_q4_dot<7>(x, w, sb, y + col, p.N, lane, id, id2, tail); break;
         case 8: sf_df_q4_dot<8>(x, w, sb, y + col, p.N, lane, id, id2, tail); break;
+        case 14: sf_df_q4_dot<14>(x, w, sb, y + col, p.N, lane, id, id2, tail); break;
         case 15: sf_df_q4_dot<15>(x, w, sb, y + col, p.N, lane, id, id2, tail); break;
         case 16: sf_df_q4_dot<16>(x, w, sb, y + col, p.N, lane, id, id2, tail); break;
     }

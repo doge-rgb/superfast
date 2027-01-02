@@ -94,7 +94,7 @@ def cases(base, mode):
     m = result["metrics"] = metrics(base)
     print(mode, json.dumps(m), flush=True)
     assert m["spec_mode"] == mode and m["bf16_fallback_dispatches"] == 0
-    assert m["ll12_direct_dispatches"] and m["ll12_tiled_dispatches"] and m["ple_rows"] > 4096
+    assert (m["ll12_direct_dispatches"] + m["ll12_group_dispatches"]) > 0 and m["ll12_tiled_dispatches"] > 0 and m["ple_rows"] > 4096
     assert m["ple_prefetched_rows"] > 0
     assert m["metal_current_allocated_bytes"] < 115448725504
     if mode == "mtp":

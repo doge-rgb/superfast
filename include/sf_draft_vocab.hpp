@@ -101,6 +101,52 @@ public:
         return {offset, rows_ + count};
     }
 
+    struct History {
+        std::span<const int32_t> tokens;
+        int emitted;
+    };
+
+    Selection project_multi(std::span<const History> slots, int32_t* tables) {
+        if (!rows_ || slots.empty()) return {};
+        unsigned tier = 0;
+        size_t longest = 0;
+        for (auto [tokens, emitted] : slots) {
+            if (tokens.empty()) return {};
+            longest = std::max(longest, tokens.size());
+            for (int id : tokens.last(std::min<size_t>(128, tokens.size()))) {
+                if (uint32_t(id) >= kVocabSize) return {};
+                if (flags_[id] & kHan) tier = 1;
+            }
+        }
+        const uint8_t bit = 1u << tier;
+        // A word from a different request must not hide a local miss.
+        for (auto [tokens, emitted] : slots) {
+            auto recent = tokens.last(std::min<size_t>(8192, tokens.size()));
+            const auto window = std::min<size_t>(recent.size(), std::clamp(emitted, 0, 32));
+            unsigned misses = 0;
+            for (auto it = recent.end() - window; it != recent.end(); ++it) {
+                if (!(flags_[*it] & bit) && std::find(recent.begin(), it, *it) == it &&
+                    ++misses >= 4) return {};
+            }
+        }
+        const uint32_t offset = tier * stride();
+        auto* dynamic = tables + offset + rows_;
+        uint32_t count = 0;
+        // Visit all slots at the same recency before spending capacity on older IDs.
+        for (size_t i = 1; i <= std::min<size_t>(8192, longest) && count < kDynamicRows; ++i) {
+            for (auto [tokens, emitted] : slots) {
+                if (tokens.size() < i) continue;
+                const auto id = uint32_t(tokens[tokens.size() - i]);
+                if (id >= kVocabSize || (flags_[id] & (bit | kDynamic))) continue;
+                flags_[id] |= kDynamic;
+                dynamic[count++] = int32_t(id);
+                if (count == kDynamicRows) break;
+            }
+        }
+        for (uint32_t i = 0; i < count; ++i) flags_[dynamic[i]] &= ~kDynamic;
+        return {offset, rows_ + count};
+    }
+
     uint32_t stride() const { return rows_ + kDynamicRows; }
     bool enabled() const { return rows_ != 0; }
 

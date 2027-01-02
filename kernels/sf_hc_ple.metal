@@ -221,6 +221,19 @@ SF_INLINE void sf_hc_dot_rows(
 // ============================================================================
 // 1. Multi-TG 80-Core Parallel Hyper-Connection Kernels
 // ============================================================================
+// Gather the final hidden rows in packed order, independent of physical slot.
+// Four groups of 256 threads copy 8192 BF16 payloads per sequence.
+kernel void sf_prefill_gather_last(
+    device const uint4* H     [[buffer(0)]],
+    device const uint4* spans [[buffer(1)]],
+    device uint4*       dest  [[buffer(2)]],
+    uint2               gid   [[thread_position_in_grid]]
+) {
+    const uint4 span = spans[gid.y]; // slot, first row, count, linear
+    const uint last = span.y + span.z - 1u;
+    dest[gid.y * 1024u + gid.x] = H[last * 1024u + gid.x];
+}
+
 kernel void sf_hc_norm_8192(
     device const bfloat* H      [[buffer(0)]],
     device const bfloat* norm_w [[buffer(1)]],

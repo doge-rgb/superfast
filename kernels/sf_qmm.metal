@@ -661,6 +661,23 @@ SF_INLINE void sf_qmm_decode_rows(
     }
 }
 
+template <bool Lossless, bool Q8>
+SF_INLINE void sf_qmm_dispatch_rows(
+    device const uint4* x, device const uint* w, device const bfloat2* sb,
+    device uchar* y, constant SfQmmParams& p, uint n, uint lane, uint rows
+) {
+    switch (rows) {
+        case 1: sf_qmm_decode_rows<1, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 2: sf_qmm_decode_rows<2, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 3: sf_qmm_decode_rows<3, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 4: sf_qmm_decode_rows<4, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 5: sf_qmm_decode_rows<5, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 6: sf_qmm_decode_rows<6, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 7: sf_qmm_decode_rows<7, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+        case 8: sf_qmm_decode_rows<8, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
+    }
+}
+
 // Reuse each 16-element activation fragment across two adjacent Q8 output
 // columns. The packet and SIMD reductions are identical to sf_qmm_decode_rows.
 template <uint Rows, bool Head = false>
@@ -734,16 +751,7 @@ kernel void sf_qmm_decode_gemv(
         }
         return;
     }
-    switch (rows) {
-        case 1: sf_qmm_decode_rows<1, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
-        case 2: sf_qmm_decode_rows<2, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
-        case 3: sf_qmm_decode_rows<3, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
-        case 4: sf_qmm_decode_rows<4, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
-        case 5: sf_qmm_decode_rows<5, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
-        case 6: sf_qmm_decode_rows<6, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
-        case 7: sf_qmm_decode_rows<7, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
-        case 8: sf_qmm_decode_rows<8, Lossless, Q8>(x, w, sb, y, p, n, lane); break;
-    }
+    sf_qmm_dispatch_rows<Lossless, Q8>(x, w, sb, y, p, n, lane, rows);
 }
 
 template [[host_name("sf_qmm_decode_gemv")]] kernel void sf_qmm_decode_gemv<false, false>(
@@ -2246,6 +2254,30 @@ kernel void sf_lm_bf16(
                 scores[i][n+1] = b[i];
             }
         }
+    } else if (Rows == 16) {
+        // M=13..16 previously materialized canonical eight-row GEMVs.
+        // Keep their column layout, FP32 accumulation and SIMD reduction.
+        for (uint n = sg; n < 64; n += 4) {
+            float acc[Rows] = {};
+            device const uint4* raw = reinterpret_cast<device const uint4*>(w);
+            #pragma unroll 2
+            for (uint k = lane; k < 256; k += 32) {
+                const uint idx = (tg * 64 + n) * 256 + k;
+                const uint4 v = Lossless ? sf_projection_load12(codes, raw, idx) : raw[idx];
+                const float4 lo = float4(as_type<bfloat4>(v.xy)), hi = float4(as_type<bfloat4>(v.zw));
+                #pragma unroll
+                for (uint i = 0; i < Rows; ++i) {
+                    const uint4 u = reinterpret_cast<device const uint4*>(x)[min(i, p.x - 1u) * 256 + k];
+                    acc[i] += sf_qmm_dot4(float4(as_type<bfloat4>(u.xy)), lo)
+                            + sf_qmm_dot4(float4(as_type<bfloat4>(u.zw)), hi);
+                }
+            }
+            #pragma unroll
+            for (uint i = 0; i < Rows; ++i) {
+                const float a = simd_sum(acc[i]);
+                if (!lane) scores[i][n] = a;
+            }
+        }
     } else if (Rows == 4) {
         for (uint n = sg; n<64; n += 4) {
             float acc[Rows] = {};
@@ -2304,6 +2336,8 @@ SF_LM_BF16(8, "sf_lm_bf16_8", false)
 SF_LM_BF16(8, "sf_lm_ll12_8", true)
 SF_LM_BF16(12, "sf_lm_bf16_12", false)
 SF_LM_BF16(12, "sf_lm_ll12_12", true)
+SF_LM_BF16(16, "sf_lm_bf16_16", false)
+SF_LM_BF16(16, "sf_lm_ll12_16", true)
 #undef SF_LM_BF16
 
 // Draft-only gather by vocabulary ID. Reuse the existing dot products with
@@ -2323,19 +2357,20 @@ kernel void sf_df_project_ids(
 ) {
     const uint col = tg.x * 4u + sg;
     if (col >= p.N) return;
-    const uint id = ids[col], first = 8u * tg.y;
+    // Preserve the usual mix of eight- and seven-row groups. Shorter
+    // drafts that cannot fill seven rows per group get a partial final tile.
+    const uint groups = p.M / 8u + uint(p.M % 8u != 0u);
+    if (tg.y >= groups) return;
+    const uint eights = p.M >= 7u * groups ? p.M - 7u * groups : p.M / 8u;
+    const uint first = 7u * tg.y + min(tg.y, eights);
+    const uint id = ids[col];
     x += first * (p.ld_x >> 3);
     y += (first * p.ld_y + col) * sizeof(float);
     w += id * (p.K * p.quant_bits >> 5);
     if (p.quant_bits != 16u) sb += id * (p.K >> 6);
-    const uint rows = min(8u, p.M - first);
-    if (p.quant_bits == 8u) {
-        if (rows == 8u) sf_qmm_decode_rows<8, false, true>(x, w, sb, y, p, 0u, lane);
-        else sf_qmm_decode_rows<7, false, true>(x, w, sb, y, p, 0u, lane);
-    } else {
-        if (rows == 8u) sf_qmm_decode_rows<8, false, false>(x, w, sb, y, p, 0u, lane);
-        else sf_qmm_decode_rows<7, false, false>(x, w, sb, y, p, 0u, lane);
-    }
+    const uint rows = min(p.M - first, tg.y < eights ? 8u : 7u);
+    if (p.quant_bits == 8u) sf_qmm_dispatch_rows<false, true>(x, w, sb, y, p, 0u, lane, rows);
+    else sf_qmm_dispatch_rows<false, false>(x, w, sb, y, p, 0u, lane, rows);
 }
 
 // One activation tile across the entire upper half of the short verifier.

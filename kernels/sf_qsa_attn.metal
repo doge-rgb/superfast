@@ -1281,7 +1281,76 @@ kernel void sf_qsa_mpp_score(
     }
 }
 
-kernel void sf_qsa_rank_prefill(
+#endif // SF_DISABLE_MPP
+
+// Tree rows read completed blocks only up to the committed prefix.
+SF_INLINE uint sf_qsa_completed(const device SfTokenRowMeta* rows, uint m) {
+    int base, cache;
+    bool branch;
+    sf_qsa_resolve_row_pos(rows, m, base, cache, branch);
+    const int end = branch ? base : rows[m].seq_pos + 1;
+    return end > 0 ? uint(end) >> 2 : 0u;
+}
+
+// Each SIMD group holds eight index vectors, one bfloat4 per lane per
+// vector. Subdivide long chains so more threadgroups can score blocks
+// concurrently. Each slot run in a tile has exactly one owner.
+kernel void sf_qsa_score_slots(
+    device const bfloat* query [[buffer(0)]],
+    device const bfloat* pool [[buffer(1)]],
+    device const SfTokenRowMeta* rows [[buffer(2)]],
+    device const int* pages [[buffer(3)]],
+    device float* scores [[buffer(4)]],
+    constant SfQsaParams& p [[buffer(5)]],
+    constant uint4& cfg [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint first = tg.y;
+    const int slot = rows[first].slot_id;
+    const uint begin = p.M <= 20u ? 0u : first & ~7u;
+    const uint stop = p.M <= 20u ? p.M : min(p.M, begin + 8u);
+    if (first > begin && rows[first - 1].slot_id == slot) return;
+    const uint start = tg.x * 32u + 8u * sg;
+    uint last = first, limit = 0;
+    while (last < stop && rows[last].slot_id == slot) {
+        limit = max(limit, sf_qsa_completed(rows, last));
+        ++last;
+    }
+    if (start >= limit) return;
+    // Groups of eight blocks never cross a 64-token page.
+    const int page = pages[ulong(uint(slot)) * cfg.y + start / 16u];
+    bfloat4 keys[8];
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        const ulong at = sf_qsa_idx_blk_offset(uint(max(page, 0)), p.layer_ord,
+                                                (start + j) & 15u, cfg.x, 16u);
+        keys[j] = page >= 0 && start + j < limit
+                ? reinterpret_cast<device const bfloat4*>(pool + at)[lane] : bfloat4(0);
+    }
+    for (uint m = first; m < last; ++m) {
+        const uint end = sf_qsa_completed(rows, m);
+        if (start >= end) continue;
+        const device bfloat4* q = reinterpret_cast<device const bfloat4*>(query + m * 512u) + lane;
+        const float4 q0 = float4(q[0]), q1 = float4(q[32]), q2 = float4(q[64]), q3 = float4(q[96]);
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            const float4 kv = float4(keys[j]);
+            const float s0 = simd_sum(dot(q0, kv));
+            const float s1 = simd_sum(dot(q1, kv));
+            const float s2 = simd_sum(dot(q2, kv));
+            const float s3 = simd_sum(dot(q3, kv));
+            if (lane == j && start + j < end) {
+                const float score = (max(0.f, s0) + max(0.f, s1) + max(0.f, s2) + max(0.f, s3)) * p.idx_scale;
+                scores[ulong(m) * cfg.z + start + j] = page < 0 ? -INFINITY : score;
+            }
+        }
+    }
+}
+
+template<bool Tree>
+kernel void sf_qsa_rank(
     device const float*          scores [[buffer(0)]],
     device const SfTokenRowMeta* rows   [[buffer(1)]],
     device int*                  ids    [[buffer(2)]],
@@ -1292,7 +1361,7 @@ kernel void sf_qsa_rank_prefill(
     threadgroup float tmp[1024];
     threadgroup int alt[1024];
     const uint m = r + cfg.w;
-    const uint end = uint(rows[m].seq_pos + 1) / 4u;
+    const uint end = Tree ? sf_qsa_completed(rows, m) : uint(rows[m].seq_pos + 1) / 4u;
     if (end <= 512u) {
         ids[m*512u + tid] = tid < end ? int(tid) : -1;
         return;
@@ -1316,7 +1385,12 @@ kernel void sf_qsa_rank_prefill(
     sf_qsa_sort512(best, winner, tid, true, tmp, alt, bank);
     ids[m*512u + tid] = winner < int(end) ? winner : -1;
 }
+template [[host_name("sf_qsa_rank_prefill")]] kernel void sf_qsa_rank<false>(
+    device const float*, device const SfTokenRowMeta*, device int*, constant uint4&, uint, uint);
+template [[host_name("sf_qsa_rank_slots")]] kernel void sf_qsa_rank<true>(
+    device const float*, device const SfTokenRowMeta*, device int*, constant uint4&, uint, uint);
 
+#ifndef SF_DISABLE_MPP
 // Eight Q heads share a single KV stream. Reuse the staging area for K and V
 // so a 32-key online-softmax tile fits in the threadgroup memory budget.
 kernel void sf_qsa_mpp_prefill(

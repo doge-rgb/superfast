@@ -695,13 +695,9 @@ bool SfMetalContext::allocate_state_and_scratch_pools(std::string* out_err) {
     const auto t_gdn_s   = sp.reserve(lay.gdn_state_pool_bytes());
     const auto t_gdn_c   = sp.reserve(lay.gdn_conv_pool_bytes());
     const auto t_ple_c   = sp.reserve(lay.ple_conv_pool_bytes());
-    const uint64_t df_h_bytes  = cfg_.enable_dflash2
-        ? (uint64_t(lay.max_slots) * kDFlashSlidingWindow * kDFlashHiddenSize * 2ULL)
-        : 256ULL;
     const uint64_t df_kv_plane = cfg_.enable_dflash2
         ? (uint64_t(lay.max_slots) * kDFlashNumLayers * kDFlashSlidingWindow * kDFlashNumKvHeads * kDFlashHeadDim * 2ULL)
         : 256ULL;
-    const auto t_df_h    = sp.reserve(df_h_bytes);
     const auto t_df_k    = sp.reserve(df_kv_plane);
     const auto t_df_v    = sp.reserve(df_kv_plane);
     const auto t_df_len  = sp.reserve(uint64_t(kMaxSlots) * sizeof(int32_t));
@@ -717,7 +713,6 @@ bool SfMetalContext::allocate_state_and_scratch_pools(std::string* out_err) {
     state_bufs_.gdn_state      = ArenaPlanner::bind(state_shared, t_gdn_s);
     state_bufs_.gdn_conv       = ArenaPlanner::bind(state_shared, t_gdn_c);
     state_bufs_.ple_conv       = ArenaPlanner::bind(state_shared, t_ple_c);
-    state_bufs_.dflash_ctx_h   = ArenaPlanner::bind(state_shared, t_df_h);
     state_bufs_.dflash_ctx_k   = ArenaPlanner::bind(state_shared, t_df_k);
     state_bufs_.dflash_ctx_v   = ArenaPlanner::bind(state_shared, t_df_v);
     state_bufs_.dflash_ctx_len = ArenaPlanner::bind(state_shared, t_df_len);

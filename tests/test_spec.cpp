@@ -212,6 +212,16 @@ void test_m5_gate_and_vocab() {
         assert(!v.project(shifted, 4, tables.data()).count);
         assert(v.project(shifted, 0, tables.data()).count == uint32_t(n + 4));
         assert(v.project(std::span(shifted, 1), 0, tables.data()).count == uint32_t(n));
+
+        DraftVocabulary::History batch[] = {{shifted, 0}, {mixed, 2}, {shifted, 4}};
+        assert(!v.project_multi(batch, tables.data()).count);
+        auto both = v.project_multi(std::span(batch, 2), tables.data());
+        assert(both.offset == v.stride() && both.count == uint32_t(n + 4));
+        assert(ids[n] == 120004 && ids[n + 1] == 120003 && ids[n + 2] == 120001);
+        batch[1] = {shifted, 0};
+        batch[2].emitted = 3;
+        auto latin = v.project_multi(batch, tables.data());
+        assert(!latin.offset && latin.count == uint32_t(n + 4));
     }
 }
 

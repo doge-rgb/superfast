@@ -7,7 +7,7 @@ namespace q8_loader_test {
 using namespace sf::pack;
 
 struct TinyPack {
-    char path[64] = "/tmp/sf-q8-fixture-XXXXXX";
+    char path[64] = "build/sf-q8-fixture-XXXXXX";
     int fd = mkstemp(path);
     ~TinyPack() {
         if (fd >= 0) {

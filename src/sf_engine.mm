@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -39,6 +40,14 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+bool valid_token(int32_t token) {
+    return token >= 0 && token < sf::kVocabSize;
+}
+
+bool valid_winners(std::span<const int32_t> tokens, size_t rows) {
+    return tokens.size() == rows && std::all_of(tokens.begin(), tokens.end(), valid_token);
+}
 
 // Larger prompt tiles amortize expert grouping and avoid partial tiles.
 // Keep the smaller scratch footprint unless the machine has the memory
@@ -251,7 +260,7 @@ struct sf_engine_t {
     bool early_delivery = false;
     std::array<uint16_t, sf::kHiddenSize> tail_mixer{};
 
-    bool retire_tail() {
+    bool retire_tail(bool save_checkpoint = true) {
         if (tail_slot < 0) return true;
         const int32_t sid = std::exchange(tail_slot, -1);
         auto& sl = slots[sid];
@@ -261,14 +270,12 @@ struct sf_engine_t {
         sf::SfSlotDraftProposal proposal;
         if (!runtime.finish_tail(&proposal, &ms, &error)) {
             std::fprintf(stderr, "[superfast] GPU tail failed: %s\n", error.c_str());
-            const auto rid = sl.request_id;
-            release_slot(sid);
-            ready_tokens.push_back({rid, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
+            fail_slot(sl);
             return false;
         }
         if (tail_prefill) {
             metrics.total_prefill_gpu_ms += ms;
-            maybe_insert_radix_checkpoint(sl, tail_mixer.data());
+            if (save_checkpoint) maybe_insert_radix_checkpoint(sl, tail_mixer.data());
             // This timing includes context construction. Do not train the
             // per-step draft price with the combined tail duration.
             if (proposal.valid) ext.cached_draft = std::move(proposal);
@@ -317,6 +324,112 @@ struct sf_engine_t {
             std::move(snap),
             kv_alloc
         );
+    }
+
+    // Stream faults travel in the bounded event queue. Returning a step
+    // error would cause callers to discard the events they just drained.
+    void fail_slot(sf::state::SfSlotState& sl) {
+        const uint64_t rid = sl.request_id;
+        release_slot(sl.slot_id);
+        ready_tokens.push_back({rid, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
+    }
+
+    // Cached, serial and packed prompts all leave an uncommitted anchor.
+    // Queue every result before draining the caller's bounded output buffer.
+    void emit_prompt_token(sf::state::SfSlotState& sl, const sf::SfPrefillResult& result,
+                           bool checkpoint = false) {
+        const int32_t token = result.greedy_token;
+        const bool valid = valid_token(token);
+        const bool stop = !(sl.req_flags & SF_REQ_FLAG_IGNORE_EOS) && sf::is_eos_token(token);
+        // Retire outstanding GPU writes before releasing the slot. An
+        // invalid readout must never become a reusable prompt checkpoint.
+        if (tail_slot == sl.slot_id && (!valid || stop) && !retire_tail(valid)) return;
+        if (!valid) {
+            fail_slot(sl);
+            return;
+        }
+        if (checkpoint) maybe_insert_radix_checkpoint(sl, result.last_x_mixed_2048.data());
+        if (valid_token(result.runner_up_token) && sl.committed_len >= 2) {
+            recycler.record(sl.tokens[sl.committed_len - 2], sl.tokens[sl.committed_len - 1],
+                            token, result.runner_up_token);
+        }
+        if (stop) {
+            ready_tokens.push_back({sl.request_id, -1, 1u, SF_FINISH_STOP, sf::spec::kDraftTargetRoot, 0u});
+            release_slot(sl.slot_id);
+            return;
+        }
+        sl.tokens.push_back(token);
+        ++sl.emitted_count;
+        ++metrics.emitted_tokens_total;
+        slot_ext[sl.slot_id].pending_anchor = token;
+        const bool done = sl.emitted_count >= sl.max_tokens;
+        ready_tokens.push_back({sl.request_id, token, static_cast<uint8_t>(done),
+                                static_cast<uint8_t>(done ? SF_FINISH_LENGTH : SF_FINISH_NONE),
+                                sf::spec::kDraftTargetRoot, 0u});
+        if (done) release_slot(sl.slot_id);
+    }
+
+    // A declined batch leaves the shortest request on the serial path.
+    std::optional<sf_status_t> prefill_short_batch(const sf::state::SfSlotState& first) {
+        auto remaining = [](const auto& sl) { return sl.prompt_len - sl.prefill_cursor; };
+        auto eligible = [&](const auto& sl) {
+            // Keep each span in the MPP projection regime and dense decode
+            // attention. A prompt split or standalone MTP needs its own pass.
+            return sl.active && sl.spec_mode != SF_SPEC_MTP && sl.prompt_len <= 128 &&
+                   sl.committed_len == sl.prefill_cursor && sl.prompt_split <= sl.prefill_cursor &&
+                   remaining(sl) > 16 && remaining(sl) <= static_cast<int32_t>(cfg.prefill_chunk_size);
+        };
+        if (!eligible(first) || !runtime.supports_packed_prefill()) return std::nullopt;
+        std::vector<sf::state::SfSlotState*> batch;
+        for (auto& sl : slots) if (eligible(sl)) batch.push_back(&sl);
+        if (batch.size() < 2) return std::nullopt;
+        std::sort(batch.begin(), batch.end(), [&](const auto* a, const auto* b) {
+            const int32_t x = remaining(*a), y = remaining(*b);
+            return x == y ? a->slot_id < b->slot_id : x < y;
+        });
+        const uint32_t cap = std::min(1024u, runtime.ctx().scratch().max_m);
+        uint32_t rows = 0;
+        uint64_t pages = 0;
+        size_t count = 0;
+        for (auto* sl : batch) {
+            const auto m = static_cast<uint32_t>(remaining(*sl));
+            if (count == 16 || count == runtime.ctx().scratch().max_verify_m || rows + m > cap) break;
+            rows += m;
+            pages += sl->additional_pages_for_append(sl->prompt_len, kv_alloc);
+            ++count;
+        }
+        if (count < 2) return std::nullopt;
+        batch.resize(count);
+
+        // Evict once before collecting CoW sources. After the first page
+        // table change we must submit the copies or release the batch.
+        radix_cache.reclaim_for_batch(kv_alloc, pages);
+        if (kv_alloc.free_pages() < pages) return std::nullopt;
+        std::vector<std::pair<int32_t, int32_t>> copies;
+        for (auto* sl : batch) {
+            if (!sl->ensure_capacity_for_append(sl->prompt_len, kv_alloc, &copies)) {
+                for (auto* failed : batch) fail_slot(*failed);
+                return SF_OK;
+            }
+        }
+        // Multi-stream decode never consumes hybrid MTP. Only invalidate
+        // it after the whole batch has been admitted.
+        for (auto* sl : batch) sl->hybrid_mtp_len = -1;
+        std::vector<sf::SfPrefillResult> results;
+        std::string error;
+        if (!runtime.run_prefill_batch(batch, copies, &results, &error) || results.size() != count) {
+            std::fprintf(stderr, "[superfast] Packed prefill failed: %s\n", error.c_str());
+            for (auto* sl : batch) fail_slot(*sl);
+            return SF_OK;
+        }
+        metrics.prefill_tokens_total += rows;
+        for (size_t i = 0; i < count; ++i) {
+            auto& sl = *batch[i];
+            sl.prefill_cursor = sl.committed_len;
+            metrics.total_prefill_gpu_ms += results[i].gpu_ms;
+            emit_prompt_token(sl, results[i], /*checkpoint=*/true);
+        }
+        return SF_OK;
     }
 
     // Query CPU proposals before scheduling a GPU draft. A short incidental
@@ -448,6 +561,13 @@ struct sf_engine_t {
     std::vector<Option> plan_batch(const std::vector<sf::state::SfSlotState*>& slots, int budget) {
         std::vector<Option> picks;
         std::vector<std::vector<Option>> choices;
+        // Three short drafts can jointly exceed the M5 vector path
+        // (e.g. 7 + 7 + 7). Keep each proposal within its share of 16 rows
+        // so verification retains the target-only reduction order.
+        if (slots.size() == 3 && runtime.m5_enabled() &&
+            std::all_of(slots.begin(), slots.end(), [](const auto* sl) { return sl->prompt_len <= 64; })) {
+            budget = std::min(budget, 16 / 3);
+        }
         for (auto* sl : slots) {
             auto& ext = slot_ext[sl->slot_id];
             ext.bridge_start = 16;
@@ -460,8 +580,15 @@ struct sf_engine_t {
         const auto& gate = first.throughput;
         const bool paid = gate.m5 && first.cached_draft.valid &&
                           first.cached_draft.source == sf::spec::kDraftDFlash2;
+        // Price both short prompts together. Two individually narrow trees
+        // can otherwise cross the 16-row M5 reduction boundary (e.g. 9 + 8).
+        // Longer contexts and single-stream copy chains keep their own budget.
+        const bool short_pair = slots.size() == 2 && runtime.m5_enabled() &&
+            slots[0]->prompt_len <= 64 && slots[1]->prompt_len <= 64;
+        const int joint_limit = short_pair ? (gate.bf16 ? 12 : 10) : sf::kMaxBatchVerifyRows;
         double best = 0;
         for (const auto& a : choices[0]) for (const auto& b : choices[1]) {
+            if (a.rows + b.rows > joint_limit) continue;
             double ms = gate.cost(a.rows + b.rows, a.tree || b.tree);
             // Price the complete M5 step even when discarding a proposal
             // that's already been produced. A root with no draft stays free
@@ -830,7 +957,7 @@ sf_status_t sf_engine_submit(
     uint32_t* out_cached_tokens
 ) {
     if (!engine || !params || !prompt_tokens || prompt_len == 0) return SF_ERR_INVALID_ARG;
-    if (params->max_tokens <= 0) return SF_ERR_INVALID_ARG;
+    if (params->max_tokens <= 0 || !std::isfinite(params->temperature)) return SF_ERR_INVALID_ARG;
     if (out_cached_tokens) *out_cached_tokens = 0u;
 
     std::lock_guard<std::mutex> lock(engine->api_mu);
@@ -851,7 +978,7 @@ sf_status_t sf_engine_submit(
 
     // Validate token IDs in [0, kVocabSize)
     for (size_t i = 0; i < prompt_len; ++i) {
-        if (prompt_tokens[i] < 0 || prompt_tokens[i] >= sf::kVocabSize) {
+        if (!valid_token(prompt_tokens[i])) {
             return SF_ERR_INVALID_ARG;
         }
     }
@@ -881,6 +1008,9 @@ sf_status_t sf_engine_submit(
             (!hit.snapshot || hit.snapshot->last_x_mixed_2048.size() != sf::kHiddenSize)) {
             hit = engine->radix_cache.lookup_longest(params->cache_salt_hash, prompt_tokens, int32_t(prompt_len) - 1);
         }
+        // A malformed checkpoint cannot earn shared-page admission credit.
+        if (hit.matched_tokens > 0 && (!hit.snapshot || hit.snapshot->seq_len != hit.matched_tokens ||
+            !engine->runtime.valid_recurrent_snapshot(*hit.snapshot))) hit = {};
     }
     if (!sf::state::kv_can_admit(total_pages, engine->slots, request_tokens,
                                  hit.matched_tokens, hit.shared_pages)) {
@@ -900,14 +1030,19 @@ sf_status_t sf_engine_submit(
     sl.req_flags                = params->flags;
     sl.spec_mode                = engine->resolve_slot_spec_mode(params->spec_mode_override);
     sl.sample_params.seed       = params->seed;
-    sl.sample_params.temperature = params->temperature;
+    sl.sample_params.temperature = params->temperature > 1e-5f ? params->temperature : 0.0f;
     sl.sample_params.top_p      = (params->top_p > 0.0f && params->top_p <= 1.0f) ? params->top_p : 1.0f;
     sl.sample_params.top_k      = params->top_k;
     sl.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
     sl.prompt_split = prompt_boundary(engine->tokenizer, prompt_tokens, sl.prompt_len,
                                       engine->runtime.m5_enabled());
+    // Long M5 DFlash prompts spend more on maintaining the extra MTP KV
+    // than they save during decoding. Standalone MTP always primes its KV.
+    const bool hybrid = engine->runtime.is_full_bf16()
+        ? (!engine->runtime.m5_enabled() || prompt_len < 2048)
+        : (engine->runtime.has_companion() && prompt_len < 512);
     if (sl.spec_mode == SF_SPEC_MTP ||
-        ((engine->runtime.is_full_bf16() || (engine->runtime.has_companion() && prompt_len < 512)) &&
+        (hybrid &&
          engine->runtime.has_mtp() &&
          (sl.spec_mode == SF_SPEC_DFLASH2 || sl.spec_mode == SF_SPEC_DFLASH2_TREE) &&
          std::getenv("SF_DISABLE_MTP_HYBRID") == nullptr)) {
@@ -965,7 +1100,10 @@ sf_status_t sf_engine_submit(
                 ext.deferred_snapshot = hit.snapshot;
                 ext.emit_anchor_next = true;
             } else {
-                engine->runtime.restore_recurrent_snapshot(sl, hit.snapshot);
+                if (!engine->runtime.restore_recurrent_snapshot(sl, hit.snapshot)) {
+                    engine->release_slot(slot_id);
+                    return SF_ERR_NUMERICAL_FAULT;
+                }
                 engine->runtime.ctx().sync_slot_page_table(slot_id, sl.page_table.data(), sl.page_table.size());
             }
 
@@ -1070,37 +1208,10 @@ sf_status_t sf_engine_step(
             if (!ext.deferred_snapshot || !engine->runtime.sample_cached_prompt(
                     *ext.deferred_snapshot, sl.sample_params, pres, &err)) {
                 std::fprintf(stderr, "[superfast] Cached readout failed: %s\n", err.c_str());
-                const uint64_t rid = sl.request_id;
-                engine->release_slot(sl.slot_id);
-                engine->ready_tokens.push_back({rid, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
-                flush_ready();
-                return SF_ERR_NUMERICAL_FAULT;
-            }
-            engine->metrics.total_prefill_gpu_ms += pres.gpu_ms;
-            const int32_t first_tok = ext.pending_anchor = pres.greedy_token;
-            const bool ignore_eos = (sl.req_flags & SF_REQ_FLAG_IGNORE_EOS) != 0u;
-            if (!ignore_eos && sf::is_eos_token(first_tok)) {
-                const uint64_t rid = sl.request_id;
-                engine->release_slot(sl.slot_id);
-                engine->ready_tokens.push_back({rid, -1, 1u, SF_FINISH_STOP, sf::spec::kDraftTargetRoot, 0u});
-                flush_ready();
-                return SF_OK;
-            }
-            sl.tokens.push_back(first_tok);
-            sl.emitted_count += 1;
-            engine->metrics.emitted_tokens_total += 1ULL;
-
-            const bool hit_len = (sl.emitted_count >= sl.max_tokens);
-            engine->ready_tokens.push_back(sf_step_token_t{
-                sl.request_id,
-                first_tok,
-                static_cast<uint8_t>(hit_len ? 1u : 0u),
-                static_cast<uint8_t>(hit_len ? SF_FINISH_LENGTH : SF_FINISH_NONE),
-                static_cast<uint8_t>(sf::spec::kDraftTargetRoot),
-                0u
-            });
-            if (hit_len) {
-                engine->release_slot(sl.slot_id);
+                engine->fail_slot(sl);
+            } else {
+                engine->metrics.total_prefill_gpu_ms += pres.gpu_ms;
+                engine->emit_prompt_token(sl, pres);
             }
             flush_ready();
             return SF_OK;
@@ -1123,7 +1234,11 @@ sf_status_t sf_engine_step(
             ext.index_pending = false;
         }
         if (ext.deferred_snapshot) {
-            engine->runtime.restore_recurrent_snapshot(sl, ext.deferred_snapshot);
+            if (!engine->runtime.restore_recurrent_snapshot(sl, ext.deferred_snapshot)) {
+                engine->fail_slot(sl);
+                flush_ready();
+                return SF_OK;
+            }
             engine->runtime.ctx().sync_slot_page_table(sl.slot_id, sl.page_table.data(), sl.page_table.size());
             ext.deferred_snapshot.reset();
         }
@@ -1146,7 +1261,12 @@ sf_status_t sf_engine_step(
 
     if (prefill_slot_id >= 0) {
         auto& sl  = engine->slots[static_cast<size_t>(prefill_slot_id)];
-        auto& ext = engine->slot_ext[static_cast<size_t>(prefill_slot_id)];
+        if (engine->runtime.m5_enabled() && engine->req_to_slot.size() > 1u) {
+            if (auto status = engine->prefill_short_batch(sl)) {
+                flush_ready();
+                return *status;
+            }
+        }
 
         const int32_t rem_total   = sl.prompt_len - sl.prefill_cursor;
         const int32_t max_chunk   = static_cast<int32_t>(engine->cfg.prefill_chunk_size);
@@ -1165,11 +1285,9 @@ sf_status_t sf_engine_step(
             sl.prefill_cursor + chunk_len, engine->kv_alloc, sl.hybrid_mtp_len >= 0));
         if (!sl.ensure_capacity_for_append(sl.prefill_cursor + chunk_len, engine->kv_alloc, &cow_copies,
                                            sl.hybrid_mtp_len >= 0)) {
-            const uint64_t rid = sl.request_id;
-            engine->release_slot(prefill_slot_id);
-            engine->ready_tokens.push_back({rid, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
+            engine->fail_slot(sl);
             flush_ready();
-            return SF_ERR_OUT_OF_MEMORY;
+            return SF_OK;
         }
 
         const bool need_full_logits = is_final_chunk && (sl.sample_params.temperature > 0.0f);
@@ -1188,85 +1306,30 @@ sf_status_t sf_engine_step(
                     sl.max_tokens > 2 && !engine->slot_ext[prefill_slot_id].cpu_draft_only)) {
             std::fprintf(stderr, "[superfast] Prefill chunk error on req %llu: %s\n",
                          static_cast<unsigned long long>(sl.request_id), err.c_str());
-            const uint64_t rid = sl.request_id;
-            engine->release_slot(prefill_slot_id);
-            engine->ready_tokens.push_back({rid, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
+            engine->fail_slot(sl);
             flush_ready();
-            return SF_ERR_NUMERICAL_FAULT;
+            return SF_OK;
         }
 
         sl.prefill_cursor = sl.committed_len;
         engine->metrics.prefill_tokens_total += static_cast<uint64_t>(chunk_len);
         engine->metrics.total_prefill_gpu_ms += pres.gpu_ms;
 
-        if (engine->runtime.has_tail()) {
+        const bool deferred = engine->runtime.has_tail();
+        if (deferred) {
             engine->tail_slot = prefill_slot_id;
             engine->tail_prefill = true;
             engine->tail_mixer = pres.last_x_mixed_2048;
-            if (pres.greedy_token < 0 || pres.greedy_token >= sf::kVocabSize ||
-                (!(sl.req_flags & SF_REQ_FLAG_IGNORE_EOS) && sf::is_eos_token(pres.greedy_token))) {
-                if (!engine->retire_tail()) {
-                    flush_ready();
-                    return SF_OK;
-                }
-            }
-        } else if (want_ckpt && (is_final_chunk || sl.committed_len == sl.prompt_split ||
-                          (sl.committed_len % sf::kKvPageTokens) == 0)) {
-            engine->maybe_insert_radix_checkpoint(sl, is_final_chunk ? pres.last_x_mixed_2048.data() : nullptr);
         }
 
         if (is_final_chunk) {
-            const int32_t first_tok = pres.greedy_token;
-            if (first_tok < 0 || first_tok >= sf::kVocabSize) {
-                const uint64_t rid = sl.request_id;
-                engine->release_slot(prefill_slot_id);
-                engine->ready_tokens.push_back({rid, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
-                flush_ready();
-                return SF_ERR_NUMERICAL_FAULT;
-            }
-
-            if (pres.runner_up_token >= 0 && sl.committed_len >= 2) {
-                engine->recycler.record(
-                    sl.tokens[static_cast<size_t>(sl.committed_len - 2)],
-                    sl.tokens[static_cast<size_t>(sl.committed_len - 1)],
-                    first_tok,
-                    pres.runner_up_token
-                );
-            }
-
-            const bool ignore_eos = (sl.req_flags & SF_REQ_FLAG_IGNORE_EOS) != 0u;
-            if (!ignore_eos && sf::is_eos_token(first_tok)) {
-                // Immediate EOS right after prompt -> terminal stop without emitting EOS token ID
-                const uint64_t rid = sl.request_id;
-                engine->release_slot(prefill_slot_id);
-                engine->ready_tokens.push_back({rid, -1, 1u, SF_FINISH_STOP, sf::spec::kDraftTargetRoot, 0u});
-                flush_ready();
-                return SF_OK;
-            }
-
-            sl.tokens.push_back(first_tok);
-            sl.emitted_count += 1;
-            engine->metrics.emitted_tokens_total += 1ULL;
-            ext.pending_anchor = first_tok;
-
-            const bool hit_len = (sl.emitted_count >= sl.max_tokens);
-            engine->ready_tokens.push_back(sf_step_token_t{
-                sl.request_id,
-                first_tok,
-                static_cast<uint8_t>(hit_len ? 1u : 0u),
-                static_cast<uint8_t>(hit_len ? SF_FINISH_LENGTH : SF_FINISH_NONE),
-                static_cast<uint8_t>(sf::spec::kDraftTargetRoot),
-                0u
-            });
-
-            if (hit_len) {
-                engine->release_slot(prefill_slot_id);
-            }
+            engine->emit_prompt_token(sl, pres, want_ckpt && !deferred);
             flush_ready();
-            return SF_OK;
+        } else if (want_ckpt && !deferred && (sl.committed_len == sl.prompt_split ||
+                                             (sl.committed_len % sf::kKvPageTokens) == 0)) {
+            engine->maybe_insert_radix_checkpoint(sl);
         }
 
-        // Intermediate prefill chunk completed; immediately continue or return 0 tokens for this step
         return SF_OK;
     }
 
@@ -1368,13 +1431,9 @@ sf_status_t sf_engine_step(
         std::vector<sf::SfSlotDraftProposal> drafts;
         if (!engine->runtime.commit_and_draft_batch(initial, &drafts, &ms, &error)) {
             std::fprintf(stderr, "[superfast] Initial draft error: %s\n", error.c_str());
-            for (const auto& ct : initial) {
-                const auto request = ct.slot->request_id;
-                engine->release_slot(ct.slot->slot_id);
-                engine->ready_tokens.push_back({request, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
-            }
+            for (const auto& ct : initial) engine->fail_slot(*ct.slot);
             flush_ready();
-            return SF_ERR_NUMERICAL_FAULT;
+            return SF_OK;
         }
         engine->metrics.total_draft_gpu_ms += ms;
         for (size_t i = 0; i < initial.size(); ++i) {
@@ -1414,10 +1473,7 @@ sf_status_t sf_engine_step(
         }
 
         if (!sl->ensure_capacity_for_append(sl->committed_len + m_slot, engine->kv_alloc, &task.cow_copies)) {
-            const uint64_t rid = sl->request_id;
-            const int32_t  sid = sl->slot_id;
-            engine->release_slot(sid);
-            engine->ready_tokens.push_back({rid, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
+            engine->fail_slot(*sl);
             continue;
         }
 
@@ -1447,13 +1503,9 @@ sf_status_t sf_engine_step(
     std::string verr;
     if (!engine->runtime.run_verify_forward(tasks, &vout, &verr)) {
         std::fprintf(stderr, "[superfast] Verify forward error: %s\n", verr.c_str());
-        for (const auto& t : tasks) {
-            const uint64_t rid = t.slot->request_id;
-            engine->release_slot(t.slot->slot_id);
-            engine->ready_tokens.push_back({rid, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
-        }
+        for (const auto& t : tasks) engine->fail_slot(*t.slot);
         flush_ready();
-        return SF_ERR_NUMERICAL_FAULT;
+        return SF_OK;
     }
     engine->metrics.total_decode_gpu_ms += vout.verify_gpu_ms;
 
@@ -1471,15 +1523,21 @@ sf_status_t sf_engine_step(
         auto& ext = engine->slot_ext[static_cast<size_t>(sl.slot_id)];
         const uint32_t m_slot = static_cast<uint32_t>(task.plan.nodes.size());
 
+        if (ti >= vout.target_winners.size() || !valid_winners(vout.target_winners[ti], m_slot)) {
+            engine->fail_slot(sl);
+            batch_row_cursor += m_slot; // preserve subsequent slots' offsets into verify scratch
+            continue;
+        }
         const auto& winners = vout.target_winners[ti];
-        const auto& alts    = vout.target_alt_winners[ti];
+        const std::span<const int32_t> alts = ti < vout.target_alt_winners.size()
+            ? std::span<const int32_t>(vout.target_alt_winners[ti]) : std::span<const int32_t>();
 
         // Record wrong-path & right-path target argmaxes into zero-cost TargetLogitRecycler!
-        for (size_t ni = 0; ni < task.plan.nodes.size() && ni < winners.size(); ++ni) {
+        for (size_t ni = 0; ni < winners.size(); ++ni) {
             int32_t p1 = 0, p2 = 0;
             task.plan.ple_history_for_node(static_cast<int32_t>(ni), p1, p2);
             (void)p2;
-            const int32_t alt_tok = (ni < alts.size()) ? alts[ni] : -1;
+            const int32_t alt_tok = ni < alts.size() && valid_token(alts[ni]) ? alts[ni] : -1;
             engine->recycler.record(p1, task.plan.nodes[ni].token_id, winners[ni], alt_tok);
         }
 
@@ -1651,13 +1709,9 @@ sf_status_t sf_engine_step(
         if (!engine->runtime.commit_and_draft_batch(commits, &drafts, &draft_ms, &cerr,
                                                    is_c1 && engine->early_delivery)) {
             std::fprintf(stderr, "[superfast] Commit/Draft error: %s\n", cerr.c_str());
-            for (const auto& c : commits) {
-                const uint64_t rid = c.slot->request_id;
-                engine->release_slot(c.slot->slot_id);
-                engine->ready_tokens.push_back({rid, -1, 1u, SF_FINISH_FAULT, 0u, 0u});
-            }
+            for (const auto& c : commits) engine->fail_slot(*c.slot);
             flush_ready();
-            return SF_ERR_NUMERICAL_FAULT;
+            return SF_OK;
         }
         if (engine->runtime.has_tail()) {
             engine->tail_slot = commits.front().slot->slot_id;

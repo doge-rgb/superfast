@@ -62,6 +62,85 @@ kernel void sf_moe_m5_buckets(
     }
 }
 
+// A 25..64-token prompt uses vector dots up to eight routes per expert.
+// Classify before concatenating prompts, so sharing the projection never
+// moves a row to a different reduction. The dispatch has 256 threads.
+kernel void sf_moe_m5_buckets_packed(
+    device const uint* ids [[buffer(0)]],
+    device uint4* groups [[buffer(1)]],
+    device uint* slots [[buffer(2)]],
+    device uint4* grids [[buffer(3)]],
+    constant uint4& cfg [[buffer(4)]], // M, tile rows, threshold, spans
+    device const uint4* spans [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup atomic_uint cursor[16 * 256];
+    threadgroup atomic_uint next_slot, next_vec, next_mat;
+    for (uint s = 0; s < cfg.w; ++s)
+        atomic_store_explicit(&cursor[s * 256u + tid], 0u, memory_order_relaxed);
+    if (!tid) {
+        atomic_store_explicit(&next_slot, 0u, memory_order_relaxed);
+        atomic_store_explicit(&next_vec, 0u, memory_order_relaxed);
+        atomic_store_explicit(&next_mat, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0; s < cfg.w; ++s) {
+        const uint4 span = spans[s];
+        for (uint j = tid; j < span.z * 8u; j += 256u)
+            atomic_fetch_add_explicit(&cursor[s * 256u + ids[(span.y - spans[0].y) * 8u + j]], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint vec = 0, mat = 0;
+    for (uint s = 0; s < cfg.w; ++s) {
+        const uint n = atomic_load_explicit(&cursor[s * 256u + tid], memory_order_relaxed);
+        if (n < cfg.z) vec += n;
+        else mat += n;
+    }
+    if (vec + mat) {
+        const uint a = atomic_fetch_add_explicit(&next_slot, vec + mat, memory_order_relaxed);
+        if (vec) {
+            const uint dst = atomic_fetch_add_explicit(&next_vec, 1u, memory_order_relaxed);
+            groups[1u + dst] = uint4(tid, a, vec, 0u);
+        }
+        if (mat) {
+            const uint n = (mat + cfg.y - 1u) / cfg.y;
+            const uint dst = atomic_fetch_add_explicit(&next_mat, n, memory_order_relaxed);
+            for (uint j = 0; j < n; ++j) {
+                const uint r = j * cfg.y;
+                groups[258u + dst + j] = uint4(tid, a + vec + r, min(mat - r, cfg.y), 0u);
+            }
+        }
+        uint v = a, m = a + vec;
+        for (uint s = 0; s < cfg.w; ++s) {
+            const uint k = s * 256u + tid;
+            const uint n = atomic_load_explicit(&cursor[k], memory_order_relaxed);
+            atomic_store_explicit(&cursor[k], n < cfg.z ? v : m, memory_order_relaxed);
+            if (n < cfg.z) v += n;
+            else m += n;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!tid) {
+        const uint nv = atomic_load_explicit(&next_vec, memory_order_relaxed);
+        const uint nm = atomic_load_explicit(&next_mat, memory_order_relaxed);
+        const uint shared = (cfg.x + cfg.y - 1u) / cfg.y;
+        groups[0] = uint4(nv, 0u, shared, 0u);
+        groups[257] = uint4(nm, shared, cfg.x, 0u);
+        grids[0] = uint4(64u, max(nv, (cfg.x + 255u) / 256u), 1u, 0u);
+        grids[1] = uint4(256u, max(nv, 1u), 1u, 0u);
+        grids[2] = uint4(16u, nm + shared, 1u, 0u);
+        grids[3] = uint4(32u, nm + shared, 1u, 0u);
+    }
+    for (uint s = 0; s < cfg.w; ++s) {
+        const uint4 span = spans[s];
+        for (uint j = tid; j < span.z * 8u; j += 256u) {
+            const uint i = (span.y - spans[0].y) * 8u + j;
+            const uint dst = atomic_fetch_add_explicit(&cursor[s * 256u + ids[i]], 1u, memory_order_relaxed);
+            slots[dst] = i;
+        }
+    }
+}
+
 // One group of four SIMD groups computes Rows x 64 outputs. For gate/up
 // these are paired 32-column panels. Both inputs are BF16, and the
 // accumulator remains in FP32 until the activation/weighting epilogue.

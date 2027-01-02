@@ -1,7 +1,7 @@
 # M5 Max 128 GiB 上运行 Qwen4 BF16
 
 以下命令都在 superfast 仓库根目录执行。启动脚本默认从
-`/Users/ben/llm/models/Qwen4-35B-A3B-Uncensored` 只读访问 tokenizer 和 PLE。
+`$HOME/llm/models/Qwen4-35B-A3B-Uncensored` 只读访问 tokenizer 和 PLE。
 整个运行期间请保持原 safetensors 文件不变。搬迁到相同内容的新目录时可设置
 `SF_PLE_ROOT`。服务验证文件长度、头部 SHA-256、张量名、形状、类型和字节范围。
 它不会在启动时顺序扫描 38.15 GiB 的外部 PLE 正文。
@@ -17,7 +17,7 @@ make -j4 all cli
 make test-kernels
 make test-m5
 
-export SF_PLE_ROOT=/Users/ben/llm/models/Qwen4-35B-A3B-Uncensored
+export SF_PLE_ROOT=$HOME/llm/models/Qwen4-35B-A3B-Uncensored
 CPU=native python3 pack/sf_pack_qwen4.py --model "$SF_PLE_ROOT" \
     --compact-ll12 --threads 12 --output models/qwen4-bf16-ll12.sfpack
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 \
@@ -98,7 +98,7 @@ superfast 策略、16 路并发和约 128K token 的长文档。可从
 
 在本机安装相同的 oMLX 0.8.5 应用及其沙箱启动文件，备好两个模型包，确保
 8000、18080 空闲。自动脚本需要 macOS、Python 3 和本地 oMLX 目录布局。
-默认使用 `/Users/ben/llm`，可用 `--llm` 指定其他目录，另按需设置 `SF_PLE_ROOT`。
+默认使用 `$HOME/llm`，可用 `--llm` 指定其他目录，另按需设置 `SF_PLE_ROOT`。
 请使用同一版本的 Python，bench.py 长上下文语料取自该解释器的标准库。
 
 ```bash

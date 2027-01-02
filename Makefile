@@ -99,7 +99,7 @@ cli: $(CLI_BIN)
 $(CLI_BIN): bench/sf_direct_bench.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(ENGINE_TESTS): $(BUILD)/%: tests/%.cpp $(SHLIB) | $(BUILD)
+$(ENGINE_TESTS) $(BUILD)/test_packed: $(BUILD)/%: tests/%.cpp $(SHLIB) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -L$(BUILD) -lsuperfast -Wl,-rpath,@executable_path -o $@
 
 $(BUILD)/test_spec: tests/test_spec.cpp | $(BUILD)
@@ -162,6 +162,7 @@ $(BUILD)/test_ll12_storage $(BUILD)/test_q8_m5: $(BUILD)/%: tests/%.mm $(filter-
 
 .PHONY: test-m5
 test-m5: $(addprefix $(BUILD)/test_,backend device_layout ple_host ll12_storage kv_admission q8_m5)
+	python3 -B tests/test_m5_launcher.py
 	python3 -B tests/test_q8_pack.py
 	$(BUILD)/test_backend
 	$(BUILD)/test_device_layout
@@ -174,7 +175,7 @@ test-m5: $(addprefix $(BUILD)/test_,backend device_layout ple_host ll12_storage 
 
 M5_TARGET ?= models/qwen4-bf16-ll12.sfpack
 M5_DRAFT  ?= models/qwen4-dflash2-bf16.sfpack
-M5_SOURCE ?= /Users/ben/llm/models/Qwen4-35B-A3B-Uncensored
+M5_SOURCE ?= $(HOME)/llm/models/Qwen4-35B-A3B-Uncensored
 .PHONY: test-m5-story
 test-m5-story: $(BUILD)/m5_greedy_probe
 	$< "$(M5_TARGET)" "$(M5_DRAFT)" "$(M5_SOURCE)/tiktoken.model" --check
@@ -188,6 +189,21 @@ M5_Q8_SOURCE ?= $(M5_SOURCE)-MLX-AD-8bit
 .PHONY: test-m5-q8-tokens
 test-m5-q8-tokens: $(BUILD)/test_m5_tokens
 	SF_TOKENIZER_PATH="$(M5_Q8_SOURCE)/tokenizer.json" $< "$(M5_Q8_TARGET)" "$(M5_DRAFT)" --q8
+
+ifeq ($(BACKEND),direct)
+$(BUILD)/test_packed_faults: tests/test_packed.cpp $(filter-out $(BUILD)/obj/src/sf_engine.o,$(ALL_OBJS)) | $(BUILD)
+	$(CXX) $(OBJCXXFLAGS) -DSF_TEST_PACKED_FAULTS -x objective-c++ $< -x none \
+		$(filter-out $(BUILD)/obj/src/sf_engine.o,$(ALL_OBJS)) $(FRAMEWORKS) -o $@
+
+.PHONY: test-m5-packed
+test-m5-packed: $(BUILD)/test_packed $(BUILD)/test_packed_faults
+	$< "$(M5_Q8_TARGET)" "$(M5_DRAFT)" "$(M5_Q8_SOURCE)/tokenizer.json"
+	SF_PLE_ROOT="$(M5_SOURCE)" $< "$(M5_TARGET)" "$(M5_DRAFT)" "$(M5_SOURCE)/tiktoken.model"
+	$(BUILD)/test_packed_faults "$(M5_Q8_TARGET)" "$(M5_DRAFT)" "$(M5_Q8_SOURCE)/tokenizer.json"
+	SF_PLE_ROOT="$(M5_SOURCE)" $(BUILD)/test_packed_faults "$(M5_TARGET)" "$(M5_DRAFT)" "$(M5_SOURCE)/tiktoken.model"
+
+-include $(BUILD)/test_packed.d $(BUILD)/test_packed_faults.d
+endif
 
 $(BUILD)/test_kv_pool_gpu: tests/test_kv_pool_gpu.mm $(SHLIB) | $(BUILD)
 	$(CXX) $(OBJCXXFLAGS) $< -L$(BUILD) -lsuperfast -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@

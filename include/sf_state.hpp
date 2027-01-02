@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <unordered_map>
 #include <vector>
 
@@ -259,21 +260,33 @@ struct SfSlotState {
         if (target_len <= 0) return true;
         // Do not leave a half-grown page table or a pending CoW on failure.
         if (additional_pages_for_append(target_len, alloc, write_previous) > alloc.free_pages()) return false;
+        const size_t needed_pages = kv_pages_for_tokens(target_len);
         // The MTP bridge writes position L-1, even when L is page-aligned.
         // A previous speculative verify can have allocated unused pages past L.
+        size_t tail_idx = 0;
+        int32_t cow_src = -1;
         if (committed_len > 0 && (write_previous || committed_len % kKvPageTokens != 0)) {
-            const size_t tail_idx = static_cast<size_t>(committed_len - 1) / kKvPageTokens;
+            tail_idx = static_cast<size_t>(committed_len - 1) / kKvPageTokens;
             if (tail_idx >= page_table.size()) return false;
-            const int32_t old_pid = page_table[tail_idx];
-            if (alloc.refcount(old_pid) > 1u) {
-                const int32_t new_pid = alloc.alloc_page();
-                if (new_pid < 0) return false;
-                alloc.release_page(old_pid);
-                page_table[tail_idx] = new_pid;
-                if (out_cow_copies) out_cow_copies->emplace_back(old_pid, new_pid);
-            }
+            if (alloc.refcount(page_table[tail_idx]) > 1u) cow_src = page_table[tail_idx];
         }
-        const size_t needed_pages = kv_pages_for_tokens(target_len);
+        // Complete both potentially throwing growth operations before changing
+        // any refcount. Preserve geometric growth for token-by-token appends.
+        try {
+            if (needed_pages > page_table.capacity())
+                page_table.reserve(std::max(needed_pages, 2 * page_table.capacity()));
+            if (cow_src >= 0 && out_cow_copies && out_cow_copies->size() == out_cow_copies->capacity())
+                out_cow_copies->reserve(std::max<size_t>(1, 2 * out_cow_copies->size()));
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        if (cow_src >= 0) {
+            const int32_t new_pid = alloc.alloc_page();
+            if (new_pid < 0) return false;
+            alloc.release_page(cow_src);
+            page_table[tail_idx] = new_pid;
+            if (out_cow_copies) out_cow_copies->emplace_back(cow_src, new_pid);
+        }
         while (page_table.size() < needed_pages) {
             const int32_t pid = alloc.alloc_page();
             if (pid < 0) return false;
@@ -328,7 +341,21 @@ struct SfRecurrentSnapshot {
     bool                  hybrid_mtp_ready = false; // KV through seq_len-2, never the next anchor
     bool                  gdn_is_bf16  = true; // true = 30 MiB BF16, false = 60 MiB FP32
     SfPleHistory          ple_hist{};
-    std::vector<uint8_t>  gdn_state;           // [30, 32, 128, 128] BF16 (31,457,280 B) or FP32 (62,914,560 B)
+    // Every byte is written before publication. Snapshot owners may
+    // outlive the runtime and release the allocation on any thread.
+    struct StateBytes {
+        void allocate(size_t bytes) {
+            data_ = std::make_unique_for_overwrite<uint8_t[]>(bytes);
+            size_ = bytes;
+        }
+        size_t size() const noexcept { return data_ ? size_ : 0; }
+        uint8_t* data() noexcept { return data_.get(); }
+        const uint8_t* data() const noexcept { return data_.get(); }
+    private:
+        size_t size_ = 0;
+        std::unique_ptr<uint8_t[]> data_;
+    };
+    StateBytes gdn_state;
     std::vector<uint16_t> gdn_conv;            // [30, 3, 8192] BF16 (1,474,560 B)
     std::vector<uint16_t> ple_conv;            // [9, 8192] BF16 (147,456 B)
     std::vector<uint16_t> last_h8192;          // [8192] BF16
