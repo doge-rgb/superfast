@@ -110,11 +110,9 @@ Matched 80-request (`--tag m5-1227-1448`) comparison against [`doge-rgb/superfas
 
 <!-- /cross-device-table -->
 
-## Physical Roofline Analysis
+## Physical Roofline & Precision Impact (`MLX-8bit` vs. `Full BF16` vs. `NVFP4`)
 
-![Hardware Physical Limit Squeeze Overview](docs/assets/roofline-squeeze-en.svg)
-
-![Lossless 0-Bit Master Roofline: Apple M5 Max Full BF16 + LL12 vs. oMLX](docs/assets/roofline-bf16-lossless-en.svg)
+![Qwen4-35B-A3B Single-Host Physical Roofline & Working Points (M5 Max MLX-8bit vs. RTX Spark NVFP4)](docs/assets/roofline-en.svg)
 
 | Metric | MLX-8bit Limit | MLX-8bit Measured | 8-bit Squeeze | BF16+LL12 Limit | BF16+LL12 Measured | BF16 Squeeze |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -129,31 +127,35 @@ Matched 80-request (`--tag m5-1227-1448`) comparison against [`doge-rgb/superfas
 | `M=4096` cold prefill chunk, ms | 373.51 | **1,080.06** | **34.6%** | 373.51 | **1,187.50** | **31.4%** |
 | `M=4096` sustained compute, TFLOPS | 64.41 | **22.28** | **34.6%** | 64.41 | **20.26** | **31.4%** |
 
-## `MLX-8bit (Q8_G64)` vs. `NVFP4`: Precision, Physical Limits & Squeeze
-
-![Flagship Quantized Roofline: Apple M5 Max (MLX-8bit) vs. RTX Spark GB10B (NVFP4)](docs/assets/roofline-q8-vs-nvfp4-en.svg)
+### Quantitative Impact on Model Fidelity, Decode Speed & TTFT
 
 | Metric | M5 Max MLX-8bit | M5 Max Full BF16+LL12 | RTX Spark GB10B NVFP4 | M5 vs. Spark (8-bit / BF16) |
 | --- | ---: | ---: | ---: | ---: |
-| Effective weight width, bit/w | 8.50 | 12.14 | **4.50** | 1.89× / 2.70× *(bit ratio)* |
+| Weight width / KV width, bit | 8.50 / **16** | 12.14 / **16** | **4.50** / 8 | 1.89× / 2.70× *(weight bits)* |
 | Quantization levels per group | **256** | **65,536** *(0-bit)* | 16 | **16.00×** / **4,096×** |
-| KV cache width, bit | **16** *(BF16)* | **16** *(BF16)* | 8 *(INT8)* | **2.00×** / **2.00×** |
-| Theoretical peak bandwidth, GB/s | **546.00** | **546.00** | 273.00 | **2.00×** / **2.00×** |
-| Sustained memory bandwidth, GB/s | **533.96** | **533.96** | 250.00 | **2.14×** / **2.14×** |
-| Bandwidth per weight-bit, (GB/s)/bit | **62.82** | 43.98 | 55.56 | **1.13×** / 0.79× |
-| `M=1` physical latency limit, ms | **6.90** | 10.32 | 11.95 | **1.73×** / **1.16×** |
-| `M=1` measured step latency, ms | **8.25** | 12.05 | 13.03 | **1.58×** / **1.08×** |
-| `M=1` physical limit squeezed | 83.7% | 85.7% | **91.7%** | — |
-| `M=4` measured step latency, ms | **11.33** | 16.70 | 16.17 | **1.43×** / 0.97× |
-| `M=4` physical limit squeezed | 77.1% | 84.5% | **93.9%** | — |
-| `M=8` measured step latency, ms | **16.44** | 21.33 | 18.61 | **1.13×** / 0.87× |
-| `M=8` physical limit squeezed | 59.9% | 79.7% | **93.9%** | — |
-| `M=16` measured step latency, ms | 29.91 | 32.68 | **21.58** | 0.72× / 0.66× |
-| `M=16` physical limit squeezed | 39.5% | 62.8% | **94.0%** | — |
+| Measured weight RMSE vs. BF16 | 0.53%–0.86% | **0.00%** | 9.19%–9.48% | **11×–17× lower** / **0** |
+| Measured weight SQNR, dB | 41.3–45.4 | **∞** | 20.5–20.7 | **+20.8 to +24.7 dB** / **∞** |
+| Full-vocab KLD vs. BF16 teacher, nats | 0.03299 | **0.00000** | *4-bit tier ~0.077–0.111* | — |
+| Top-1 token match vs. BF16 teacher | 93.98% | **100.00%** | *4-bit tier ~88.0%–90.3%* | — |
+| 80-req outputs closer to lossless BF16 | **53 / 80** | **80 / 80** | 25 / 80 *(2 ties)* | **2.12×** / — |
+| `Code Rename` / Tool-calling accuracy | **2/2** · **3/3** | **2/2** · **3/3** | **2/2** · **3/3** | 1.00× / 1.00× |
+| `portable` mean accepted len, tok/step | 4.52 | **4.65** | — | — |
+| `llm/C1` accepted len / step time, tok · ms | 2.93 / **15.93** | **3.14** / 25.38 | — / 18.61 *(M=8)* | — / **1.17×** |
+| `llm/C1` pure decode / E2E speed, tok/s | **184.14 / 180.98** | 123.78 / 121.91 | 163.40 / 159.31 | **1.14×** / 0.77× |
+| `Story` accepted len / step time, tok · ms | 1.85 / **12.52** | **1.89** / 18.24 | — / 16.17 *(M=4)* | — / **1.29×** |
+| `Story` E2E speed, tok/s | **148.00** | 102.77 | 101.80 | **1.45×** / **1.01×** |
+| `Code Rename` accepted / cached E2E, tok · tok/s | **37.25** / 724.74 | **37.25** / 572.23 | — / **839.69** | 0.86× / 0.68× |
+| `127.5K` pure decode (repeat / re-ask), tok/s | **119.42** / 99.76 | 97.46 / 81.67 | 113.58 / **110.65** | 1.05× / 0.90× |
+| Sustained BW / BW per bit, GB/s · (GB/s)/bit | **533.96 / 62.82** | **533.96** / 43.98 | 250.00 / 55.56 | **2.14× / 1.13×** |
+| `M=1 / M=8 / M=16` limit squeezed | 83.7% / 59.9% / 39.5% | 85.7% / 79.7% / 62.8% | **91.7% / 93.9% / 94.0%** | — |
+| Short-prompt `llm/C1` TTFT (BW-bound), ms | **43.14** | 57.40 | 63.95 | **1.48×** / **1.11×** |
+| `127.5K` changed-question TTFT (BW-bound), ms | **58.42** | 66.71 | 65.94 | **1.13×** / 0.99× |
+| Multi-stream `llm/C8` / `C16` median TTFT, ms | **57.05** / 433.85 | 97.92 / 431.64 | 83.24 / **191.20** | **1.46×** / 0.44× |
+| `127.5K` cold prefill TTFT (compute-bound), ms | 44,544.16 | 44,828.84 | **37,610.89** | 0.84× / 0.84× |
 
-- **Precision**: M5 lacks native `FP4/FP8` MMA, making `MLX-8bit` vs. `NVFP4` each platform's flagship quantized tier (`16×` finer levels + `BF16` KV on `MLX-8bit`).
-- **`M ≤ 8`**: M5 leads in bandwidth/bit (**`62.82` vs. `55.56`**, `1.13×`), squeezing **`83.7%–85.7%`** to win single-stream and `C=16`.
-- **`M ≥ 10` / Cold Prefill**: Spark's native `FP4` Tensor Cores hold **`94.0%`** with zero unpack; M5 is bounded by software unpack and 30-layer sequential GDN recurrence.
+- **Model Fidelity & Speculative Acceptance**: `Q8_G64` cuts weight reconstruction error by **`11×–17×`** vs. `NVFP4` (`0.53%–0.86%` RMSE / `41.3–45.4 dB` vs. `9.19%–9.48%` / `20.5–20.7 dB`), holds `KLD = 0.03299` (`93.98%` Top-1 vs. BF16 teacher), stays closer to lossless BF16 on **`53/80` requests**, and keeps unquantized **`BF16` KV**; because the DFlash2 drafter is BF16-distilled, 8-bit logit drift trims accepted tokens/step by only **`2.1%–6.7%`** (`2.93` vs. `3.14` on `llm/C1`, `0%` loss at **`37.25 tok/step`** on `Code Rename`).
+- **Decode & E2E Speed (`tok/step ÷ ms/step`)**: At `M ≤ 8`, `MLX-8bit` cuts step latency by **`31%–37%`** vs. `BF16` (`15.93` vs. `25.38 ms`), easily outweighing `6.7%` fewer accepted tokens/step to boost `llm/C1` E2E by **`+48.5%`** (`180.98` vs. `121.91 tok/s`) and beat `Spark NVFP4` (`159.31`) via **`62.82` vs. `55.56 (GB/s)/bit`**; at `M > 16` (`Code Rename`), Spark's zero-unpack `FP4` Tensor Cores win (`839.69` vs. `724.74`), while at `127.5K` decode Spark's `INT8` KV halves KV traffic (`110.7 tok/s`) vs. M5's lossless `BF16` KV (`99.8–119.4 tok/s`).
+- **Two-Regime TTFT Physics (`120.6 FLOP/B` M5 Ridge Point)**: Short prompts and `7.5K–127.5K` changed questions (`M = 36..90`) sit below the ridge point in the **weight-bandwidth-bound** regime, where `MLX-8bit` cuts TTFT by **`25%–33%`** (`43.14 ms` / `58.42 ms`, fastest overall); `127.5K` cold prefill (`M = 4096`) sits far above the ridge point in the **compute + 30-layer GDN serial recurrence** regime, where both M5 precisions unpack into the same `64.41 TFLOPS` `BF16 matmul2d` array — making M5 cold TTFT nearly precision-invariant (**`44.54 s` vs. `44.83 s`, `0.64%` gap**) while Spark's native `FP4` Tensor Cores lead on cold prefill (`37.61 s`) and `C=16` burst (`191.2 ms`).
 
 ## Quickstart & Reproducible Benchmarks
 

@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 640" width="1240" height="640" role="img" aria-label="Qwen4-35B-A3B Single-Host Physical Roofline &amp; Working Points (M5 Max MLX-8bit vs. RTX Spark NVFP4)">
+<defs>
+  <linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#f8fafc"/>
+    <stop offset="100%" stop-color="#f1f5f9"/>
+  </linearGradient>
+</defs>
+<rect x="12" y="10" width="1216" height="620" rx="16" fill="url(#cardBg)" stroke="#cbd5e1" stroke-width="1.5"/>
+<text x="620" y="48" text-anchor="middle" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="19.5" font-weight="700" fill="#0f172a">Qwen4-35B-A3B Single-Host Physical Roofline &amp; Working Points (M5 Max MLX-8bit vs. RTX Spark NVFP4)</text>
+<rect x="114" y="104" width="1060" height="450" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+<text x="96" y="90" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="13.2" font-weight="700" fill="#1e293b">Sustained Compute (TFLOPS)</text>
+<line x1="114.0" y1="554" x2="114.0" y2="560" stroke="#64748b" stroke-width="1.2"/>
+<text x="114.0" y="577" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">1</text>
+<line x1="202.3" y1="104" x2="202.3" y2="554" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="290.7" y1="104" x2="290.7" y2="554" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="290.7" y1="554" x2="290.7" y2="560" stroke="#64748b" stroke-width="1.2"/>
+<text x="290.7" y="577" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">4</text>
+<line x1="379.0" y1="104" x2="379.0" y2="554" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="467.3" y1="104" x2="467.3" y2="554" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="467.3" y1="554" x2="467.3" y2="560" stroke="#64748b" stroke-width="1.2"/>
+<text x="467.3" y="577" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">16</text>
+<line x1="555.7" y1="104" x2="555.7" y2="554" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="644.0" y1="104" x2="644.0" y2="554" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="644.0" y1="554" x2="644.0" y2="560" stroke="#64748b" stroke-width="1.2"/>
+<text x="644.0" y="577" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">64</text>
+<line x1="732.3" y1="104" x2="732.3" y2="554" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="820.7" y1="104" x2="820.7" y2="554" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="820.7" y1="554" x2="820.7" y2="560" stroke="#64748b" stroke-width="1.2"/>
+<text x="820.7" y="577" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">256</text>
+<line x1="909.0" y1="104" x2="909.0" y2="554" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="997.3" y1="104" x2="997.3" y2="554" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="997.3" y1="554" x2="997.3" y2="560" stroke="#64748b" stroke-width="1.2"/>
+<text x="997.3" y="577" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">1024</text>
+<line x1="1085.7" y1="104" x2="1085.7" y2="554" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="1174.0" y1="554" x2="1174.0" y2="560" stroke="#64748b" stroke-width="1.2"/>
+<text x="1174.0" y="577" text-anchor="middle" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">4096</text>
+<line x1="108" y1="554.0" x2="114" y2="554.0" stroke="#64748b" stroke-width="1.2"/>
+<text x="102" y="558.5" text-anchor="end" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">0.25</text>
+<line x1="114" y1="516.5" x2="1174" y2="516.5" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="114" y1="479.0" x2="1174" y2="479.0" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="108" y1="479.0" x2="114" y2="479.0" stroke="#64748b" stroke-width="1.2"/>
+<text x="102" y="483.5" text-anchor="end" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">1</text>
+<line x1="114" y1="441.5" x2="1174" y2="441.5" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="114" y1="404.0" x2="1174" y2="404.0" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="108" y1="404.0" x2="114" y2="404.0" stroke="#64748b" stroke-width="1.2"/>
+<text x="102" y="408.5" text-anchor="end" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">4</text>
+<line x1="114" y1="366.5" x2="1174" y2="366.5" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="114" y1="329.0" x2="1174" y2="329.0" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="108" y1="329.0" x2="114" y2="329.0" stroke="#64748b" stroke-width="1.2"/>
+<text x="102" y="333.5" text-anchor="end" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">16</text>
+<line x1="114" y1="291.5" x2="1174" y2="291.5" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="114" y1="254.0" x2="1174" y2="254.0" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="108" y1="254.0" x2="114" y2="254.0" stroke="#64748b" stroke-width="1.2"/>
+<text x="102" y="258.5" text-anchor="end" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">64</text>
+<line x1="114" y1="216.5" x2="1174" y2="216.5" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="114" y1="179.0" x2="1174" y2="179.0" stroke="#e2e8f0" stroke-width="1"/>
+<line x1="108" y1="179.0" x2="114" y2="179.0" stroke="#64748b" stroke-width="1.2"/>
+<text x="102" y="183.5" text-anchor="end" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">256</text>
+<line x1="114" y1="141.5" x2="1174" y2="141.5" stroke="#f1f5f9" stroke-width="1"/>
+<line x1="108" y1="104.0" x2="114" y2="104.0" stroke="#64748b" stroke-width="1.2"/>
+<text x="102" y="108.5" text-anchor="end" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="500" fill="#334155">1024</text>
+<line x1="114" y1="104" x2="114" y2="554" stroke="#64748b" stroke-width="1.4"/>
+<line x1="114" y1="554" x2="1174" y2="554" stroke="#64748b" stroke-width="1.4"/>
+<text x="644.0" y="606" text-anchor="middle" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" fill="#0f172a">Arithmetic Intensity (FLOP/Byte)</text>
+<polyline points="114.0,554.0 1082.6,142.8 1174.0,142.8" fill="none" stroke="#059669" stroke-width="3.4" stroke-linejoin="round"/>
+<circle cx="1082.6" cy="142.8" r="5.0" fill="#059669" stroke="#ffffff" stroke-width="1.8"/>
+<text x="1074.6" y="130.8" text-anchor="end" paint-order="stroke" stroke="#ffffff" stroke-width="4.0" stroke-linejoin="round" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.2" font-weight="700" fill="#047857">Spark NVFP4 500T (Ridge 2000)</text>
+<polyline points="114.0,512.9 724.8,253.7 1174.0,253.7" fill="none" stroke="#1d4ed8" stroke-width="3.4" stroke-linejoin="round"/>
+<circle cx="724.8" cy="253.7" r="5.0" fill="#1d4ed8" stroke="#ffffff" stroke-width="1.8"/>
+<text x="718.8" y="241.7" text-anchor="end" paint-order="stroke" stroke="#ffffff" stroke-width="4.0" stroke-linejoin="round" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.2" font-weight="700" fill="#1e40af">M5 MLX-8bit 64.4T (Ridge 121)</text>
+<rect x="134" y="120" width="352" height="134" rx="10" fill="#ffffff" fill-opacity="0.97" stroke="#cbd5e1" stroke-width="1.2"/>
+<line x1="152" y1="145.0" x2="186" y2="145.0" stroke="#1d4ed8" stroke-width="3.4" stroke-linecap="round"/>
+<text x="198" y="149.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.1" font-weight="700" fill="#0f172a">M5 Max MLX-8bit Physical Limit (534 GB/s)</text>
+<line x1="152" y1="173.5" x2="186" y2="173.5" stroke="#059669" stroke-width="3.4" stroke-linecap="round"/>
+<text x="198" y="178.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.1" font-weight="700" fill="#0f172a">RTX Spark NVFP4 Physical Limit (250 GB/s)</text>
+<circle cx="169" cy="202.0" r="6.8" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.8"/>
+<circle cx="169" cy="202.0" r="3.0" fill="#1d4ed8"/>
+<text x="198" y="206.5" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.1" font-weight="700" fill="#0f172a">M5 Max MLX-8bit Measured Points (8.5 bit/w)</text>
+<circle cx="169" cy="230.5" r="6.8" fill="#ffffff" stroke="#059669" stroke-width="1.8"/>
+<circle cx="169" cy="230.5" r="3.0" fill="#059669"/>
+<text x="198" y="235.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.1" font-weight="700" fill="#0f172a">RTX Spark NVFP4 Measured Points (4.5 bit/w)</text>
+<polyline points="173.4,497.4 393.2,422.2 512.7,399.5" fill="none" stroke="#1d4ed8" stroke-width="1.7" stroke-dasharray="4,4" stroke-opacity="0.75"/>
+<polyline points="200.1,522.1 416.8,428.9 568.4,391.0" fill="none" stroke="#059669" stroke-width="1.7" stroke-dasharray="4,4" stroke-opacity="0.75"/>
+<line x1="187.8" y1="411.0" x2="173.4" y2="497.4" stroke="#1d4ed8" stroke-width="1.5"/>
+<rect x="126.0" y="384.0" width="206.0" height="27.0" rx="6" fill="#eff6ff" stroke="#1d4ed8" stroke-opacity="0.65" stroke-width="1.2"/>
+<text x="229.0" y="402.0" text-anchor="middle" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#1e40af">M5 M=1: 8.25ms (83.7% roof)</text>
+<line x1="370.2" y1="357.0" x2="393.2" y2="422.2" stroke="#1d4ed8" stroke-width="1.5"/>
+<rect x="196.0" y="330.0" width="242.0" height="27.0" rx="6" fill="#eff6ff" stroke="#1d4ed8" stroke-opacity="0.65" stroke-width="1.2"/>
+<text x="317.0" y="348.0" text-anchor="middle" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#1e40af">M5 C=1 181.0 tok/s (TTFT 43.1ms)</text>
+<line x1="484.0" y1="303.0" x2="512.7" y2="399.5" stroke="#1d4ed8" stroke-width="1.5"/>
+<rect x="314.0" y="276.0" width="218.0" height="27.0" rx="6" fill="#eff6ff" stroke="#1d4ed8" stroke-opacity="0.65" stroke-width="1.2"/>
+<text x="423.0" y="294.0" text-anchor="middle" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#1e40af">M5 Code Rename 724.7 tok/s</text>
+<line x1="246.0" y1="527.5" x2="200.1" y2="522.1" stroke="#059669" stroke-width="1.5"/>
+<rect x="246.0" y="514.0" width="232.0" height="27.0" rx="6" fill="#ecfdf5" stroke="#059669" stroke-opacity="0.65" stroke-width="1.2"/>
+<text x="362.0" y="532.0" text-anchor="middle" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#065f46">Spark M=1: 13.03ms (91.7% roof)</text>
+<line x1="522.5" y1="470.0" x2="416.8" y2="428.9" stroke="#059669" stroke-width="1.5"/>
+<rect x="456.0" y="470.0" width="266.0" height="27.0" rx="6" fill="#ecfdf5" stroke="#059669" stroke-opacity="0.65" stroke-width="1.2"/>
+<text x="589.0" y="488.0" text-anchor="middle" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#065f46">Spark C=1 159.3 tok/s (TTFT 63.9ms)</text>
+<line x1="606.0" y1="431.5" x2="568.4" y2="391.0" stroke="#059669" stroke-width="1.5"/>
+<rect x="606.0" y="418.0" width="240.0" height="27.0" rx="6" fill="#ecfdf5" stroke="#059669" stroke-opacity="0.65" stroke-width="1.2"/>
+<text x="726.0" y="436.0" text-anchor="middle" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#065f46">Spark Code Rename 839.7 tok/s</text>
+<line x1="950.6" y1="348.0" x2="948.9" y2="326.3" stroke="#1d4ed8" stroke-width="1.5"/>
+<rect x="744.0" y="348.0" width="246.0" height="27.0" rx="6" fill="#eff6ff" stroke="#1d4ed8" stroke-opacity="0.65" stroke-width="1.2"/>
+<text x="867.0" y="366.0" text-anchor="middle" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#1e40af">M5 128K Cold 2,863 tok/s (44.5s)</text>
+<line x1="1010.0" y1="299.0" x2="1011.8" y2="317.2" stroke="#059669" stroke-width="1.5"/>
+<rect x="918.0" y="272.0" width="242.0" height="27.0" rx="6" fill="#ecfdf5" stroke="#059669" stroke-opacity="0.65" stroke-width="1.2"/>
+<text x="1039.0" y="290.0" text-anchor="middle" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" fill="#065f46">Spark 128K Cold 3,390 tok/s (37.6s)</text>
+<circle cx="200.1" cy="522.1" r="7.4" fill="#ffffff" stroke="#059669" stroke-width="1.9"/>
+<circle cx="200.1" cy="522.1" r="3.3" fill="#059669"/>
+<circle cx="416.8" cy="428.9" r="7.4" fill="#ffffff" stroke="#059669" stroke-width="1.9"/>
+<circle cx="416.8" cy="428.9" r="3.3" fill="#059669"/>
+<circle cx="568.4" cy="391.0" r="7.4" fill="#ffffff" stroke="#059669" stroke-width="1.9"/>
+<circle cx="568.4" cy="391.0" r="3.3" fill="#059669"/>
+<circle cx="1011.8" cy="317.2" r="7.4" fill="#ffffff" stroke="#059669" stroke-width="1.9"/>
+<circle cx="1011.8" cy="317.2" r="3.3" fill="#059669"/>
+<circle cx="173.4" cy="497.4" r="7.4" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.9"/>
+<circle cx="173.4" cy="497.4" r="3.3" fill="#1d4ed8"/>
+<circle cx="393.2" cy="422.2" r="7.4" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.9"/>
+<circle cx="393.2" cy="422.2" r="3.3" fill="#1d4ed8"/>
+<circle cx="512.7" cy="399.5" r="7.4" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.9"/>
+<circle cx="512.7" cy="399.5" r="3.3" fill="#1d4ed8"/>
+<circle cx="948.9" cy="326.3" r="7.4" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.9"/>
+<circle cx="948.9" cy="326.3" r="3.3" fill="#1d4ed8"/>
+</svg>
